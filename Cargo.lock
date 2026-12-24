@@ -11,7 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "codegen-core",
 ]
@@ -34,7 +34,7 @@ dependencies = [
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -63,7 +63,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "codegen-core",
  "njvm-ir",
@@ -72,7 +72,7 @@ dependencies = [
 [[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "njvm-ir",
  "njvm-link",
@@ -83,7 +83,7 @@ dependencies = [
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "njvm-tracked-alloc",
  "serde",
@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "njvm-link"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -103,7 +103,7 @@ dependencies = [
 [[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#63bdb245aaccde0680e07921d4eba491071bdab2"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#3835d6ec80e0f841adc5cd57d235a25b26e1d35b"
 
 [[package]]
 name = "num-traits"
