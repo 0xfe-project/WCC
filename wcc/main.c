@@ -75,7 +75,7 @@ static void add_default_include_paths(char *argv0) {
   if (target.link_embedded_libc) {
     static const char *libc_dirs[] = {"include/musl-src", "include"};
     for (unsigned i = 0; i < sizeof(libc_dirs) / sizeof(*libc_dirs); i++)
-      add_include_path(format("%s/../njvm-cc-libc/%s", dir, libc_dirs[i]),
+      add_include_path(format("%s/../wcc-libc/%s", dir, libc_dirs[i]),
                        (char *)libc_dirs[i]);
   } else if (target.sys_include_subdir) {
     add_include_path(format("%s/include/sys/%s", dir, target.sys_include_subdir),
@@ -355,7 +355,7 @@ static Obj *find_function(Obj *prog, char *name) {
 // define every symbol twice.
 static bool inputs_include_libc(void) {
   for (int i = 0; i < inputs.len; i++)
-    if (strstr(inputs.data[i], "njvm-cc-libc/"))
+    if (strstr(inputs.data[i], "wcc-libc/"))
       return true;
   return false;
 }
@@ -547,7 +547,7 @@ int main(int argc, char **argv) {
       if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
         error("cannot pass IR to wcc-aot: %s", strerror(errno));
       execl(driver, driver, opt_o, (char *)NULL);
-      error("cannot execute %s: %s (run make -C njvm-cc native)", driver, strerror(errno));
+      error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
     }
 #endif
     FILE *out = stdout;

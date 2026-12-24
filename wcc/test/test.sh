@@ -3,7 +3,7 @@
 set -e
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-WNJR_CC="$root/njvm-cc"
+WNJR_CC="$root/wcc"
 CHIBICC_TESTSUITE="$root/vendor/chibicc/test"
 
 # Build vendor chibicc in a temp directory (chibicc builds in-place)

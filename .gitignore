@@ -16,13 +16,14 @@ NJVM.md
 GC.md
 vendor/
 *.o.tmp
-njvm-cc/wcc-asan*
-njvm-cc/wcc
+wcc/wcc-asan*
+wcc/wcc
+wcc/*.o
 
 # benchmarks build into a scratch directory next to their sources
-njvm-cc/bench/.work/
-njvm-cc/bench/.levels/
-njvm-cc/bench/.site/
+wcc/bench/.work/
+wcc/bench/.levels/
+wcc/bench/.site/
 
-/njvm-cc/wcc-aot
-/njvm-cc/libaot_rt.a
+/wcc/wcc-aot
+/wcc/libaot_rt.a

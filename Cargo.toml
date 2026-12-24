@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "wcc-aot",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.9.3"
+
+[profile.dev]
+opt-level = 2
+debug = true
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+debug-assertions = false
+strip = true

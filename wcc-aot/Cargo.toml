@@ -5,8 +5,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-njvm = { path = "../njvm" }
-njvm-ir = { path = "../njvm-ir" }
-njvm-io = { path = "../njvm-io" }
-codegen-core = { path = "../codegen-core" }
-aot-core = { path = "../aot-core" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }

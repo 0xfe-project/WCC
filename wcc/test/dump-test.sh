@@ -11,7 +11,7 @@ set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 root=$(cd "$HERE/../.." && pwd)
-WNJR_CC="$root/njvm-cc"
+WNJR_CC="$root/wcc"
 VENDOR_SRC="${VENDOR_SRC:-$root/vendor/chibicc}"
 CHIBICC_TESTSUITE="$VENDOR_SRC/test"
 

@@ -4,14 +4,14 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-cc="$root/njvm-cc/wcc"
+cc="$root/wcc/wcc"
 dump="$root/target/debug/njvm-dump"
 cli="$root/target/debug/njvm-cli"
 work=${TMPDIR:-/tmp}/njvm-cc-v2-codegen
 rm -rf "$work"
 mkdir -p "$work" || exit 1
 
-make -C "$root/njvm-cc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
 if [ ! -x "$dump" ]; then
   cargo build --offline --manifest-path "$root/Cargo.toml" -p njvm-io --bin njvm-dump >/dev/null || { echo "FAIL: cannot build njvm-dump"; exit 1; }
 fi

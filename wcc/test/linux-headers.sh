@@ -4,12 +4,12 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-cc="$root/njvm-cc/wcc"
+cc="$root/wcc/wcc"
 work=${TMPDIR:-/tmp}/njvm-cc-linux-headers
 rm -rf "$work"
 mkdir -p "$work" || exit 1
 
-make -C "$root/njvm-cc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
 
 pass=0
 fail=0
@@ -196,7 +196,7 @@ done
 for tgt in njvm linux-arm64; do
   suite_fail=0
   suite_count=0
-  for f in "$root"/njvm-cc/bench/*.c "$root"/njvm-cc/test/libc-io/*.c; do
+  for f in "$root"/wcc/bench/*.c "$root"/wcc/test/libc-io/*.c; do
     base=$(basename "$f")
     [ "$base" = "abi.c" ] && continue  # wasm32 ILP32-specific test
     suite_count=$((suite_count + 1))

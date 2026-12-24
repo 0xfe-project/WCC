@@ -5,13 +5,13 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-cc="$root/njvm-cc/wcc"
+cc="$root/wcc/wcc"
 runner="$root/target/debug/njvm-cli"
 work=${TMPDIR:-/tmp}/njvm-cc-target-layout
 rm -rf "$work"
 mkdir -p "$work" || exit 1
 
-make -C "$root/njvm-cc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
 
 pass=0
 fail=0
