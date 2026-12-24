@@ -61,7 +61,7 @@ make -C wcc native
 Keep `wcc-aot` and `libaot_rt.a` beside `wcc` (automatically staged by `make -C wcc native`):
 
 ```bash
-wcc/wcc --target=native -O2 prog.c -o prog
+wcc/wcc --target=native prog.c -o prog
 ./prog
 
 # Run native AOT regression tests
@@ -74,7 +74,7 @@ Use `--emit-njvm` or a `.mp` output filename to emit NJVM-IR directly (which can
 
 ```bash
 wcc/wcc --target=native prog.c --emit-njvm -o prog.mp
-njvm-jit -O2 prog.mp
+njvm-jit prog.mp -O2
 ```
 
 ## WebAssembly target
