@@ -305,6 +305,7 @@ static const char *sp_ir_ty(void) {
 // with threads would use them to give each thread its own copy of the initial
 // data. Filled in by assign_global_offsets.
 static int tls_base;
+static long bss_base;
 static int tls_size;
 static int tls_align = 1;
 
@@ -1212,6 +1213,10 @@ static E *gen_addr(Node *node) {
                               !strcmp(sty, PTR_TY) ? e_ptr(delta) : e_i32(delta)), PTR_TY);
     }
     if (native_link) {
+      if (!def->is_tls && !def->init_data && bss_base > 0 && def->offset >= bss_base) {
+        Obj bss = {.name = "__wcc_bss", .align = 16};
+        return e_addr(e_extern_global_addr(intern_extern_global(&bss)), def->offset - (int)bss_base);
+      }
       Obj data = {.name = "__wcc_data", .align = 16};
       return e_addr(e_extern_global_addr(intern_extern_global(&data)), def->offset);
     }
@@ -2710,11 +2715,19 @@ static void assign_global_offsets(Obj *prog) {
 
   int top = align_to(GLOBAL_BASE, tls_align);
   tls_base = top;
-  for (int pass = 0; pass < 2; pass++) {
+  // Pass 0: TLS variables
+  // Pass 1: non-TLS initialized globals (with init_data)
+  // Pass 2: non-TLS zero-initialized globals (BSS, no init_data)
+  // Placing zero-initialized globals last lets native AOT trim trailing zeros into SHT_NOBITS (.bss).
+  for (int pass = 0; pass < 3; pass++) {
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition)
         continue;
-      if (var->is_tls != (pass == 0))
+      if (pass == 0 && !var->is_tls)
+        continue;
+      if (pass == 1 && (var->is_tls || !var->init_data))
+        continue;
+      if (pass == 2 && (var->is_tls || var->init_data))
         continue;
       int align = var->align < 1 ? 1 : var->align;
       top = align_to(top, align);
@@ -2723,6 +2736,10 @@ static void assign_global_offsets(Obj *prog) {
     }
     if (pass == 0)
       tls_size = top - tls_base;
+    if (pass == 1) {
+      top = align_to(top, 16);
+      bss_base = top;
+    }
   }
   data_end = top;
 
@@ -3346,7 +3363,7 @@ void njvm_emit_module(Obj *prog, Mp *m) {
       mp_key(out, "init");
       int init2 = mp_variant(out, "Const");
       int cv2 = mp_variant(out, cvar);
-      mp_int(out, opt_shared_memory ? (int64_t)tls_base : 0);
+      mp_int(out, opt_shared_memory ? (int64_t)tls_base : (native_link ? bss_base : 0));
       mp_end_container(out, cv2, 1);
       mp_end_container(out, init2, 1);
       mp_end_container(out, g2, 2);

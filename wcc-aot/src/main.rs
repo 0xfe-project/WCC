@@ -20,10 +20,9 @@ fn level_from_env() -> njvm::OptimizationLevel {
     }
 }
 
-fn prepare(m: &mut Module) -> Result<Vec<u8>> {
-    // In native mode wcc records the static extent in the unused stack global.
-    // A 64-bit target carries a second, immutable global holding the image base
-    // (0 for a linked executable); it is never read here and is dropped below.
+fn prepare(m: &mut Module) -> Result<(Vec<u8>, u64)> {
+    // In native mode wcc records the total static extent in global 0 and the
+    // start of zero-initialized globals (bss_base) in immutable global 1.
     let (g, extra) = match m.globals.as_slice() {
         [g] => (g, None),
         [g, base] => (g, Some(*base)),
@@ -38,7 +37,12 @@ fn prepare(m: &mut Module) -> Result<Vec<u8>> {
     if !(0..=0x1000000).contains(&size) {
         return Err("invalid data size".into());
     }
-    let mut data = vec![0; size as usize];
+    let bss_base = match extra.map(|b| b.init) {
+        Some(InitExpr::Const(ConstVal::I64(b))) if b > 0 && b <= size => b as usize,
+        _ => size as usize,
+    };
+    let bss_size = (size as usize - bss_base) as u64;
+    let mut data = vec![0; bss_base];
     for d in m.data.drain(..) {
         let SegmentMode::Active {
             index: 0,
@@ -216,7 +220,7 @@ fn prepare(m: &mut Module) -> Result<Vec<u8>> {
             };
         }
     }
-    Ok(data)
+    Ok((data, bss_size))
 }
 
 fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
@@ -234,33 +238,29 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
 
 fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     let mut m = njvm_io::read_module(input)?;
-    let data = prepare(&mut m)?;
+    let (data, bss_size) = prepare(&mut m)?;
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
-    // Trim trailing zero bytes into SHT_NOBITS (.bss) so large static zero-init arrays
-    // (e.g. matmul/mergesort buffers) don't bloat the ELF/Mach-O/COFF file on disk.
-    let init_len = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    let bss_size = (data.len() - init_len) as u64;
-    let static_data = if init_len == 0 && bss_size > 0 {
-        Some(StaticDataInput::bss(
-            ".bss",
-            16,
-            bss_size,
-            Some("__wcc_data".into()),
-        ))
-    } else {
-        let mut s = StaticDataInput::data(
+    let mut sections = Vec::new();
+    if !data.is_empty() || m.extern_globals.iter().any(|g| g.name == "__wcc_data") {
+        sections.push(StaticDataInput::data(
             ".data",
             16,
-            data[..init_len].to_vec(),
+            data,
             Some("__wcc_data".into()),
-        );
-        s.bss_size = bss_size;
-        Some(s)
-    };
-    let mut artifact = njvm::compile_artifact(target, &m, level, static_data)
-        .map_err(|e| format!("compile_artifact: {e:?}"))?;
+        ));
+    }
+    if bss_size > 0 || m.extern_globals.iter().any(|g| g.name == "__wcc_bss") {
+        sections.push(StaticDataInput::bss(
+            ".bss",
+            16,
+            bss_size.max(16),
+            Some("__wcc_bss".into()),
+        ));
+    }
+    let mut artifact = njvm::compile_artifact_with_sections(target, &m, level, sections)
+        .map_err(|e| format!("compile_artifact_with_sections: {e:?}"))?;
     // Use ordinary local labels for non-exported C functions.
     for sym in &mut artifact.object.symbols {
         if sym.linkage == SymbolLinkage::Local && sym.kind == SymbolKind::Function {
