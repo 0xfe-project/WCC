@@ -1360,6 +1360,16 @@ void init_macros(void) {
     define_macro("__unix", "1");
     define_macro("__ELF__", "1");
     break;
+  case TGT_DARWIN_X86_64:
+    define_macro("__x86_64__", "1");
+    define_macro("__x86_64", "1");
+    define_macro("__amd64__", "1");
+    define_macro("__amd64", "1");
+    define_macro("__APPLE__", "1");
+    define_macro("__MACH__", "1");
+    define_macro("TARGET_OS_OSX", "1");
+    define_macro("TARGET_OS_IPHONE", "0");
+    break;
   case TGT_DARWIN_ARM64:
     define_macro("__aarch64__", "1");
     define_macro("__arm64__", "1");
@@ -1375,6 +1385,21 @@ void init_macros(void) {
     define_macro("__MACH__", "1");
     define_macro("TARGET_OS_OSX", "0");
     define_macro("TARGET_OS_IPHONE", "1");
+    break;
+  case TGT_WINDOWS_X86_64:
+    define_macro("__x86_64__", "1");
+    define_macro("__x86_64", "1");
+    define_macro("__amd64__", "1");
+    define_macro("__amd64", "1");
+    define_macro("_WIN32", "1");
+    define_macro("_WIN64", "1");
+    define_macro("__LLP64__", "1");
+    break;
+  case TGT_WINDOWS_ARM64:
+    define_macro("__aarch64__", "1");
+    define_macro("_WIN32", "1");
+    define_macro("_WIN64", "1");
+    define_macro("__LLP64__", "1");
     break;
   }
   define_macro("__WCHAR_TYPE__", "unsigned int");

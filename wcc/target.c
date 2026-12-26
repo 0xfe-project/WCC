@@ -44,6 +44,20 @@ static const TargetConfig cfg_linux_arm64 = {
   .user_label_prefix = "",
 };
 
+static const TargetConfig cfg_darwin_x86_64 = {
+  .kind = TGT_DARWIN_X86_64,
+  .ir_target_name = "DarwinX86_64",
+  .ptr_size = 8,
+  .ptr_align = 8,
+  .long_size = 8,
+  .long_align = 8,
+  .ldouble_size = 16,
+  .ldouble_align = 16,
+  .link_embedded_libc = false,
+  .sys_include_subdir = "darwin-arm64",
+  .user_label_prefix = "_",
+};
+
 static const TargetConfig cfg_darwin_arm64 = {
   .kind = TGT_DARWIN_ARM64,
   .ir_target_name = "DarwinArm64",
@@ -70,6 +84,34 @@ static const TargetConfig cfg_ios_arm64 = {
   .link_embedded_libc = false,
   .sys_include_subdir = "darwin-arm64",
   .user_label_prefix = "_",
+};
+
+static const TargetConfig cfg_windows_x86_64 = {
+  .kind = TGT_WINDOWS_X86_64,
+  .ir_target_name = "WindowsX86_64",
+  .ptr_size = 8,
+  .ptr_align = 8,
+  .long_size = 4,
+  .long_align = 4,
+  .ldouble_size = 8,
+  .ldouble_align = 8,
+  .link_embedded_libc = false,
+  .sys_include_subdir = "windows-x86_64",
+  .user_label_prefix = "",
+};
+
+static const TargetConfig cfg_windows_arm64 = {
+  .kind = TGT_WINDOWS_ARM64,
+  .ir_target_name = "WindowsArm64",
+  .ptr_size = 8,
+  .ptr_align = 8,
+  .long_size = 4,
+  .long_align = 4,
+  .ldouble_size = 8,
+  .ldouble_align = 8,
+  .link_embedded_libc = false,
+  .sys_include_subdir = "windows-x86_64",
+  .user_label_prefix = "",
 };
 
 TargetConfig target = {
@@ -106,10 +148,16 @@ void init_target(const char *spec) {
     target = cfg_linux_x86_64;
   } else if (!strcmp(spec, "linux-arm64") || !strcmp(spec, "linux-aarch64")) {
     target = cfg_linux_arm64;
-  } else if (!strcmp(spec, "darwin-arm64")) {
+  } else if (!strcmp(spec, "darwin-x86_64") || !strcmp(spec, "macos-x86_64")) {
+    target = cfg_darwin_x86_64;
+  } else if (!strcmp(spec, "darwin-arm64") || !strcmp(spec, "macos-arm64") || !strcmp(spec, "darwin-aarch64")) {
     target = cfg_darwin_arm64;
   } else if (!strcmp(spec, "ios-arm64")) {
     target = cfg_ios_arm64;
+  } else if (!strcmp(spec, "windows-x86_64") || !strcmp(spec, "win64") || !strcmp(spec, "x86_64-windows")) {
+    target = cfg_windows_x86_64;
+  } else if (!strcmp(spec, "windows-arm64") || !strcmp(spec, "windows-aarch64")) {
+    target = cfg_windows_arm64;
   } else {
     error("unknown target: %s", spec);
   }

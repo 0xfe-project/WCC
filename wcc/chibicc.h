@@ -594,8 +594,11 @@ typedef enum {
   TGT_WASM32,
   TGT_LINUX_X86_64,
   TGT_LINUX_ARM64,
+  TGT_DARWIN_X86_64,
   TGT_DARWIN_ARM64,
   TGT_IOS_ARM64,
+  TGT_WINDOWS_X86_64,
+  TGT_WINDOWS_ARM64,
 } TargetKind;
 
 typedef struct {

@@ -1667,8 +1667,9 @@ static Type *builtin_va_list_type(void) {
   if (ty)
     return ty;
 
-  // Apple Darwin ARM64 passes variadic arguments on the stack; va_list is char *.
-  if (target.kind == TGT_DARWIN_ARM64 || target.kind == TGT_IOS_ARM64) {
+  // Apple Darwin ARM64 and Windows (x64/ARM64) use char * for va_list.
+  if (target.kind == TGT_DARWIN_ARM64 || target.kind == TGT_IOS_ARM64 ||
+      target.kind == TGT_WINDOWS_X86_64 || target.kind == TGT_WINDOWS_ARM64) {
     ty = pointer_to(ty_char);
     return ty;
   }
