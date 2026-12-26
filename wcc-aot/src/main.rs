@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -255,6 +255,9 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     let obj = aot_core::emit_artifact_object(&artifact)?;
     Ok((target, obj))
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::path::PathBuf;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
