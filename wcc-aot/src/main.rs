@@ -238,12 +238,27 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
-    let static_data = Some(StaticDataInput::data(
-        ".data",
-        16,
-        data,
-        Some("__wcc_data".into()),
-    ));
+    // Trim trailing zero bytes into SHT_NOBITS (.bss) so large static zero-init arrays
+    // (e.g. matmul/mergesort buffers) don't bloat the ELF/Mach-O/COFF file on disk.
+    let init_len = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let bss_size = (data.len() - init_len) as u64;
+    let static_data = if init_len == 0 && bss_size > 0 {
+        Some(StaticDataInput::bss(
+            ".bss",
+            16,
+            bss_size,
+            Some("__wcc_data".into()),
+        ))
+    } else {
+        let mut s = StaticDataInput::data(
+            ".data",
+            16,
+            data[..init_len].to_vec(),
+            Some("__wcc_data".into()),
+        );
+        s.bss_size = bss_size;
+        Some(s)
+    };
     let mut artifact = njvm::compile_artifact(target, &m, level, static_data)
         .map_err(|e| format!("compile_artifact: {e:?}"))?;
     // Use ordinary local labels for non-exported C functions.
