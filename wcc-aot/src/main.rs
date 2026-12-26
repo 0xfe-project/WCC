@@ -1,8 +1,11 @@
 use codegen_core::*;
 use njvm_ir::*;
 use std::{
-    env, fs,
-    io::{self, Read, Write},
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
     process::Command,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -51,10 +54,94 @@ fn prepare(m: &mut Module) -> Result<Vec<u8>> {
     }
     m.stack_pointer = None;
     m.globals.clear();
+    // Rename user `main` -> `aot_main` and synthesize `main` wrapper + `aot_trap`
+    // directly in NJVM IR so no external libaot_rt.a archive or C compiler is required.
+    let mut main_fn_idx = None;
     for e in &mut m.exports {
         if e.name == "main" {
             e.name = "aot_main".into();
+            main_fn_idx = Some(e.index);
         }
+    }
+    if let Some(aot_main_idx) = main_fn_idx {
+        let user_params = m.functions[aot_main_idx as usize].params.clone();
+        let user_results = m.functions[aot_main_idx as usize].results.clone();
+        let call_args: Vec<Expr> = (0..user_params.len())
+            .map(|i| Expr::LocalGet(i as u32))
+            .collect();
+        let ret_ty = user_results.first().copied();
+        let mut body = Vec::new();
+        let mut locals = Vec::new();
+        if let Some(ty) = ret_ty {
+            let ret_local = user_params.len() as u32;
+            locals.push(ty);
+            body.push(Op::LocalSet {
+                idx: ret_local,
+                val: Expr::Call {
+                    func_idx: aot_main_idx,
+                    args: call_args,
+                },
+            });
+            body.push(Op::Return {
+                vals: vec![Expr::LocalGet(ret_local)],
+            });
+        } else {
+            body.push(Op::Call {
+                func_idx: aot_main_idx,
+                args: call_args,
+            });
+            body.push(Op::Return { vals: vec![] });
+        }
+        let wrapper_idx = m.functions.len() as u32;
+        m.functions.push(Function {
+            params: user_params,
+            results: user_results,
+            locals,
+            body,
+        });
+        m.exports.push(Export {
+            name: "main".into(),
+            kind: ExportKind::Function,
+            index: wrapper_idx,
+        });
+    }
+    let has_aot_trap_export = m.exports.iter().any(|e| e.name == "aot_trap");
+    if !has_aot_trap_export {
+        let exit_sig = m.call_c_sigs.len() as u32;
+        m.call_c_sigs.push(CallCSig {
+            params: vec![AbiType::I32],
+            ret: AbiType::Void,
+            fixed_args: None,
+        });
+        let exit_extern = m.extern_funcs.len() as u32;
+        m.extern_funcs.push(ExternFunc {
+            name: "_Exit".into(),
+            sig: exit_sig,
+        });
+        let trap_func_idx = m.functions.len() as u32;
+        m.functions.push(Function {
+            params: vec![],
+            results: vec![],
+            locals: vec![],
+            body: vec![
+                Op::CallC {
+                    func_idx: exit_extern,
+                    sig_override: None,
+                    args: vec![Expr::Const {
+                        ty: Type::I32,
+                        val: ConstVal::I32(125),
+                    }],
+                    sret_dst: None,
+                    ret_local: None,
+                },
+                Op::Return { vals: vec![] },
+            ],
+        });
+        m.exports.push(Export {
+            name: "aot_trap".into(),
+            kind: ExportKind::Function,
+            index: trap_func_idx,
+        });
     }
     for f in &mut m.functions {
         for op in &mut f.body {
@@ -169,17 +256,190 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     Ok((target, obj))
 }
 
-const AOT_RT_SHIM_C: &str = r#"
-#include <stdlib.h>
-extern int aot_main(int argc, char **argv);
-int main(int argc, char **argv) { return aot_main(argc, argv); }
-void aot_trap(void) { _Exit(125); }
-"#;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
+    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn find_gcc_crt_dir() -> Option<PathBuf> {
+    for base in [
+        "/usr/lib/gcc/x86_64-pc-linux-gnu",
+        "/usr/lib/gcc/x86_64-linux-gnu",
+        "/usr/lib/gcc/x86_64-redhat-linux",
+        "/usr/lib64/gcc/x86_64-suse-linux",
+    ] {
+        let Ok(entries) = fs::read_dir(base) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("crtbeginS.o").exists() || p.join("crtbegin.o").exists())
+            .collect();
+        dirs.sort();
+        if let Some(d) = dirs.pop() {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Link a Linux x86_64 ELF executable in-process using embedded `mold-elf-x86_64`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
+    let dyn_linker = find_first_existing(&[
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    ])
+    .ok_or("cannot locate ld-linux-x86-64.so.2")?;
+
+    let crt_dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib64", "/lib"];
+    let find_crt = |name: &str| -> Option<PathBuf> {
+        crt_dirs
+            .iter()
+            .map(|d| Path::new(d).join(name))
+            .find(|p| p.exists())
+    };
+    let gcc_dir = find_gcc_crt_dir();
+
+    let scrt1 = find_crt("Scrt1.o")
+        .or_else(|| find_crt("crt1.o"))
+        .ok_or("cannot locate Scrt1.o or crt1.o")?;
+    let crti = find_crt("crti.o");
+    let crtn = find_crt("crtn.o");
+    let crtbegin = gcc_dir
+        .as_ref()
+        .and_then(|d| {
+            let s = d.join("crtbeginS.o");
+            if s.exists() {
+                Some(s)
+            } else {
+                let n = d.join("crtbegin.o");
+                n.exists().then_some(n)
+            }
+        });
+    let crtend = gcc_dir
+        .as_ref()
+        .and_then(|d| {
+            let s = d.join("crtendS.o");
+            if s.exists() {
+                Some(s)
+            } else {
+                let n = d.join("crtend.o");
+                n.exists().then_some(n)
+            }
+        });
+
+    let mut argv: Vec<OsString> = vec![
+        "wcc-aot".into(),
+        "-m".into(),
+        "elf_x86_64".into(),
+        "--eh-frame-hdr".into(),
+        "--hash-style=gnu".into(),
+        "-dynamic-linker".into(),
+        dyn_linker.into_os_string(),
+        "-pie".into(),
+        "-o".into(),
+        out.as_os_str().to_os_string(),
+    ];
+    for d in crt_dirs {
+        if Path::new(d).is_dir() {
+            argv.push(format!("-L{d}").into());
+        }
+    }
+    if let Some(d) = &gcc_dir {
+        argv.push(format!("-L{}", d.display()).into());
+    }
+    argv.push(scrt1.into_os_string());
+    if let Some(p) = crti {
+        argv.push(p.into_os_string());
+    }
+    if let Some(p) = crtbegin {
+        argv.push(p.into_os_string());
+    }
+    argv.push(obj_path.as_os_str().to_os_string());
+    argv.push("-lc".into());
+    argv.push("-lm".into());
+    if let Some(p) = crtend {
+        argv.push(p.into_os_string());
+    }
+    if let Some(p) = crtn {
+        argv.push(p.into_os_string());
+    }
+
+    mold_elf::driver::main(argv, "x86_64", |_target, cmdline| {
+        mold_elf_x86_64::link(cmdline)
+    });
+    Ok(())
+}
+
+/// Link a macOS AArch64 Mach-O executable in-process using embedded `mold-macho-arm64`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn link_macos_arm64_mold(obj_path: &Path, out: &Path) -> Result<()> {
+    let sdk = env::var("SDKROOT")
+        .ok()
+        .filter(|s| Path::new(s).is_dir())
+        .or_else(|| {
+            [
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            ]
+            .into_iter()
+            .find(|p| Path::new(p).is_dir())
+            .map(String::from)
+        })
+        .ok_or("cannot locate MacOSX.sdk (set SDKROOT)")?;
+
+    let argv: Vec<OsString> = vec![
+        "wcc-aot".into(),
+        "-dynamic".into(),
+        "-arch".into(),
+        "arm64".into(),
+        "-platform_version".into(),
+        "macos".into(),
+        "14.0.0".into(),
+        "14.0.0".into(),
+        "-syslibroot".into(),
+        sdk.into(),
+        "-o".into(),
+        out.as_os_str().to_os_string(),
+        obj_path.as_os_str().to_os_string(),
+        "-lSystem".into(),
+    ];
+
+    mold_macho::driver::main(argv, std::iter::once("arm64"), |_arch, parsed| {
+        mold_macho_arm64::link(parsed);
+    });
+    Ok(())
+}
+
+/// Link a Windows x86_64 PE/COFF executable in-process using embedded `mold-coff-x86_64`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn link_windows_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
+    let mut argv: Vec<OsString> = vec![
+        "wcc-aot".into(),
+        format!("/out:{}", out.display()).into(),
+        "/subsystem:console".into(),
+        "/machine:x64".into(),
+        "/defaultlib:libcmt".into(),
+        "/defaultlib:legacy_stdio_definitions".into(),
+        obj_path.as_os_str().to_os_string(),
+    ];
+    if let Ok(lib) = env::var("LIB") {
+        for dir in lib.split(';').filter(|s| !s.is_empty()) {
+            argv.push(format!("/libpath:{dir}").into());
+        }
+    }
+    mold_coff_x86_64::link(argv);
+    Ok(())
+}
 
 fn main() -> Result<()> {
-    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     let mut emit_obj_only = false;
-    let mut out_opt: Option<std::ffi::OsString> = None;
+    let mut out_opt: Option<OsString> = None;
     for a in args {
         if a == "-c" || a == "--emit-obj" {
             emit_obj_only = true;
@@ -188,7 +448,7 @@ fn main() -> Result<()> {
         }
     }
     let out = out_opt.ok_or("missing output")?;
-    let out_path = std::path::Path::new(&out);
+    let out_path = Path::new(&out);
     if matches!(
         out_path.extension().and_then(|e| e.to_str()),
         Some("o" | "obj")
@@ -213,68 +473,50 @@ fn main() -> Result<()> {
     let obj_path = env::temp_dir().join(format!("program-{pid}.{ext}"));
     fs::write(&obj_path, &obj_bytes)?;
 
-    let status = match target.os {
-        TargetOs::Linux => {
-            let rt = env::current_exe()?.with_file_name("libaot_rt.a");
-            let mut cmd = Command::new("cc");
-            if let Ok(ld) = env::var("WCC_LINKER") {
-                if !ld.trim().is_empty() {
-                    cmd.arg(format!("-fuse-ld={}", ld.trim()));
-                }
-            }
-            cmd.arg(&obj_path).arg(rt).arg("-o").arg(&out).status()
-        }
-        TargetOs::Windows => {
-            let zig_target = match target.arch {
-                TargetArch::X86_64 => "x86_64-windows-gnu",
-                TargetArch::AArch64 => "aarch64-windows-gnu",
-                _ => return Err("unsupported Windows arch".into()),
-            };
-            let shim_path = env::temp_dir().join(format!("aot-rt-{pid}.c"));
-            fs::write(&shim_path, AOT_RT_SHIM_C)?;
-            let st = Command::new("zig")
-                .args(["cc", "-target", zig_target])
-                .arg(&obj_path)
-                .arg(&shim_path)
-                .arg("-o")
-                .arg(&out)
-                .status();
-            let _ = fs::remove_file(&shim_path);
-            st
-        }
-        TargetOs::Darwin | TargetOs::Ios => {
-            let shim_path = env::temp_dir().join(format!("aot-rt-{pid}.c"));
-            fs::write(&shim_path, AOT_RT_SHIM_C)?;
-            let st = if cfg!(target_os = "macos") {
-                Command::new("cc")
-                    .arg(&obj_path)
-                    .arg(&shim_path)
-                    .arg("-o")
-                    .arg(&out)
-                    .status()
-            } else {
-                let zig_target = match target.arch {
-                    TargetArch::AArch64 => "aarch64-macos",
-                    TargetArch::X86_64 => "x86_64-macos",
-                    _ => return Err("unsupported Darwin arch".into()),
-                };
-                Command::new("zig")
-                    .args(["cc", "-target", zig_target])
-                    .arg(&obj_path)
-                    .arg(&shim_path)
-                    .arg("-o")
-                    .arg(&out)
-                    .status()
-            };
-            let _ = fs::remove_file(&shim_path);
-            st
-        }
-        _ => return Err("unsupported link target".into()),
-    };
+    // Native host linking uses embedded mold (zero dependency on system cc/ld).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if target.os == TargetOs::Linux && target.arch == TargetArch::X86_64 {
+        let res = link_linux_x86_64_mold(&obj_path, out_path);
+        let _ = fs::remove_file(&obj_path);
+        return res;
+    }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if target.os == TargetOs::Darwin && target.arch == TargetArch::AArch64 {
+        let res = link_macos_arm64_mold(&obj_path, out_path);
+        let _ = fs::remove_file(&obj_path);
+        return res;
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if target.os == TargetOs::Windows && target.arch == TargetArch::X86_64 {
+        let res = link_windows_x86_64_mold(&obj_path, out_path);
+        let _ = fs::remove_file(&obj_path);
+        return res;
+    }
+
+    // Cross-target fallback (when target != host OS/arch): use zig cc with bundled cross CRT.
+    let zig_target = match (target.os, target.arch) {
+        (TargetOs::Windows, TargetArch::X86_64) => "x86_64-windows-gnu",
+        (TargetOs::Windows, TargetArch::AArch64) => "aarch64-windows-gnu",
+        (TargetOs::Darwin, TargetArch::AArch64) => "aarch64-macos",
+        (TargetOs::Darwin, TargetArch::X86_64) => "x86_64-macos",
+        (TargetOs::Linux, TargetArch::X86_64) => "x86_64-linux-gnu",
+        (TargetOs::Linux, TargetArch::AArch64) => "aarch64-linux-gnu",
+        _ => {
+            let _ = fs::remove_file(&obj_path);
+            return Err("unsupported cross-link target".into());
+        }
+    };
+    let status = Command::new("zig")
+        .args(["cc", "-target", zig_target])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&out)
+        .status();
     let _ = fs::remove_file(&obj_path);
     if !status?.success() {
-        return Err("system link failed".into());
+        return Err("cross link failed".into());
     }
     Ok(())
 }

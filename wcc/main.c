@@ -5,6 +5,9 @@
 #include "embed.h"
 #include "njvm.h"
 #include "cache.h"
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 StringArray include_paths;
 StringArray deps;
@@ -364,7 +367,7 @@ int main(int argc, char **argv) {
   cache_set_program_path(argv[0]);
   parse_args(argc, argv);
   init_target(opt_target);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
   // Preserve the .mp and .njvm conventions used by existing IR consumers.
   // Enable AOT linking for any Native64 target when not emitting raw IR.
   bool is_native_target = target.kind != TGT_WASM32 && opt_target && strcmp(opt_target, "njvm") != 0;
@@ -533,14 +536,20 @@ int main(int argc, char **argv) {
     Mp mp;
     mp_init(&mp);
     njvm_emit_module(prog, &mp);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     if (native_link) {
       // Hand the IR to the sibling driver without a shell.
       char path[4096];
+#if defined(__APPLE__)
+      uint32_t sz = sizeof(path);
+      if (_NSGetExecutablePath(path, &sz) != 0)
+        error("cannot locate wcc executable");
+#else
       ssize_t n = readlink("/proc/self/exe", path, sizeof(path)-1);
       if (n < 0 || n == sizeof(path)-1)
         error("cannot locate wcc executable");
       path[n] = 0;
+#endif
       char *driver = format("%s/wcc-aot", dirname(path));
       FILE *ir = tmpfile();
       if (!ir)
