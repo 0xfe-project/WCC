@@ -238,12 +238,12 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
-    let static_data = Some(StaticDataInput {
-        section_name: ".data".into(),
-        align: 16,
-        bytes: data,
-        bind_extern_symbol: Some("__wcc_data".into()),
-    });
+    let static_data = Some(StaticDataInput::data(
+        ".data",
+        16,
+        data,
+        Some("__wcc_data".into()),
+    ));
     let mut artifact = njvm::compile_artifact(target, &m, level, static_data)
         .map_err(|e| format!("compile_artifact: {e:?}"))?;
     // Use ordinary local labels for non-exported C functions.
