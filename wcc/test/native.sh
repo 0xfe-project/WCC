@@ -30,3 +30,10 @@ grep -E 'paddd|add[[:space:]]+v[0-9]+[.]4s' "$work/disasm"
 ./wcc --target=native --emit-njvm test/native/libc.c -o "$work/ir"
 ./wcc --target=native test/native/libc.c -o "$work/libc.mp"
 cmp "$work/ir" "$work/libc.mp"
+for lvl in 0 1 2; do
+  NJVM_OPT_LEVEL="$lvl" ./wcc -c test/native/abi_export_wcc.c -o "$work/abi_export_o$lvl.o"
+  cc test/native/abi_export_gcc.c "$work/abi_export_o$lvl.o" -o "$work/abi_export_o$lvl"
+  "$work/abi_export_o$lvl" >"$work/abi_out"
+  grep -qx 'abi_export: ok' "$work/abi_out"
+done
+echo "abi_export (u128 + S16/D16/M16/S24 across O0-O2): passed"

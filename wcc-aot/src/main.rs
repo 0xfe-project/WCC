@@ -246,17 +246,25 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
     let data_relocs = std::mem::take(&mut m.data_relocs);
     let data_symbols = std::mem::take(&mut m.data_symbols);
     let weak_exports = std::mem::take(&mut m.weak_exports);
+    let tls_data = std::mem::take(&mut m.tls_data);
+    let tls_bss_size = m.tls_bss_size;
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
     let mut sections = Vec::new();
     let need_data = !data.is_empty()
         || !data_relocs.is_empty()
-        || data_symbols.iter().any(|s| !s.is_bss)
+        || data_symbols.iter().any(|s| !s.is_tls && !s.is_bss)
         || m.extern_globals.iter().any(|g| g.name == "__wcc_data");
     let need_bss = bss_size > 0
-        || data_symbols.iter().any(|s| s.is_bss)
+        || data_symbols.iter().any(|s| !s.is_tls && s.is_bss)
         || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
+    let need_tdata = !tls_data.is_empty()
+        || data_symbols.iter().any(|s| s.is_tls && !s.is_bss)
+        || m.extern_globals.iter().any(|g| g.name == "__wcc_tdata");
+    let need_tbss = tls_bss_size > 0
+        || data_symbols.iter().any(|s| s.is_tls && s.is_bss)
+        || m.extern_globals.iter().any(|g| g.name == "__wcc_tbss");
     if need_data {
         sections.push(StaticDataInput::data(
             ".data",
@@ -273,6 +281,22 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
             Some("__wcc_bss".into()),
         ));
     }
+    if need_tdata {
+        sections.push(StaticDataInput::tls_data(
+            ".tdata",
+            16,
+            tls_data,
+            Some("__wcc_tdata".into()),
+        ));
+    }
+    if need_tbss {
+        sections.push(StaticDataInput::tls_bss(
+            ".tbss",
+            16,
+            tls_bss_size.max(16),
+            Some("__wcc_tbss".into()),
+        ));
+    }
     let mut artifact = njvm::compile_artifact_with_sections(target, &m, level, sections)
         .map_err(|e| format!("compile_artifact_with_sections: {e:?}"))?;
     let data_sec_id = artifact
@@ -286,6 +310,18 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
         .sections
         .iter()
         .find(|s| s.kind == SectionKind::Bss && s.name == ".bss")
+        .map(|s| s.id);
+    let tdata_sec_id = artifact
+        .object
+        .sections
+        .iter()
+        .find(|s| s.kind == SectionKind::TlsData && s.name == ".tdata")
+        .map(|s| s.id);
+    let tbss_sec_id = artifact
+        .object
+        .sections
+        .iter()
+        .find(|s| s.kind == SectionKind::TlsBss && s.name == ".tbss")
         .map(|s| s.id);
 
     // Apply static data relocations (local data/BSS pointers, local function pointers, extern symbols).
@@ -321,19 +357,28 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
         }
     }
 
-    // Export global data/BSS symbols for cross-TU linking.
+    // Export global data/BSS/TLS symbols for cross-TU linking.
     for ds in data_symbols {
-        let sec = if ds.is_bss {
-            bss_sec_id.ok_or("BSS data symbol without .bss section")?
-        } else {
-            data_sec_id.ok_or("Data symbol without .data section")?
-        };
         let linkage = if ds.weak {
             SymbolLinkage::Weak
         } else {
             SymbolLinkage::Global
         };
-        artifact.define_data_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+        if ds.is_tls {
+            let sec = if ds.is_bss {
+                tbss_sec_id.ok_or("TBSS TLS symbol without .tbss section")?
+            } else {
+                tdata_sec_id.ok_or("TDATA TLS symbol without .tdata section")?
+            };
+            artifact.define_tls_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+        } else {
+            let sec = if ds.is_bss {
+                bss_sec_id.ok_or("BSS data symbol without .bss section")?
+            } else {
+                data_sec_id.ok_or("Data symbol without .data section")?
+            };
+            artifact.define_data_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+        }
     }
 
     // Mark weak function exports.

@@ -218,6 +218,7 @@ typedef struct {
   const char *name;
   const char *ty;
   bool mutable;
+  bool is_tls;
   uint32_t size;
   uint32_t align;
 } ExternGlobalEnt;
@@ -251,6 +252,26 @@ typedef struct {
 
 static DataRelocEnt *data_relocs;
 static int ndata_relocs, data_reloc_cap;
+
+typedef struct {
+  uint32_t func_idx;
+  uint32_t sig_idx;
+} FuncCAbiSigEnt;
+
+static FuncCAbiSigEnt *func_c_abi_sigs;
+static int nfunc_c_abi_sigs, func_c_abi_sig_cap;
+
+static void push_func_c_abi_sig(uint32_t func_idx, uint32_t sig_idx) {
+  if (nfunc_c_abi_sigs == func_c_abi_sig_cap) {
+    func_c_abi_sig_cap = func_c_abi_sig_cap ? func_c_abi_sig_cap * 2 : 8;
+    func_c_abi_sigs = realloc(func_c_abi_sigs, (size_t)func_c_abi_sig_cap * sizeof(*func_c_abi_sigs));
+    if (!func_c_abi_sigs)
+      error("out of memory");
+  }
+  func_c_abi_sigs[nfunc_c_abi_sigs].func_idx = func_idx;
+  func_c_abi_sigs[nfunc_c_abi_sigs].sig_idx = sig_idx;
+  nfunc_c_abi_sigs++;
+}
 
 static void push_data_reloc(uint64_t offset, DataRelocKind kind, uint64_t target_val,
                             const char *extern_name, int64_t addend) {
@@ -346,6 +367,8 @@ static const char *sp_ir_ty(void) {
 static int tls_base;
 static long bss_base;
 static int tls_size;
+static long native_tdata_size;
+static long native_tbss_size;
 static int tls_align = 1;
 
 // The NJVM-IR type of a C scalar. A pointer is an i32: a wasm32 address.
@@ -940,8 +963,11 @@ static uint32_t intern_extern_func(const char *name, Type *fnty) {
 
 static uint32_t intern_extern_global(Obj *var) {
   for (int i = 0; i < nextern_globals; i++)
-    if (!strcmp(extern_globals[i].name, var->name))
+    if (!strcmp(extern_globals[i].name, var->name)) {
+      if (var->is_tls)
+        extern_globals[i].is_tls = true;
       return (uint32_t)i;
+    }
   if (nextern_globals == extern_global_cap) {
     extern_global_cap = extern_global_cap ? extern_global_cap * 2 : 8;
     extern_globals = realloc(extern_globals, (size_t)extern_global_cap * sizeof(*extern_globals));
@@ -952,6 +978,7 @@ static uint32_t intern_extern_global(Obj *var) {
   eg->name = var->name;
   eg->ty = (var->ty && is_scalar(var->ty)) ? ir_ty(var->ty) : PTR_TY;
   eg->mutable = true;
+  eg->is_tls = var->is_tls;
   eg->size = (var->ty && var->ty->size > 0) ? (uint32_t)var->ty->size : (uint32_t)target.ptr_size;
   uint32_t al = var->align >= 1 ? (uint32_t)var->align
                 : (var->ty && var->ty->align >= 1 ? (uint32_t)var->ty->align : 1u);
@@ -1279,7 +1306,17 @@ static E *gen_addr(Node *node) {
                               !strcmp(sty, PTR_TY) ? e_ptr(delta) : e_i32(delta)), PTR_TY);
     }
     if (native_link) {
-      if (!def->is_tls && !def->init_data && bss_base > 0 && def->offset >= bss_base) {
+      if (def->is_tls) {
+        if (!def->is_static && is_weak_symbol(def->name))
+          return e_extern_global_addr(intern_extern_global(def));
+        if (def->init_data) {
+          Obj tdata = {.name = "__wcc_tdata", .align = 16, .is_tls = true};
+          return e_addr(e_extern_global_addr(intern_extern_global(&tdata)), def->offset);
+        }
+        Obj tbss = {.name = "__wcc_tbss", .align = 16, .is_tls = true};
+        return e_addr(e_extern_global_addr(intern_extern_global(&tbss)), def->offset);
+      }
+      if (!def->init_data && bss_base > 0 && def->offset >= bss_base) {
         Obj bss = {.name = "__wcc_bss", .align = 16};
         return e_addr(e_extern_global_addr(intern_extern_global(&bss)), def->offset - (int)bss_base);
       }
@@ -1804,7 +1841,8 @@ static E *gen_binary_i128(Node *node) {
   if (node->kind == ND_SHL || node->kind == ND_SHR) {
     E *sh_e = gen_expr(node->rhs);
     int sh = new_temp("U64");
-    E *sh_u64 = !strcmp(sh_e->ty, "U64") ? sh_e
+    E *sh_u64 = node->rhs->ty->kind == TY_INT128 ? as_type(e_load("I64", sh_e, 0, 0), "U64")
+              : !strcmp(sh_e->ty, "U64") ? sh_e
               : !strcmp(sh_e->ty, "I64") ? as_type(sh_e, "U64")
               : e_convert("U32", "U64", as_type(sh_e, "U32"));
     set_local((uint32_t)sh, e_binary("And", "U64", sh_u64, as_type(e_i64(127), "U64")));
@@ -2363,6 +2401,17 @@ static E *gen_call_c_indirect(Node *node) {
   return result;
 }
 
+static bool fn_needs_c_abi_sig(Type *fnty) {
+  if (!native_link || !fnty || fnty->kind != TY_FUNC || takes_varargs(fnty))
+    return false;
+  if (is_aggregate(fnty->return_ty))
+    return true;
+  for (Type *p = fnty->params; p; p = p->next)
+    if (is_aggregate(p))
+      return true;
+  return false;
+}
+
 static E *gen_call(Node *node) {
   Node *callee = node->lhs;
   // A call to alloca is a stack-pointer move, not a call: the name has no body,
@@ -2376,6 +2425,8 @@ static E *gen_call(Node *node) {
     Obj *def = definition_of(callee->var);
     if (!def->is_definition && !def->import_module && !def->is_alias)
       return gen_call_c(node, def);
+    if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
+      return gen_call_c_indirect(node);
   }
   if (!direct && native_link)
     return gen_call_c_indirect(node);
@@ -3379,11 +3430,34 @@ static void assign_global_offsets(Obj *prog) {
 
   int top = align_to(GLOBAL_BASE, tls_align);
   tls_base = top;
-  // Pass 0: TLS variables
+  native_tdata_size = 0;
+  native_tbss_size = 0;
+  if (native_link) {
+    // In native ELF mode, TLS variables live in dedicated .tdata and .tbss sections
+    // with offsets starting at 0, separate from .data and .bss.
+    long tdata_top = 0, tbss_top = 0;
+    for (Obj *var = prog; var; var = var->next) {
+      if (var->is_function || !var->is_definition || !var->is_tls)
+        continue;
+      int align = var->align < 1 ? 1 : var->align;
+      if (var->init_data) {
+        tdata_top = align_to((int)tdata_top, align);
+        var->offset = (int)tdata_top;
+        tdata_top += var->ty->size;
+      } else {
+        tbss_top = align_to((int)tbss_top, align);
+        var->offset = (int)tbss_top;
+        tbss_top += var->ty->size;
+      }
+    }
+    native_tdata_size = tdata_top;
+    native_tbss_size = tbss_top;
+  }
+  // Pass 0: TLS variables (non-native Wasm mode only)
   // Pass 1: non-TLS initialized globals (with init_data)
   // Pass 2: non-TLS zero-initialized globals (BSS, no init_data)
   // Placing zero-initialized globals last lets native AOT trim trailing zeros into SHT_NOBITS (.bss).
-  for (int pass = 0; pass < 3; pass++) {
+  for (int pass = native_link ? 1 : 0; pass < 3; pass++) {
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition)
         continue;
@@ -3568,6 +3642,22 @@ static void emit_function(Obj *fn) {
   if (takes_varargs(fn->ty))
     va_param = add_local(PTR_TY);
   nparams = nlocals;
+
+  if (fn_needs_c_abi_sig(fn->ty)) {
+    int np = 0;
+    for (Obj *p = first_param; p; p = p->next)
+      np++;
+    AbiTypeVal *pabis = np ? calloc((size_t)np, sizeof(*pabis)) : NULL;
+    if (np && !pabis)
+      error("out of memory");
+    int k = 0;
+    for (Obj *p = first_param; p; p = p->next)
+      pabis[k++] = c_type_to_abi(p->ty);
+    AbiTypeVal ret_abi = c_type_to_abi(fn->ty->return_ty);
+    uint32_t sig_idx = intern_call_c_sig(pabis, np, ret_abi, -1);
+    free(pabis);
+    push_func_c_abi_sig(func_index(fn), sig_idx);
+  }
 
   // A variable the escape analysis proved no one can reach through memory is a
   // value, and a value belongs in a wasm local -- which is a register. Reading
@@ -4153,6 +4243,8 @@ void njvm_emit_module(Obj *prog, Mp *m) {
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition || !var->init_data)
         continue;
+      if (native_link && var->is_tls)
+        continue;
       int seg = mp_begin_map(out);
       mp_key(out, "mode");
       if (opt_shared_memory) {
@@ -4365,8 +4457,12 @@ void njvm_emit_module(Obj *prog, Mp *m) {
       for (Obj *var = prog; var; var = var->next) {
         if (var->is_function || !var->is_definition || var->is_static || var->is_provided)
           continue;
-        bool in_bss = !var->is_tls && !var->init_data && bss_base > 0 && var->offset >= bss_base;
-        uint64_t off = in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset;
+        bool in_bss = var->is_tls
+                          ? !var->init_data
+                          : (!var->init_data && bss_base > 0 && var->offset >= bss_base);
+        uint64_t off = var->is_tls
+                           ? (uint64_t)var->offset
+                           : (in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset);
         int sm = mp_begin_map(out);
         mp_key(out, "name");
         mp_str(out, var->name, strlen(var->name));
@@ -4376,9 +4472,11 @@ void njvm_emit_module(Obj *prog, Mp *m) {
         mp_uint(out, (uint64_t)var->ty->size);
         mp_key(out, "is_bss");
         mp_bool(out, in_bss);
+        mp_key(out, "is_tls");
+        mp_bool(out, var->is_tls);
         mp_key(out, "weak");
         mp_bool(out, is_weak_symbol(var->name));
-        mp_end_container(out, sm, 5);
+        mp_end_container(out, sm, 6);
       }
       mp_end_container(out, a, (size_t)ndsyms);
       fields++;
@@ -4408,6 +4506,55 @@ void njvm_emit_module(Obj *prog, Mp *m) {
           mp_str(out, name, strlen(name));
       }
       mp_end_container(out, a, (size_t)nweak);
+      fields++;
+    }
+
+    if (nfunc_c_abi_sigs > 0) {
+      mp_key(out, "func_c_abi_sigs");
+      int a = mp_begin_arr(out);
+      for (int i = 0; i < nfunc_c_abi_sigs; i++) {
+        int pair = mp_begin_arr(out);
+        mp_uint(out, func_c_abi_sigs[i].func_idx);
+        mp_uint(out, func_c_abi_sigs[i].sig_idx);
+        mp_end_container(out, pair, 2);
+      }
+      mp_end_container(out, a, (size_t)nfunc_c_abi_sigs);
+      fields++;
+    }
+
+    int netls = 0;
+    for (int i = 0; i < nextern_globals; i++)
+      if (extern_globals[i].is_tls)
+        netls++;
+    if (netls > 0) {
+      mp_key(out, "extern_tls_globals");
+      int a = mp_begin_arr(out);
+      for (int i = 0; i < nextern_globals; i++)
+        if (extern_globals[i].is_tls)
+          mp_uint(out, (uint32_t)i);
+      mp_end_container(out, a, (size_t)netls);
+      fields++;
+    }
+    if (native_tdata_size > 0) {
+      unsigned char *tbuf = calloc((size_t)native_tdata_size, 1);
+      if (!tbuf)
+        error("out of memory");
+      for (Obj *var = prog; var; var = var->next) {
+        if (var->is_function || !var->is_definition || !var->is_tls || !var->init_data)
+          continue;
+        memcpy(tbuf + var->offset, var->init_data, (size_t)var->ty->size);
+      }
+      mp_key(out, "tls_data");
+      int a = mp_begin_arr(out);
+      for (long i = 0; i < native_tdata_size; i++)
+        mp_uint(out, tbuf[i]);
+      mp_end_container(out, a, (size_t)native_tdata_size);
+      free(tbuf);
+      fields++;
+    }
+    if (native_tbss_size > 0) {
+      mp_key(out, "tls_bss_size");
+      mp_uint(out, (uint64_t)native_tbss_size);
       fields++;
     }
   }
