@@ -240,7 +240,11 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
     }
 }
 
-fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
+fn compile(
+    input: &[u8],
+    emit_obj_only: bool,
+    function_sections: bool,
+) -> Result<(TargetSpec, Vec<u8>)> {
     let mut m = njvm_io::read_module(input)?;
     let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
     let data_relocs = std::mem::take(&mut m.data_relocs);
@@ -252,35 +256,114 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
     let mut sections = Vec::new();
-    let need_data = !data.is_empty()
-        || !data_relocs.is_empty()
-        || data_symbols.iter().any(|s| !s.is_tls && !s.is_bss)
-        || m.extern_globals.iter().any(|g| g.name == "__wcc_data");
-    let need_bss = bss_size > 0
-        || data_symbols.iter().any(|s| !s.is_tls && s.is_bss)
-        || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
+    let split_data = data_symbols.iter().any(|s| !s.is_tls && s.bind_name.is_some())
+        && !matches!(target.os, TargetOs::Darwin | TargetOs::Ios);
+
+    // Track section order for O(1) lookup after attach_sections_batch.
+    enum SecTag {
+        MonolithicData,
+        MonolithicBss,
+        TlsData,
+        TlsBss,
+        SplitObj(usize), // index into data_symbols
+    }
+    let mut sec_tags: Vec<SecTag> = Vec::new();
+
+    if split_data {
+        for (i, ds) in data_symbols.iter().enumerate() {
+            if ds.is_tls {
+                continue;
+            }
+            let Some(ref bname) = ds.bind_name else {
+                continue;
+            };
+            let align = if ds.align > 0 {
+                ds.align.next_power_of_two()
+            } else {
+                16
+            };
+            let sec_name = if ds.is_bss {
+                if ds.is_local {
+                    format!(".bss.{bname}")
+                } else {
+                    format!(".bss.{}", ds.name)
+                }
+            } else if ds.is_local {
+                format!(".data.{bname}")
+            } else {
+                format!(".data.{}", ds.name)
+            };
+            let bind_opt = if !ds.is_local && ds.weak {
+                None
+            } else {
+                Some(bname.clone())
+            };
+            if ds.is_bss {
+                sections.push(StaticDataInput::bss(sec_name, align, ds.size, bind_opt));
+            } else {
+                let start = ds.offset as usize;
+                let end = start + ds.size as usize;
+                let slice = data
+                    .get(start..end)
+                    .ok_or("split data symbol out of bounds")?
+                    .to_vec();
+                sections.push(StaticDataInput::data(sec_name, align, slice, bind_opt));
+            }
+            sec_tags.push(SecTag::SplitObj(i));
+        }
+        // Fallback monolithic sections only if code still explicitly references __wcc_data/__wcc_bss.
+        if m.extern_globals.iter().any(|g| g.name == "__wcc_data") {
+            sections.push(StaticDataInput::data(
+                ".data",
+                16,
+                data,
+                Some("__wcc_data".into()),
+            ));
+            sec_tags.push(SecTag::MonolithicData);
+        }
+        if m.extern_globals.iter().any(|g| g.name == "__wcc_bss") {
+            sections.push(StaticDataInput::bss(
+                ".bss",
+                16,
+                bss_size.max(16),
+                Some("__wcc_bss".into()),
+            ));
+            sec_tags.push(SecTag::MonolithicBss);
+        }
+    } else {
+        let need_data = !data.is_empty()
+            || !data_relocs.is_empty()
+            || data_symbols.iter().any(|s| !s.is_tls && !s.is_bss)
+            || m.extern_globals.iter().any(|g| g.name == "__wcc_data");
+        let need_bss = bss_size > 0
+            || data_symbols.iter().any(|s| !s.is_tls && s.is_bss)
+            || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
+        if need_data {
+            sections.push(StaticDataInput::data(
+                ".data",
+                16,
+                data,
+                Some("__wcc_data".into()),
+            ));
+            sec_tags.push(SecTag::MonolithicData);
+        }
+        if need_bss {
+            sections.push(StaticDataInput::bss(
+                ".bss",
+                16,
+                bss_size.max(16),
+                Some("__wcc_bss".into()),
+            ));
+            sec_tags.push(SecTag::MonolithicBss);
+        }
+    }
+
     let need_tdata = !tls_data.is_empty()
         || data_symbols.iter().any(|s| s.is_tls && !s.is_bss)
         || m.extern_globals.iter().any(|g| g.name == "__wcc_tdata");
     let need_tbss = tls_bss_size > 0
         || data_symbols.iter().any(|s| s.is_tls && s.is_bss)
         || m.extern_globals.iter().any(|g| g.name == "__wcc_tbss");
-    if need_data {
-        sections.push(StaticDataInput::data(
-            ".data",
-            16,
-            data,
-            Some("__wcc_data".into()),
-        ));
-    }
-    if need_bss {
-        sections.push(StaticDataInput::bss(
-            ".bss",
-            16,
-            bss_size.max(16),
-            Some("__wcc_bss".into()),
-        ));
-    }
     if need_tdata {
         sections.push(StaticDataInput::tls_data(
             ".tdata",
@@ -288,6 +371,7 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
             tls_data,
             Some("__wcc_tdata".into()),
         ));
+        sec_tags.push(SecTag::TlsData);
     }
     if need_tbss {
         sections.push(StaticDataInput::tls_bss(
@@ -296,69 +380,159 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
             tls_bss_size.max(16),
             Some("__wcc_tbss".into()),
         ));
+        sec_tags.push(SecTag::TlsBss);
     }
-    let mut artifact = njvm::compile_artifact_with_sections(target, &m, level, sections)
-        .map_err(|e| format!("compile_artifact_with_sections: {e:?}"))?;
-    let data_sec_id = artifact
-        .object
-        .sections
-        .iter()
-        .find(|s| s.kind == SectionKind::Data && s.name == ".data")
-        .map(|s| s.id);
-    let bss_sec_id = artifact
-        .object
-        .sections
-        .iter()
-        .find(|s| s.kind == SectionKind::Bss && s.name == ".bss")
-        .map(|s| s.id);
-    let tdata_sec_id = artifact
-        .object
-        .sections
-        .iter()
-        .find(|s| s.kind == SectionKind::TlsData && s.name == ".tdata")
-        .map(|s| s.id);
-    let tbss_sec_id = artifact
-        .object
-        .sections
-        .iter()
-        .find(|s| s.kind == SectionKind::TlsBss && s.name == ".tbss")
-        .map(|s| s.id);
+
+    let num_attached = sections.len();
+    let mut artifact = njvm::compile_artifact_with_options(
+        target,
+        &m,
+        level,
+        sections,
+        function_sections,
+    )
+    .map_err(|e| format!("compile_artifact_with_options: {e:?}"))?;
+
+    let attached_start = artifact.object.sections.len() - num_attached;
+    let mut data_sec_id = None;
+    let mut bss_sec_id = None;
+    let mut tdata_sec_id = None;
+    let mut tbss_sec_id = None;
+    let mut split_sec_by_ds: std::collections::HashMap<usize, SectionId> =
+        std::collections::HashMap::new();
+    let mut bind_to_sec: std::collections::HashMap<String, SectionId> =
+        std::collections::HashMap::new();
+    // Sorted ranges (start, end, sec_id) for non-BSS split data objects to map DataReloc.offset.
+    let mut split_data_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
+    let mut split_bss_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
+
+    for (k, tag) in sec_tags.into_iter().enumerate() {
+        let sid = artifact.object.sections[attached_start + k].id;
+        match tag {
+            SecTag::MonolithicData => data_sec_id = Some(sid),
+            SecTag::MonolithicBss => bss_sec_id = Some(sid),
+            SecTag::TlsData => tdata_sec_id = Some(sid),
+            SecTag::TlsBss => tbss_sec_id = Some(sid),
+            SecTag::SplitObj(ds_idx) => {
+                split_sec_by_ds.insert(ds_idx, sid);
+                let ds = &data_symbols[ds_idx];
+                if let Some(ref bname) = ds.bind_name {
+                    bind_to_sec.insert(bname.clone(), sid);
+                }
+                if ds.size > 0 {
+                    if ds.is_bss {
+                        split_bss_ranges.push((ds.offset, ds.offset + ds.size, sid));
+                    } else {
+                        split_data_ranges.push((ds.offset, ds.offset + ds.size, sid));
+                    }
+                }
+            }
+        }
+    }
+    split_data_ranges.sort_unstable_by_key(|r| r.0);
+    split_bss_ranges.sort_unstable_by_key(|r| r.0);
+
+    let find_range = |ranges: &[(u64, u64, SectionId)], off: u64| -> Option<(SectionId, u64)> {
+        let idx = ranges.partition_point(|r| r.0 <= off);
+        if idx == 0 {
+            return None;
+        }
+        let (start, end, sid) = ranges[idx - 1];
+        if off >= start && off < end {
+            Some((sid, off - start))
+        } else {
+            None
+        }
+    };
 
     // Apply static data relocations (local data/BSS pointers, local function pointers, extern symbols).
-    if let Some(dsec) = data_sec_id {
-        for rel in data_relocs {
-            let target = match rel.target {
-                DataRelocTarget::DataOffset(off) => RelocTarget::SectionOffset {
-                    section: dsec,
-                    offset: off,
-                },
-                DataRelocTarget::BssOffset(off) => {
+    for rel in data_relocs {
+        let (owner_sec, owner_off) = if split_data {
+            if let Some(hit) = find_range(&split_data_ranges, rel.offset) {
+                hit
+            } else if let Some(dsec) = data_sec_id {
+                (dsec, rel.offset)
+            } else {
+                return Err("split data relocation offset does not match any data object".into());
+            }
+        } else {
+            let dsec = data_sec_id.ok_or("data relocation without .data section")?;
+            (dsec, rel.offset)
+        };
+        let target = match rel.target {
+            DataRelocTarget::DataOffset(off) => {
+                if split_data {
+                    if let Some((tsec, toff)) = find_range(&split_data_ranges, off) {
+                        RelocTarget::SectionOffset {
+                            section: tsec,
+                            offset: toff,
+                        }
+                    } else {
+                        let dsec = data_sec_id.ok_or("DataOffset reloc without matching split object")?;
+                        RelocTarget::SectionOffset {
+                            section: dsec,
+                            offset: off,
+                        }
+                    }
+                } else {
+                    let dsec = data_sec_id.ok_or("DataOffset reloc without .data section")?;
+                    RelocTarget::SectionOffset {
+                        section: dsec,
+                        offset: off,
+                    }
+                }
+            }
+            DataRelocTarget::BssOffset(off) => {
+                if split_data {
+                    if let Some((tsec, toff)) = find_range(&split_bss_ranges, off) {
+                        RelocTarget::SectionOffset {
+                            section: tsec,
+                            offset: toff,
+                        }
+                    } else {
+                        let bsec = bss_sec_id.ok_or("BssOffset reloc without matching split BSS object")?;
+                        RelocTarget::SectionOffset {
+                            section: bsec,
+                            offset: off,
+                        }
+                    }
+                } else {
                     let bsec = bss_sec_id.ok_or("BssOffset reloc without .bss section")?;
                     RelocTarget::SectionOffset {
                         section: bsec,
                         offset: off,
                     }
                 }
-                DataRelocTarget::LocalFunc(func_idx) => {
-                    let sym_id = artifact
-                        .metadata
-                        .functions
-                        .get(func_idx as usize)
-                        .ok_or("LocalFunc reloc out of range")?
-                        .symbol;
-                    RelocTarget::LocalSymbol(sym_id)
-                }
-                DataRelocTarget::ExternSymbol(name) => {
+            }
+            DataRelocTarget::LocalFunc(func_idx) => {
+                let sym_id = artifact
+                    .metadata
+                    .functions
+                    .get(func_idx as usize)
+                    .ok_or("LocalFunc reloc out of range")?
+                    .symbol;
+                RelocTarget::LocalSymbol(sym_id)
+            }
+            DataRelocTarget::ExternSymbol(name) => {
+                if let Some(&tsec) = bind_to_sec.get(&name) {
+                    RelocTarget::SectionOffset {
+                        section: tsec,
+                        offset: 0,
+                    }
+                } else {
                     let ext_id = artifact.intern_extern_symbol(&name, ExternSymbolKind::Data);
                     RelocTarget::ExternSymbol(ext_id)
                 }
-            };
-            artifact.add_data_reloc(dsec, rel.offset, target, rel.addend);
-        }
+            }
+        };
+        artifact.add_data_reloc(owner_sec, owner_off, target, rel.addend);
     }
 
     // Export global data/BSS/TLS symbols for cross-TU linking.
-    for ds in data_symbols {
+    for (ds_idx, ds) in data_symbols.into_iter().enumerate() {
+        if ds.is_local {
+            continue;
+        }
         let linkage = if ds.weak {
             SymbolLinkage::Weak
         } else {
@@ -371,6 +545,8 @@ fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
                 tdata_sec_id.ok_or("TDATA TLS symbol without .tdata section")?
             };
             artifact.define_tls_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+        } else if let Some(&sec) = split_sec_by_ds.get(&ds_idx) {
+            artifact.define_data_symbol(&ds.name, sec, 0, ds.size, linkage);
         } else {
             let sec = if ds.is_bss {
                 bss_sec_id.ok_or("BSS data symbol without .bss section")?
@@ -484,6 +660,7 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         "-dynamic-linker".into(),
         dyn_linker.into_os_string(),
         "-pie".into(),
+        "--gc-sections".into(),
         "-o".into(),
         out.as_os_str().to_os_string(),
     ];
@@ -582,10 +759,13 @@ fn link_windows_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let mut emit_obj_only = false;
+    let mut function_sections = false;
     let mut out_opt: Option<OsString> = None;
     for a in args {
         if a == "-c" || a == "--emit-obj" {
             emit_obj_only = true;
+        } else if a == "-ffunction-sections" || a == "--function-sections" {
+            function_sections = true;
         } else if out_opt.is_none() {
             out_opt = Some(a);
         }
@@ -601,7 +781,7 @@ fn main() -> Result<()> {
 
     let mut ir = Vec::new();
     io::stdin().read_to_end(&mut ir)?;
-    let (target, obj_bytes) = compile(&ir, emit_obj_only)?;
+    let (target, obj_bytes) = compile(&ir, emit_obj_only, function_sections)?;
 
     if emit_obj_only {
         fs::write(out_path, &obj_bytes)?;

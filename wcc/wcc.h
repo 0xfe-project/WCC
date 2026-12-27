@@ -203,6 +203,8 @@ struct Obj {
   bool is_tls;
   char *init_data;
   Relocation *rel;
+  // Internal section binding name for -fdata-sections (e.g. "__wcc_d_42").
+  char *data_bind_name;
 
   // Function
   bool is_inline;
@@ -646,6 +648,7 @@ extern StringArray unit_deps;
 void dep_begin_unit(void);
 void record_dep(char *path);
 extern bool opt_fpic;
+extern bool opt_data_sections;
 extern bool opt_fcommon;
 extern bool opt_import_memory;
 extern bool opt_shared_memory;

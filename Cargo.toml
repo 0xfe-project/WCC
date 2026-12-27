@@ -20,3 +20,10 @@ overflow-checks = false
 debug-assertions = false
 strip = true
 
+
+[patch."https://github.com/0xfe-project/NJVM.git"]
+njvm = { path = "../NJVM/njvm" }
+njvm-ir = { path = "../NJVM/njvm-ir" }
+njvm-io = { path = "../NJVM/njvm-io" }
+codegen-core = { path = "../NJVM/codegen-core" }
+aot-core = { path = "../NJVM/aot-core" }

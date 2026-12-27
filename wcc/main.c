@@ -24,6 +24,8 @@ static bool opt_emit_njvm;
 static bool explicit_ir;
 bool native_link;
 bool opt_c;
+static bool opt_function_sections;
+bool opt_data_sections;
 int pragma_pack_align = 0;
 
 static StringArray weak_syms;
@@ -234,6 +236,10 @@ static void parse_args(int argc, char **argv) {
         !strncmp(argv[i], "-m", 2)) {
       if (!strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic"))
         opt_fpic = true;
+      if (!strcmp(argv[i], "-ffunction-sections"))
+        opt_function_sections = true;
+      if (!strcmp(argv[i], "-fdata-sections"))
+        opt_data_sections = true;
       continue;
     }
 
@@ -606,10 +612,16 @@ int main(int argc, char **argv) {
       mp_write_file(&mp, ir);
       if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
         error("cannot pass IR to wcc-aot: %s", strerror(errno));
+      const char *dargs[6];
+      int di = 0;
+      dargs[di++] = driver;
       if (opt_c)
-        execl(driver, driver, "-c", opt_o, (char *)NULL);
-      else
-        execl(driver, driver, opt_o, (char *)NULL);
+        dargs[di++] = "-c";
+      if (opt_function_sections)
+        dargs[di++] = "-ffunction-sections";
+      dargs[di++] = opt_o;
+      dargs[di] = NULL;
+      execv(driver, (char *const *)dargs);
       error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
     }
 #endif

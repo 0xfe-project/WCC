@@ -1316,6 +1316,12 @@ static E *gen_addr(Node *node) {
         Obj tbss = {.name = "__wcc_tbss", .align = 16, .is_tls = true};
         return e_addr(e_extern_global_addr(intern_extern_global(&tbss)), def->offset);
       }
+      if (def->data_bind_name) {
+        if (!def->is_static && is_weak_symbol(def->name))
+          return e_extern_global_addr(intern_extern_global(def));
+        Obj sym = {.name = def->data_bind_name, .align = def->align < 1 ? 1 : def->align};
+        return e_extern_global_addr(intern_extern_global(&sym));
+      }
       if (!def->init_data && bss_base > 0 && def->offset >= bss_base) {
         Obj bss = {.name = "__wcc_bss", .align = 16};
         return e_addr(e_extern_global_addr(intern_extern_global(&bss)), def->offset - (int)bss_base);
@@ -3480,6 +3486,14 @@ static void assign_global_offsets(Obj *prog) {
     }
   }
   data_end = top;
+  if (native_link && opt_data_sections) {
+    int bind_seq = 0;
+    for (Obj *var = prog; var; var = var->next) {
+      if (var->is_function || !var->is_definition || var->is_tls || var->is_provided)
+        continue;
+      var->data_bind_name = format("__wcc_d_%d", bind_seq++);
+    }
+  }
 
   uint32_t base = align_to(top, 16);
   stack_base = base;
@@ -3517,6 +3531,11 @@ static void resolve_relocations(Obj *prog) {
         } else if (sym->is_function) {
           push_data_reloc(patch_off, DREL_LOCAL_FUNC, (uint64_t)(sym->offset - nimports),
                           NULL, rel->addend);
+        } else if (!sym->is_tls && sym->data_bind_name) {
+          const char *tname = (!sym->is_static && is_weak_symbol(sym->name))
+                                  ? sym->name
+                                  : sym->data_bind_name;
+          push_data_reloc(patch_off, DREL_EXTERN_SYMBOL, 0, tname, rel->addend);
         } else if (!sym->is_tls && !sym->init_data && bss_base > 0 && sym->offset >= bss_base) {
           push_data_reloc(patch_off, DREL_BSS_OFFSET, (uint64_t)(sym->offset - bss_base),
                           NULL, rel->addend);
@@ -4444,10 +4463,12 @@ void njvm_emit_module(Obj *prog, Mp *m) {
   }
 
   if (native_link) {
-    // Export non-static defined global variables so cross-TU linkers see them.
+    // Export defined global variables (and per-object static data under -fdata-sections).
     int ndsyms = 0;
     for (Obj *var = prog; var; var = var->next) {
-      if (var->is_function || !var->is_definition || var->is_static || var->is_provided)
+      if (var->is_function || !var->is_definition || var->is_provided)
+        continue;
+      if (var->is_static && !var->data_bind_name)
         continue;
       ndsyms++;
     }
@@ -4455,7 +4476,9 @@ void njvm_emit_module(Obj *prog, Mp *m) {
       mp_key(out, "data_symbols");
       int a = mp_begin_arr(out);
       for (Obj *var = prog; var; var = var->next) {
-        if (var->is_function || !var->is_definition || var->is_static || var->is_provided)
+        if (var->is_function || !var->is_definition || var->is_provided)
+          continue;
+        if (var->is_static && !var->data_bind_name)
           continue;
         bool in_bss = var->is_tls
                           ? !var->init_data
@@ -4464,19 +4487,41 @@ void njvm_emit_module(Obj *prog, Mp *m) {
                            ? (uint64_t)var->offset
                            : (in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset);
         int sm = mp_begin_map(out);
+        size_t sfields = 0;
         mp_key(out, "name");
         mp_str(out, var->name, strlen(var->name));
+        sfields++;
         mp_key(out, "offset");
         mp_uint(out, off);
+        sfields++;
         mp_key(out, "size");
         mp_uint(out, (uint64_t)var->ty->size);
+        sfields++;
         mp_key(out, "is_bss");
         mp_bool(out, in_bss);
+        sfields++;
         mp_key(out, "is_tls");
         mp_bool(out, var->is_tls);
+        sfields++;
         mp_key(out, "weak");
         mp_bool(out, is_weak_symbol(var->name));
-        mp_end_container(out, sm, 6);
+        sfields++;
+        if (var->is_static) {
+          mp_key(out, "is_local");
+          mp_bool(out, true);
+          sfields++;
+        }
+        if (var->align > 0) {
+          mp_key(out, "align");
+          mp_uint(out, (uint64_t)var->align);
+          sfields++;
+        }
+        if (var->data_bind_name) {
+          mp_key(out, "bind_name");
+          mp_str(out, var->data_bind_name, strlen(var->data_bind_name));
+          sfields++;
+        }
+        mp_end_container(out, sm, sfields);
       }
       mp_end_container(out, a, (size_t)ndsyms);
       fields++;

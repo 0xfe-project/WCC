@@ -37,3 +37,14 @@ for lvl in 0 1 2; do
   grep -qx 'abi_export: ok' "$work/abi_out"
 done
 echo "abi_export (u128 + S16/D16/M16/S24 across O0-O2): passed"
+NJVM_OPT_LEVEL=1 ./wcc -c -ffunction-sections -fdata-sections test/native/gc_sections.c -o "$work/gc.o"
+readelf -SW "$work/gc.o" | grep -q '\.text\.live_helper_fn'
+readelf -SW "$work/gc.o" | grep -q '\.text\.dead_helper_fn'
+readelf -SW "$work/gc.o" | grep -q '\.data\.dead_data'
+cc -Wl,--gc-sections "$work/gc.o" -o "$work/gc_exe"
+"$work/gc_exe"
+nm "$work/gc_exe" >"$work/gc_nm"
+grep -q ' T live_helper_fn$' "$work/gc_nm"
+if grep -q 'dead_helper_fn' "$work/gc_nm"; then echo "gc_sections: dead_helper_fn was NOT stripped"; exit 1; fi
+if grep -q 'dead_data' "$work/gc_nm"; then echo "gc_sections: dead_data was NOT stripped"; exit 1; fi
+echo "gc_sections (-ffunction-sections -fdata-sections + --gc-sections): passed"
