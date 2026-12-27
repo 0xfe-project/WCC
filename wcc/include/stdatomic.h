@@ -34,22 +34,28 @@ typedef enum {
 #define atomic_load_explicit(addr, order) (*(addr))
 #define atomic_store_explicit(addr, val, order) (*(addr) = (val))
 
-#define atomic_fetch_add(obj, val) (*(obj) += (val))
-#define atomic_fetch_sub(obj, val) (*(obj) -= (val))
-#define atomic_fetch_or(obj, val) (*(obj) |= (val))
-#define atomic_fetch_xor(obj, val) (*(obj) ^= (val))
-#define atomic_fetch_and(obj, val) (*(obj) &= (val))
+#define atomic_fetch_add(obj, val) __sync_fetch_and_add((obj), (val))
+#define atomic_fetch_sub(obj, val) __sync_fetch_and_sub((obj), (val))
+#define atomic_fetch_or(obj, val) __sync_fetch_and_or((obj), (val))
+#define atomic_fetch_xor(obj, val) __sync_fetch_and_xor((obj), (val))
+#define atomic_fetch_and(obj, val) __sync_fetch_and_and((obj), (val))
 
-#define atomic_fetch_add_explicit(obj, val, order) (*(obj) += (val))
-#define atomic_fetch_sub_explicit(obj, val, order) (*(obj) -= (val))
-#define atomic_fetch_or_explicit(obj, val, order) (*(obj) |= (val))
-#define atomic_fetch_xor_explicit(obj, val, order) (*(obj) ^= (val))
-#define atomic_fetch_and_explicit(obj, val, order) (*(obj) &= (val))
+#define atomic_fetch_add_explicit(obj, val, order) __sync_fetch_and_add((obj), (val))
+#define atomic_fetch_sub_explicit(obj, val, order) __sync_fetch_and_sub((obj), (val))
+#define atomic_fetch_or_explicit(obj, val, order) __sync_fetch_and_or((obj), (val))
+#define atomic_fetch_xor_explicit(obj, val, order) __sync_fetch_and_xor((obj), (val))
+#define atomic_fetch_and_explicit(obj, val, order) __sync_fetch_and_and((obj), (val))
 
 #define atomic_compare_exchange_weak(p, old, new) \
   __builtin_compare_and_swap((p), (old), (new))
 
 #define atomic_compare_exchange_strong(p, old, new) \
+  __builtin_compare_and_swap((p), (old), (new))
+
+#define atomic_compare_exchange_weak_explicit(p, old, new, s, f) \
+  __builtin_compare_and_swap((p), (old), (new))
+
+#define atomic_compare_exchange_strong_explicit(p, old, new, s, f) \
   __builtin_compare_and_swap((p), (old), (new))
 
 #define atomic_exchange(obj, val) __builtin_atomic_exchange((obj), (val))

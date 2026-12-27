@@ -40,7 +40,7 @@ work=${TMPDIR:-/tmp}/njvm-cc-self
 mkdir -p "$work" || exit 1
 
 . "$here/libc-units.sh"
-# njvm-cc's own directory: the TUs include "chibicc.h".
+# njvm-cc's own directory: the TUs include "wcc.h".
 
 make -C "$root/njvm-cc" >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
 

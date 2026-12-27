@@ -1,7 +1,7 @@
 // NJVM-IR constructs as MessagePack: the expression tree and the ops.
 // See njvm.h and the wire format documented in njvm-io/src/lib.rs.
 
-#include "chibicc.h"
+#include "wcc.h"
 #include "njvm.h"
 
 #include <string.h>
@@ -119,6 +119,12 @@ E *e_ptr_i64(int64_t v) {
 
 E *e_extern_global_addr(uint32_t idx) {
   E *e = e_alloc(E_EXTERN_GLOBAL_ADDR, "Ptr");
+  e->idx = idx;
+  return e;
+}
+
+E *e_func_addr(uint32_t idx) {
+  E *e = e_alloc(E_FUNC_ADDR, "Ptr");
   e->idx = idx;
   return e;
 }
@@ -305,6 +311,12 @@ void nj_emit_expr(Mp *m, const E *e) {
   }
   case E_EXTERN_GLOBAL_ADDR: {
     int mk = mp_variant(m, "ExternGlobalAddr");
+    mp_uint(m, e->idx);
+    mp_end_container(m, mk, 1);
+    return;
+  }
+  case E_FUNC_ADDR: {
+    int mk = mp_variant(m, "FuncAddr");
     mp_uint(m, e->idx);
     mp_end_container(m, mk, 1);
     return;

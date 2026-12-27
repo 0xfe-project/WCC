@@ -1,7 +1,11 @@
-#ifndef CHIBICC_H
-#define CHIBICC_H
+#ifndef WCC_H
+#define WCC_H
 
 extern _Bool native_link;
+extern _Bool opt_c;
+extern int pragma_pack_align;
+void record_weak_symbol(const char *name);
+_Bool is_weak_symbol(const char *name);
 
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
@@ -447,6 +451,7 @@ typedef enum {
   TY_STRUCT,
   TY_UNION,
   TY_LLONG,
+  TY_INT128,
 } TypeKind;
 
 struct Type {
@@ -514,12 +519,14 @@ extern Type *ty_short;
 extern Type *ty_int;
 extern Type *ty_long;
 extern Type *ty_llong;
+extern Type *ty_int128;
 
 extern Type *ty_uchar;
 extern Type *ty_ushort;
 extern Type *ty_uint;
 extern Type *ty_ulong;
 extern Type *ty_ullong;
+extern Type *ty_uint128;
 
 extern Type *ty_float;
 extern Type *ty_double;

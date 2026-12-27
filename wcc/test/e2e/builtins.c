@@ -2,7 +2,7 @@
 // backend already has rather than to a call into a library that does not exist
 // yet.
 
-#ifndef __chibicc__
+#ifndef __wcc__
 #ifndef __clang__
 #define __builtin_assume(x) do { if (!(x)) __builtin_unreachable(); } while (0)
 #endif

@@ -22,7 +22,7 @@
 // standard's wording:
 // https://github.com/rui314/chibicc/wiki/cpp.algo.pdf
 
-#include "chibicc.h"
+#include "wcc.h"
 #include "embed.h"
 
 // One file, one entry. A header is reached through the search path and musl's
@@ -1158,6 +1158,61 @@ static Token *preprocess2(Token *tok) {
       continue;
     }
 
+    if (equal(tok, "pragma") && equal(tok->next, "weak")) {
+      Token *t = tok->next->next;
+      if (!t->at_bol && t->kind == TK_IDENT) {
+        char *sym = strndup(t->loc, t->len);
+        record_weak_symbol(sym);
+        Token *pt = tokenize(new_file("<pragma>", 1, format("__wcc_pragma_weak__ %s", sym)));
+        Token *tail = pt;
+        while (tail->next && tail->next->kind != TK_EOF)
+          tail = tail->next;
+        tail->next = NULL;
+        cur->next = pt;
+        cur = tail;
+      }
+      while (!t->at_bol)
+        t = t->next;
+      tok = t;
+      continue;
+    }
+
+    if (equal(tok, "pragma") && equal(tok->next, "pack")) {
+      Token *t = tok->next->next;
+      int pack_val = -1;
+      bool is_pop = false;
+      if (!t->at_bol && equal(t, "(")) {
+        t = t->next;
+        if (!t->at_bol && equal(t, "push")) {
+          t = t->next;
+          if (!t->at_bol && equal(t, ",")) {
+            t = t->next;
+            if (!t->at_bol && t->kind == TK_PP_NUM)
+              pack_val = atoi(strndup(t->loc, t->len));
+          }
+        } else if (!t->at_bol && equal(t, "pop")) {
+          is_pop = true;
+        } else if (!t->at_bol && t->kind == TK_PP_NUM) {
+          pack_val = atoi(strndup(t->loc, t->len));
+        } else if (!t->at_bol && equal(t, ")")) {
+          is_pop = true;
+        }
+      }
+      if (is_pop) {
+        Token *pt = tokenize(new_file("<pragma>", 1, "__wcc_pragma_pack_pop__"));
+        pt->next = NULL;
+        cur = cur->next = pt;
+      } else if (pack_val == 1) {
+        Token *pt = tokenize(new_file("<pragma>", 1, "__wcc_pragma_pack_1__"));
+        pt->next = NULL;
+        cur = cur->next = pt;
+      }
+      while (!t->at_bol)
+        t = t->next;
+      tok = t;
+      continue;
+    }
+
     if (equal(tok, "pragma")) {
       do {
         tok = tok->next;
@@ -1281,7 +1336,7 @@ void init_macros(void) {
   define_macro("__STDC__", "1");
   define_macro("__USER_LABEL_PREFIX__", (char *)target.user_label_prefix);
   define_macro("__alignof__", "_Alignof");
-  define_macro("__chibicc__", "1");
+  define_macro("__wcc__", "1");
   define_macro("__const__", "const");
   define_macro("__inline__", "inline");
   define_macro("__signed__", "signed");
@@ -1317,6 +1372,7 @@ void init_macros(void) {
   } else {
     define_macro("_LP64", "1");
     define_macro("__LP64__", "1");
+    define_macro("__SIZEOF_INT128__", "16");
     define_macro("__LONG_MAX__", "9223372036854775807L");
     define_macro("__SIZE_MAX__", "18446744073709551615UL");
     define_macro("__PTRDIFF_MAX__", "9223372036854775807L");

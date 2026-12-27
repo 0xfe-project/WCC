@@ -25,7 +25,7 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
-#include "chibicc.h"
+#include "wcc.h"
 #if defined(__APPLE__)
 #define st_mtim st_mtimespec
 #endif

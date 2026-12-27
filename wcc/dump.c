@@ -10,7 +10,7 @@
 // and "ty=<type>" then the key fields of that kind. No pointers are printed;
 // labels are the parser's own deterministic ".L..N" names.
 
-#include "chibicc.h"
+#include "wcc.h"
 
 static const char *node_names[] = {
   "NULL_EXPR", "ADD", "SUB", "MUL", "DIV", "NEG", "MOD", "BITAND", "BITOR",

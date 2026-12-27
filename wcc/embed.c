@@ -1,4 +1,4 @@
-#include "chibicc.h"
+#include "wcc.h"
 #include "embed.h"
 
 // The directories the include search reads, and the prefix each one's files

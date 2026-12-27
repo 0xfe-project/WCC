@@ -8,7 +8,7 @@
 #ifndef CACHE_H
 #define CACHE_H
 
-#include "chibicc.h"
+#include "wcc.h"
 
 // argv[0], used on WASI to identify the compiler module itself.
 void cache_set_program_path(const char *path);

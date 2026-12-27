@@ -16,7 +16,7 @@
 // So it is very easy to lookahead arbitrary number of tokens in this
 // parser.
 
-#include "chibicc.h"
+#include "wcc.h"
 
 // Scope for local variables, global variables, typedefs
 // or enum constants
@@ -419,6 +419,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     OTHER    = 1 << 16,
     SIGNED   = 1 << 17,
     UNSIGNED = 1 << 18,
+    INT128   = 1 << 19,
   };
 
   Type *ty = ty_int;
@@ -547,6 +548,10 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       counter |= SIGNED;
     else if (equal(tok, "unsigned"))
       counter |= UNSIGNED;
+    else if (equal(tok, "__int128") || equal(tok, "__int128_t"))
+      counter += INT128;
+    else if (equal(tok, "__uint128_t"))
+      counter += UNSIGNED + INT128;
     else
       unreachable();
 
@@ -602,6 +607,13 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     case UNSIGNED + LONG + LONG:
     case UNSIGNED + LONG + LONG + INT:
       ty = ty_ullong;
+      break;
+    case INT128:
+    case SIGNED + INT128:
+      ty = ty_int128;
+      break;
+    case UNSIGNED + INT128:
+      ty = ty_uint128;
       break;
     case FLOAT:
       ty = ty_float;
@@ -1549,7 +1561,10 @@ static void write_buf(char *buf, uint64_t val, int sz) {
     *(uint32_t *)buf = val;
   else if (sz == 8)
     *(uint64_t *)buf = val;
-  else
+  else if (sz == 16) {
+    *(uint64_t *)buf = val;
+    *(uint64_t *)(buf + 8) = 0;
+  } else
     unreachable();
 }
 
@@ -1734,6 +1749,7 @@ static bool is_typename(Token *tok) {
       "__restrict__", "_Noreturn", "float", "double", "typeof", "__typeof__",
       "__typeof", "inline",
       "_Thread_local", "__thread", "_Atomic", "__builtin_va_list",
+      "__int128", "__int128_t", "__uint128_t",
     };
 
     for (int i = 0; i < sizeof(kw) / sizeof(*kw); i++)
@@ -1998,6 +2014,16 @@ static Node *compound_stmt(Token **rest, Token *tok) {
   enter_scope();
 
   while (!equal(tok, "}")) {
+    if (equal(tok, "__wcc_pragma_pack_1__")) {
+      pragma_pack_align = 1;
+      tok = tok->next;
+      continue;
+    }
+    if (equal(tok, "__wcc_pragma_pack_pop__")) {
+      pragma_pack_align = 0;
+      tok = tok->next;
+      continue;
+    }
     if (equal(tok, "_Static_assert")) {
       static_assert_decl(&tok, tok);
       continue;
@@ -3103,6 +3129,9 @@ static Type *struct_decl(Token **rest, Token *tok) {
   if (ty->size < 0)
     return ty;
 
+  if (pragma_pack_align == 1)
+    ty->is_packed = true;
+
   // Assign offsets within the struct to members.
   int bits = 0;
 
@@ -3348,7 +3377,7 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
 
   // If a function returns a struct, it is caller's responsibility
   // to allocate a space for the return value.
-  if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION)
+  if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION || node->ty->kind == TY_INT128)
     node->ret_buffer = new_lvar("", node->ty);
 
   // The "..." arguments travel in memory: the caller lays them out in a buffer
@@ -4224,7 +4253,7 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
 
     if (equal(tok, "="))
       gvar_initializer(&tok, tok->next, var);
-    else if (!attr->is_extern && !attr->is_tls)
+    else if (!attr->is_extern)
       var->is_tentative = true;
   }
   return tok;
@@ -4317,6 +4346,24 @@ Obj *parse(Token *tok, int tu) {
   globals = NULL;
 
   while (tok->kind != TK_EOF) {
+    if (equal(tok, "__wcc_pragma_weak__")) {
+      tok = tok->next;
+      if (tok->kind == TK_IDENT) {
+        record_weak_symbol(strndup(tok->loc, tok->len));
+        tok = tok->next;
+      }
+      continue;
+    }
+    if (equal(tok, "__wcc_pragma_pack_1__")) {
+      pragma_pack_align = 1;
+      tok = tok->next;
+      continue;
+    }
+    if (equal(tok, "__wcc_pragma_pack_pop__")) {
+      pragma_pack_align = 0;
+      tok = tok->next;
+      continue;
+    }
     VarAttr attr = {};
     if (decl_prefix(&tok, tok, &attr))
       continue;
@@ -4336,6 +4383,19 @@ Obj *parse(Token *tok, int tu) {
 
     // Global variable
     tok = global_variable(tok, basety, &attr);
+  }
+
+  for (Obj *var = globals; var; var = var->next) {
+    if (!var->is_function && var->is_definition && var->rel) {
+      for (Relocation *rel = var->rel; rel; rel = rel->next) {
+        if (rel->owner)
+          continue;
+        for (Obj *f = globals; f; f = f->next) {
+          if (f->is_function && f->is_definition && !strcmp(f->name, *rel->label))
+            f->is_root = true;
+        }
+      }
+    }
   }
 
   for (Obj *var = globals; var; var = var->next)

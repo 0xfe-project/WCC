@@ -1,6 +1,6 @@
 // MessagePack writer for the NJVM-IR interchange format. See njvm.h.
 
-#include "chibicc.h"
+#include "wcc.h"
 #include "njvm.h"
 
 #include <stdlib.h>

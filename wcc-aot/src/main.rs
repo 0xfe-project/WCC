@@ -20,7 +20,7 @@ fn level_from_env() -> njvm::OptimizationLevel {
     }
 }
 
-fn prepare(m: &mut Module) -> Result<(Vec<u8>, u64)> {
+fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
     // In native mode wcc records the total static extent in global 0 and the
     // start of zero-initialized globals (bss_base) in immutable global 1.
     let (g, extra) = match m.globals.as_slice() {
@@ -59,12 +59,16 @@ fn prepare(m: &mut Module) -> Result<(Vec<u8>, u64)> {
     m.stack_pointer = None;
     m.globals.clear();
     // Rename user `main` -> `aot_main` and synthesize `main` wrapper + `aot_trap`
-    // directly in NJVM IR so no external libaot_rt.a archive or C compiler is required.
+    // directly in NJVM IR when linking a standalone WCC executable.
+    // For relocatable `-c` object files (e.g. linked by rustc/ld with other objects),
+    // keep the user's `main` and avoid colliding `aot_main`/`aot_trap` globals.
     let mut main_fn_idx = None;
-    for e in &mut m.exports {
-        if e.name == "main" {
-            e.name = "aot_main".into();
-            main_fn_idx = Some(e.index);
+    if !emit_obj_only {
+        for e in &mut m.exports {
+            if e.name == "main" {
+                e.name = "aot_main".into();
+                main_fn_idx = Some(e.index);
+            }
         }
     }
     if let Some(aot_main_idx) = main_fn_idx {
@@ -109,7 +113,7 @@ fn prepare(m: &mut Module) -> Result<(Vec<u8>, u64)> {
             index: wrapper_idx,
         });
     }
-    let has_aot_trap_export = m.exports.iter().any(|e| e.name == "aot_trap");
+    let has_aot_trap_export = emit_obj_only || m.exports.iter().any(|e| e.name == "aot_trap");
     if !has_aot_trap_export {
         let exit_sig = m.call_c_sigs.len() as u32;
         m.call_c_sigs.push(CallCSig {
@@ -236,14 +240,24 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
     }
 }
 
-fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
+fn compile(input: &[u8], emit_obj_only: bool) -> Result<(TargetSpec, Vec<u8>)> {
     let mut m = njvm_io::read_module(input)?;
-    let (data, bss_size) = prepare(&mut m)?;
+    let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
+    let data_relocs = std::mem::take(&mut m.data_relocs);
+    let data_symbols = std::mem::take(&mut m.data_symbols);
+    let weak_exports = std::mem::take(&mut m.weak_exports);
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
     let mut sections = Vec::new();
-    if !data.is_empty() || m.extern_globals.iter().any(|g| g.name == "__wcc_data") {
+    let need_data = !data.is_empty()
+        || !data_relocs.is_empty()
+        || data_symbols.iter().any(|s| !s.is_bss)
+        || m.extern_globals.iter().any(|g| g.name == "__wcc_data");
+    let need_bss = bss_size > 0
+        || data_symbols.iter().any(|s| s.is_bss)
+        || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
+    if need_data {
         sections.push(StaticDataInput::data(
             ".data",
             16,
@@ -251,7 +265,7 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
             Some("__wcc_data".into()),
         ));
     }
-    if bss_size > 0 || m.extern_globals.iter().any(|g| g.name == "__wcc_bss") {
+    if need_bss {
         sections.push(StaticDataInput::bss(
             ".bss",
             16,
@@ -261,6 +275,72 @@ fn compile(input: &[u8]) -> Result<(TargetSpec, Vec<u8>)> {
     }
     let mut artifact = njvm::compile_artifact_with_sections(target, &m, level, sections)
         .map_err(|e| format!("compile_artifact_with_sections: {e:?}"))?;
+    let data_sec_id = artifact
+        .object
+        .sections
+        .iter()
+        .find(|s| s.kind == SectionKind::Data && s.name == ".data")
+        .map(|s| s.id);
+    let bss_sec_id = artifact
+        .object
+        .sections
+        .iter()
+        .find(|s| s.kind == SectionKind::Bss && s.name == ".bss")
+        .map(|s| s.id);
+
+    // Apply static data relocations (local data/BSS pointers, local function pointers, extern symbols).
+    if let Some(dsec) = data_sec_id {
+        for rel in data_relocs {
+            let target = match rel.target {
+                DataRelocTarget::DataOffset(off) => RelocTarget::SectionOffset {
+                    section: dsec,
+                    offset: off,
+                },
+                DataRelocTarget::BssOffset(off) => {
+                    let bsec = bss_sec_id.ok_or("BssOffset reloc without .bss section")?;
+                    RelocTarget::SectionOffset {
+                        section: bsec,
+                        offset: off,
+                    }
+                }
+                DataRelocTarget::LocalFunc(func_idx) => {
+                    let sym_id = artifact
+                        .metadata
+                        .functions
+                        .get(func_idx as usize)
+                        .ok_or("LocalFunc reloc out of range")?
+                        .symbol;
+                    RelocTarget::LocalSymbol(sym_id)
+                }
+                DataRelocTarget::ExternSymbol(name) => {
+                    let ext_id = artifact.intern_extern_symbol(&name, ExternSymbolKind::Data);
+                    RelocTarget::ExternSymbol(ext_id)
+                }
+            };
+            artifact.add_data_reloc(dsec, rel.offset, target, rel.addend);
+        }
+    }
+
+    // Export global data/BSS symbols for cross-TU linking.
+    for ds in data_symbols {
+        let sec = if ds.is_bss {
+            bss_sec_id.ok_or("BSS data symbol without .bss section")?
+        } else {
+            data_sec_id.ok_or("Data symbol without .data section")?
+        };
+        let linkage = if ds.weak {
+            SymbolLinkage::Weak
+        } else {
+            SymbolLinkage::Global
+        };
+        artifact.define_data_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+    }
+
+    // Mark weak function exports.
+    for weak_name in &weak_exports {
+        artifact.set_symbol_weak(weak_name);
+    }
+
     // Use ordinary local labels for non-exported C functions.
     for sym in &mut artifact.object.symbols {
         if sym.linkage == SymbolLinkage::Local && sym.kind == SymbolKind::Function {
@@ -476,7 +556,7 @@ fn main() -> Result<()> {
 
     let mut ir = Vec::new();
     io::stdin().read_to_end(&mut ir)?;
-    let (target, obj_bytes) = compile(&ir)?;
+    let (target, obj_bytes) = compile(&ir, emit_obj_only)?;
 
     if emit_obj_only {
         fs::write(out_path, &obj_bytes)?;

@@ -1,6 +1,6 @@
 // Target data model configuration (ILP32 wasm32 vs LP64 native/cross).
 
-#include "chibicc.h"
+#include "wcc.h"
 
 static const TargetConfig cfg_wasm32 = {
   .kind = TGT_WASM32,

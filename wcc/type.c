@@ -1,4 +1,4 @@
-#include "chibicc.h"
+#include "wcc.h"
 
 Type *ty_void = &(Type){TY_VOID, 1, 1};
 Type *ty_bool = &(Type){TY_BOOL, 1, 1};
@@ -8,12 +8,14 @@ Type *ty_short = &(Type){TY_SHORT, 2, 2};
 Type *ty_int = &(Type){TY_INT, 4, 4};
 Type *ty_long = &(Type){TY_LONG, 4, 4};
 Type *ty_llong = &(Type){TY_LLONG, 8, 8};
+Type *ty_int128 = &(Type){TY_INT128, 16, 16};
 
 Type *ty_uchar = &(Type){TY_CHAR, 1, 1, true};
 Type *ty_ushort = &(Type){TY_SHORT, 2, 2, true};
 Type *ty_uint = &(Type){TY_INT, 4, 4, true};
 Type *ty_ulong = &(Type){TY_LONG, 4, 4, true};
 Type *ty_ullong = &(Type){TY_LLONG, 8, 8, true};
+Type *ty_uint128 = &(Type){TY_INT128, 16, 16, true};
 
 Type *ty_float = &(Type){TY_FLOAT, 4, 4};
 Type *ty_double = &(Type){TY_DOUBLE, 8, 8};
@@ -39,7 +41,7 @@ static Type *new_type(TypeKind kind, int size, int align) {
 bool is_integer(Type *ty) {
   TypeKind k = ty->kind;
   return k == TY_BOOL || k == TY_CHAR || k == TY_SHORT ||
-         k == TY_INT  || k == TY_LONG || k == TY_LLONG || k == TY_ENUM;
+         k == TY_INT  || k == TY_LONG || k == TY_LLONG || k == TY_INT128 || k == TY_ENUM;
 }
 
 bool is_flonum(Type *ty) {
@@ -70,6 +72,7 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_INT:
   case TY_LONG:
   case TY_LLONG:
+  case TY_INT128:
     return t1->is_unsigned == t2->is_unsigned;
   case TY_FLOAT:
   case TY_DOUBLE:
@@ -169,6 +172,8 @@ static Type *get_common_type(Type *ty1, Type *ty2) {
 
   // Same size: pick the type with higher integer conversion rank
   // (int/enum < long < long long), and make it unsigned if either is unsigned.
+  if (ty1->kind == TY_INT128 || ty2->kind == TY_INT128)
+    return (ty1->is_unsigned || ty2->is_unsigned) ? ty_uint128 : ty_int128;
   int r1 = ty1->kind == TY_LLONG ? 2 : (ty1->kind == TY_LONG ? 1 : 0);
   int r2 = ty2->kind == TY_LLONG ? 2 : (ty2->kind == TY_LONG ? 1 : 0);
   int r = r1 > r2 ? r1 : r2;

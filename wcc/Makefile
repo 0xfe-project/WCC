@@ -9,7 +9,7 @@ OBJS = $(SRCS:.c=.o)
 wcc: $(OBJS)
 	$(CC) -o $@ $^
 
-$(OBJS): chibicc.h njvm.h cache.h embed.h
+$(OBJS): wcc.h njvm.h cache.h embed.h
 
 test: wcc
 	cd $(CURDIR) && ./test/test.sh
@@ -26,8 +26,8 @@ clean:
 .PHONY: native check-native
 native: wcc
 	$(MAKE) -C ../aot_rt
-	cargo build --manifest-path ../Cargo.toml -p wcc-aot --target-dir ../target
-	cp ../target/debug/wcc-aot wcc-aot
+	cargo build --release --manifest-path ../Cargo.toml -p wcc-aot --target-dir ../target
+	cp ../target/release/wcc-aot wcc-aot
 	cp ../aot_rt/target/libaot_rt.a .
 
 check-native: native

@@ -1,7 +1,7 @@
 // njvm-cc: C front-end for WNJR (modes: -E, --dump-ast, --emit-njvm)
 // Based on chibicc by Rui Ueyama (MIT license, see LICENSE)
 
-#include "chibicc.h"
+#include "wcc.h"
 #include "embed.h"
 #include "njvm.h"
 #include "cache.h"
@@ -23,6 +23,24 @@ static bool opt_dump_ast;
 static bool opt_emit_njvm;
 static bool explicit_ir;
 bool native_link;
+bool opt_c;
+int pragma_pack_align = 0;
+
+static StringArray weak_syms;
+
+void record_weak_symbol(const char *name) {
+  for (int i = 0; i < weak_syms.len; i++)
+    if (!strcmp(weak_syms.data[i], name))
+      return;
+  strarray_push(&weak_syms, strdup(name));
+}
+
+bool is_weak_symbol(const char *name) {
+  for (int i = 0; i < weak_syms.len; i++)
+    if (!strcmp(weak_syms.data[i], name))
+      return true;
+  return false;
+}
 static bool opt_deps;
 // Print, for every local variable of the unit, whether its address escapes. That
 // answer is the only thing the escape analysis produces, so printing it is how
@@ -199,6 +217,26 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
+    if (!strcmp(argv[i], "-c")) {
+      opt_c = true;
+      continue;
+    }
+
+    // Standard GCC/Clang driver compatibility flags accepted as no-ops (or handled by backend).
+    if (!strcmp(argv[i], "-w") || !strcmp(argv[i], "-pipe") ||
+        !strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic") ||
+        !strcmp(argv[i], "-fPIE") || !strcmp(argv[i], "-fpie") ||
+        !strncmp(argv[i], "-std=", 5) ||
+        !strncmp(argv[i], "-W", 2) ||
+        !strncmp(argv[i], "-f", 2) ||
+        !strncmp(argv[i], "-O", 2) ||
+        !strncmp(argv[i], "-g", 2) ||
+        !strncmp(argv[i], "-m", 2)) {
+      if (!strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic"))
+        opt_fpic = true;
+      continue;
+    }
+
     if (!strcmp(argv[i], "--dump-ast")) {
       opt_dump_ast = true;
       continue;
@@ -366,6 +404,8 @@ static bool inputs_include_libc(void) {
 int main(int argc, char **argv) {
   cache_set_program_path(argv[0]);
   parse_args(argc, argv);
+  if (opt_c && !opt_target)
+    opt_target = "native";
   init_target(opt_target);
 #if defined(__linux__) || defined(__APPLE__)
   // Preserve the .mp and .njvm conventions used by existing IR consumers.
@@ -374,8 +414,17 @@ int main(int argc, char **argv) {
   native_link = opt_emit_njvm && !explicit_ir && is_native_target &&
                 !(opt_o && strlen(opt_o) >= 3 && !strcmp(opt_o + strlen(opt_o) - 3, ".mp")) &&
                 !(opt_o && strlen(opt_o) >= 5 && !strcmp(opt_o + strlen(opt_o) - 5, ".njvm"));
-  if (native_link && !opt_o)
-    opt_o = "a.out";
+  if (native_link && !opt_o) {
+    if (opt_c) {
+      char *name = inputs.data[0];
+      int len = strlen(name);
+      if (len > 2 && !strcmp(name + len - 2, ".c"))
+        len -= 2;
+      opt_o = format("%.*s.o", len, name);
+    } else {
+      opt_o = "a.out";
+    }
+  }
 #endif
   init_macros();
   // The command line is replayed per unit by start_unit; what parse_args did is
@@ -557,7 +606,10 @@ int main(int argc, char **argv) {
       mp_write_file(&mp, ir);
       if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
         error("cannot pass IR to wcc-aot: %s", strerror(errno));
-      execl(driver, driver, opt_o, (char *)NULL);
+      if (opt_c)
+        execl(driver, driver, "-c", opt_o, (char *)NULL);
+      else
+        execl(driver, driver, opt_o, (char *)NULL);
       error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
     }
 #endif

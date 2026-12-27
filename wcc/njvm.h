@@ -79,6 +79,7 @@ typedef enum {
   E_MEMSIZE,    // MemorySize
   E_MEMGROW,    // MemoryGrow { delta: a }
   E_EXTERN_GLOBAL_ADDR, // ExternGlobalAddr(idx) -> Ptr
+  E_FUNC_ADDR,          // FuncAddr(idx) -> Ptr
 } EKind;
 
 struct E {
@@ -119,6 +120,7 @@ E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align);
 E *e_ptr_i32(int32_t v);
 E *e_ptr_i64(int64_t v);
 E *e_extern_global_addr(uint32_t idx);
+E *e_func_addr(uint32_t idx);
 E *e_memsize(void);
 E *e_memgrow(E *delta);
 void e_free(E *e);

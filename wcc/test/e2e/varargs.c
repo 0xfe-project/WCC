@@ -79,7 +79,7 @@ int vsum(int n, va_list ap) {
 int sum_via_helper(int n, ...) {
   va_list ap;
   va_start(ap, n);
-#ifdef __chibicc__
+#ifdef __wcc__
   int s = vsum(n, ap);
   // wcc passes the va_list by value: the caller's cursor is untouched by vsum's
   // copy, so this reads the first argument again, not the one after the last.

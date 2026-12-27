@@ -1,9 +1,9 @@
 // setjmp/longjmp through the wcc builtins __njvm_setjmp / __njvm_longjmp.
-// The host build (no __chibicc__) uses the real <setjmp.h>, so the expected values are
+// The host build (no __wcc__) uses the real <setjmp.h>, so the expected values are
 // what C actually does. Covers: longjmp(v==0) returns 1, a jump out of 3 call
 // levels, nested setjmp with the inner one dead, a loop re-entering the same
 // setjmp site, jumping out of recursion, and locals set after setjmp.
-#ifndef __chibicc__
+#ifndef __wcc__
 #include <setjmp.h>
 #else
 typedef int jmp_buf[1];
