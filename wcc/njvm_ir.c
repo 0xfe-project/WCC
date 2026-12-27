@@ -1,9 +1,9 @@
-// NJVM-IR constructs as MessagePack: the expression tree and the ops.
-// See njvm.h and the wire format documented in njvm-io/src/lib.rs.
+// NJVM Binary IR (.nir) v1 constructs: expression tree and self-delimiting op stream.
 
 #include "wcc.h"
 #include "njvm.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // ───────────────────────── expression tree ─────────────────────────
@@ -57,21 +57,12 @@ E *e_f64(uint64_t bits) {
   return e;
 }
 
-// The comparisons of the IR (BinaryOp in wnjr-core/src/njvm/verify.rs). wasm has
-// no separate unsigned comparison instruction: these take both operands in the
-// named type, which is what the signedness of that type selects, and answer an
-// i32 whatever it is.
 static int is_cmp_op(const char *op) {
   return !strcmp(op, "Eq") || !strcmp(op, "Ne") || !strcmp(op, "Lt") ||
          !strcmp(op, "Le") || !strcmp(op, "Gt") || !strcmp(op, "Ge");
 }
 
 E *e_binary(const char *op, const char *ty, E *a, E *b) {
-  // The third argument reaches the wire as the operand type, op_ty. The
-  // expression's own type is what the instruction leaves on the stack, so a
-  // comparison is an i32 and everything else computes in the named type. Without
-  // this a comparison of two unsigned words claimed to be a U32, and every
-  // consumer that trusted that type planted a value of the wrong one.
   E *e = e_alloc(E_BINARY, is_cmp_op(op) ? "I32" : ty);
   e->op = op;
   e->op_ty = ty;
@@ -95,8 +86,6 @@ E *e_convert(const char *from, const char *to, E *a) {
 }
 
 E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align) {
-  // A Load produces exactly the type its MemType names (verify.rs: load_type),
-  // so a narrow load must be converted before use as an int.
   E *e = e_alloc(E_LOAD, memty);
   e->memty = memty;
   e->a = ptr;
@@ -134,7 +123,6 @@ E *e_memsize(void) {
 }
 
 E *e_memgrow(E *delta) {
-  // memory.grow yields the previous page count, or -1.
   E *e = e_alloc(E_MEMGROW, "I32");
   e->a = delta;
   return e;
@@ -151,654 +139,352 @@ void e_free(E *e) {
 
 // ───────────────────────── expression emission ─────────────────────────
 
-static void const_val(Mp *m, const char *kind, int64_t v, bool raw_bits) {
-  int mk = mp_variant(m, kind);
-  if (raw_bits)
-    mp_uint(m, (uint64_t)v);
-  else
-    mp_int(m, v);
-  mp_end_container(m, mk, 1);
+static uint32_t push_expr_rec(NirFuncBuf *fb, uint16_t opcode, const uint32_t *payload, size_t n) {
+  uint32_t id = fb->expr_count++;
+  nir_push_record(&fb->exprs, opcode, payload, n);
+  return id;
 }
 
-void nj_emit_expr(Mp *m, const E *e) {
+uint32_t nj_emit_expr(NirFuncBuf *fb, const E *e) {
   switch (e->kind) {
   case E_LOCAL: {
-    int mk = mp_variant(m, "LocalGet");
-    mp_uint(m, e->idx);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_LOCAL_GET, p, 1);
   }
   case E_GLOBAL: {
-    int mk = mp_variant(m, "GlobalGet");
-    mp_uint(m, e->idx);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_GLOBAL_GET, p, 1);
   }
-  case E_CONST_I32:
-  case E_CONST_I64:
-  case E_CONST_F32:
+  case E_CONST_I32: {
+    uint32_t p[3] = { nir_type_id(e->ty), NIR_CONST_I32, (uint32_t)(int32_t)e->val };
+    return push_expr_rec(fb, NIR_EXPR_CONST, p, 3);
+  }
+  case E_CONST_I64: {
+    uint64_t u = (uint64_t)e->val;
+    uint32_t p[4] = {
+      nir_type_id(e->ty), NIR_CONST_I64,
+      (uint32_t)(u & 0xFFFFFFFFu), (uint32_t)(u >> 32)
+    };
+    return push_expr_rec(fb, NIR_EXPR_CONST, p, 4);
+  }
+  case E_CONST_F32: {
+    uint32_t p[3] = { nir_type_id(e->ty), NIR_CONST_F32, (uint32_t)e->val };
+    return push_expr_rec(fb, NIR_EXPR_CONST, p, 3);
+  }
   case E_CONST_F64: {
-    int mk = mp_variant(m, "Const");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "ty");
-    mp_variant_unit(m, e->ty);
-    n++;
-    mp_key(m, "val");
-    switch (e->kind) {
-    case E_CONST_I32:
-      const_val(m, "I32", e->val, false);
-      break;
-    case E_CONST_I64:
-      const_val(m, "I64", e->val, false);
-      break;
-    case E_CONST_F32:
-      const_val(m, "F32", e->val, true);
-      break;
-    default:
-      const_val(m, "F64", e->val, true);
-      break;
-    }
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
+    uint64_t u = (uint64_t)e->val;
+    uint32_t p[4] = {
+      nir_type_id(e->ty), NIR_CONST_F64,
+      (uint32_t)(u & 0xFFFFFFFFu), (uint32_t)(u >> 32)
+    };
+    return push_expr_rec(fb, NIR_EXPR_CONST, p, 4);
   }
   case E_BINARY: {
-    // Both operands are read in the type the operation names (op_ty), so that is
-    // the type each of them has to have.
     if (strcmp(e->op_ty, e->a->ty) || strcmp(e->op_ty, e->b->ty))
       error("internal error: %s in %s with operands of %s and %s", e->op, e->op_ty, e->a->ty,
             e->b->ty);
-    int mk = mp_variant(m, "Binary");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "op");
-    mp_variant_unit(m, e->op);
-    n++;
-    mp_key(m, "lhs");
-    nj_emit_expr(m, e->a);
-    n++;
-    mp_key(m, "rhs");
-    nj_emit_expr(m, e->b);
-    n++;
-    mp_key(m, "ty");
-    mp_variant_unit(m, e->op_ty ? e->op_ty : e->ty);
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t l = nj_emit_expr(fb, e->a);
+    uint32_t r = nj_emit_expr(fb, e->b);
+    uint32_t p[4] = { nir_binary_op_id(e->op), nir_type_id(e->op_ty), l, r };
+    return push_expr_rec(fb, NIR_EXPR_BINARY, p, 4);
   }
   case E_UNARY: {
-    int mk = mp_variant(m, "Unary");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "op");
-    mp_variant_unit(m, e->op);
-    n++;
-    mp_key(m, "val");
-    nj_emit_expr(m, e->a);
-    n++;
-    mp_key(m, "ty");
-    mp_variant_unit(m, e->ty);
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t v = nj_emit_expr(fb, e->a);
+    uint32_t p[3] = { nir_unary_op_id(e->op), nir_type_id(e->ty), v };
+    return push_expr_rec(fb, NIR_EXPR_UNARY, p, 3);
   }
   case E_CONVERT: {
-    // A conversion names the type it starts from, and that has to be the child's
-    // type: this is the check that would have caught a value of one type being
-    // converted from another, which the verifier only sees after the fact and
-    // without a source location.
-    if (strcmp(e->op, e->a->ty))
-      error("internal error: convert from %s of a %s expression", e->op, e->a->ty);
-    int mk = mp_variant(m, "Convert");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "from");
-    mp_variant_unit(m, e->op);
-    n++;
-    mp_key(m, "to");
-    mp_variant_unit(m, e->ty);
-    n++;
-    mp_key(m, "val");
-    nj_emit_expr(m, e->a);
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t v = nj_emit_expr(fb, e->a);
+    uint32_t p[3] = { nir_type_id(e->op), nir_type_id(e->ty), v };
+    return push_expr_rec(fb, NIR_EXPR_CONVERT, p, 3);
   }
   case E_LOAD: {
-    int mk = mp_variant(m, "Load");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "ty");
-    mp_variant_unit(m, e->memty);
-    n++;
-    mp_key(m, "ptr");
-    nj_emit_expr(m, e->a);
-    n++;
-    mp_key(m, "offset");
-    mp_uint(m, e->offset);
-    n++;
-    mp_key(m, "align");
-    mp_uint(m, e->align);
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
-  }
-  case E_MEMSIZE: {
-    // MemorySize is a fieldless variant.
-    mp_variant_unit(m, "MemorySize");
-    return;
-  }
-  case E_MEMGROW: {
-    int mk = mp_variant(m, "MemoryGrow");
-    int f = mp_begin_map(m);
-    mp_key(m, "delta");
-    nj_emit_expr(m, e->a);
-    mp_end_container(m, f, 1);
-    mp_end_container(m, mk, 1);
-    return;
-  }
-  case E_LABELADDR: {
-    int mk = mp_variant(m, "LabelAddr");
-    mp_uint(m, e->idx);
-    mp_end_container(m, mk, 1);
-    return;
-  }
-  case E_EXTERN_GLOBAL_ADDR: {
-    int mk = mp_variant(m, "ExternGlobalAddr");
-    mp_uint(m, e->idx);
-    mp_end_container(m, mk, 1);
-    return;
-  }
-  case E_FUNC_ADDR: {
-    int mk = mp_variant(m, "FuncAddr");
-    mp_uint(m, e->idx);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t ptr_id = nj_emit_expr(fb, e->a);
+    uint32_t p[4] = { nir_mem_type_id(e->memty), ptr_id, e->offset, e->align };
+    return push_expr_rec(fb, NIR_EXPR_LOAD, p, 4);
   }
   case E_SELECT: {
-    int mk = mp_variant(m, "Select");
-    int f = mp_begin_map(m);
-    size_t n = 0;
-    mp_key(m, "cond");
-    nj_emit_expr(m, e->a);
-    n++;
-    mp_key(m, "then_val");
-    nj_emit_expr(m, e->b);
-    n++;
-    mp_key(m, "else_val");
-    nj_emit_expr(m, e->c);
-    n++;
-    mp_end_container(m, f, n);
-    mp_end_container(m, mk, 1);
-    return;
+    uint32_t c = nj_emit_expr(fb, e->a);
+    uint32_t t = nj_emit_expr(fb, e->b);
+    uint32_t el = nj_emit_expr(fb, e->c);
+    uint32_t p[3] = { c, t, el };
+    return push_expr_rec(fb, NIR_EXPR_SELECT, p, 3);
+  }
+  case E_LABELADDR: {
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_LABEL_ADDR, p, 1);
+  }
+  case E_MEMSIZE:
+    return push_expr_rec(fb, NIR_EXPR_MEMORY_SIZE, NULL, 0);
+  case E_MEMGROW: {
+    uint32_t d = nj_emit_expr(fb, e->a);
+    uint32_t p[1] = { d };
+    return push_expr_rec(fb, NIR_EXPR_MEMORY_GROW, p, 1);
+  }
+  case E_EXTERN_GLOBAL_ADDR: {
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_EXTERN_GLOBAL_ADDR, p, 1);
+  }
+  case E_FUNC_ADDR: {
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_FUNC_ADDR, p, 1);
   }
   }
-  error("internal error at %s:%d", __FILE__, __LINE__);
+  error("internal error: unknown EKind %d", (int)e->kind);
 }
 
 // ───────────────────────── ops ─────────────────────────
 
-// A struct-like op variant: { name: { <fields> } }.
-static int op_variant(Mp *m, const char *name, int *fields) {
-  int mk = mp_variant(m, name);
-  *fields = mp_begin_map(m);
-  return mk;
+void nj_op_label(NirFuncBuf *fb, uint32_t id) {
+  uint32_t p[2] = { id, 0 };
+  nir_push_record(&fb->ops, NIR_OP_LABEL, p, 2);
 }
 
-static void op_end(Mp *m, int mk, int fields, size_t n) {
-  mp_end_container(m, fields, n);
-  mp_end_container(m, mk, 1);
+void nj_op_jmp(NirFuncBuf *fb, uint32_t target) {
+  uint32_t p[1] = { target };
+  nir_push_record(&fb->ops, NIR_OP_JMP, p, 1);
 }
 
-void nj_op_label(Mp *m, uint32_t id) {
-  int fields;
-  int mk = op_variant(m, "Label", &fields);
-  size_t n = 0;
-  mp_key(m, "id");
-  mp_uint(m, id);
-  n++;
-  mp_key(m, "params");
-  int a = mp_begin_arr(m);
-  mp_end_container(m, a, 0);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_jmpif(NirFuncBuf *fb, const E *cond, uint32_t target) {
+  uint32_t p[2] = { nj_emit_expr(fb, cond), target };
+  nir_push_record(&fb->ops, NIR_OP_JMP_IF, p, 2);
 }
 
-void nj_op_jmp(Mp *m, uint32_t target) {
-  int fields;
-  int mk = op_variant(m, "Jmp", &fields);
-  mp_key(m, "target");
-  mp_uint(m, target);
-  op_end(m, mk, fields, 1);
+void nj_op_brtable(NirFuncBuf *fb, const E *index, const uint32_t *targets, size_t n, uint32_t dflt) {
+  uint32_t idx_id = nj_emit_expr(fb, index);
+  size_t total = 3 + n;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = idx_id;
+  p[1] = dflt;
+  p[2] = (uint32_t)n;
+  if (n)
+    memcpy(p + 3, targets, n * sizeof(uint32_t));
+  nir_push_record(&fb->ops, NIR_OP_BR_TABLE, p, total);
+  if (p != stack_buf)
+    free(p);
 }
 
-void nj_op_jmpif(Mp *m, const E *cond, uint32_t target) {
-  int fields;
-  int mk = op_variant(m, "JmpIf", &fields);
-  size_t n = 0;
-  mp_key(m, "cond");
-  nj_emit_expr(m, cond);
-  n++;
-  mp_key(m, "target");
-  mp_uint(m, target);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_localset(NirFuncBuf *fb, uint32_t idx, const E *val) {
+  uint32_t p[2] = { idx, nj_emit_expr(fb, val) };
+  nir_push_record(&fb->ops, NIR_OP_LOCAL_SET, p, 2);
 }
 
-void nj_op_brtable(Mp *m, const E *index, const uint32_t *targets, size_t n, uint32_t dflt) {
-  int fields;
-  int mk = op_variant(m, "BrTable", &fields);
-  size_t f = 0;
-  mp_key(m, "index");
-  nj_emit_expr(m, index);
-  f++;
-  mp_key(m, "targets");
-  int a = mp_begin_arr(m);
-  for (size_t i = 0; i < n; i++)
-    mp_uint(m, targets[i]);
-  mp_end_container(m, a, n);
-  f++;
-  mp_key(m, "default");
-  mp_uint(m, dflt);
-  f++;
-  op_end(m, mk, fields, f);
+void nj_op_globalset(NirFuncBuf *fb, uint32_t idx, const E *val) {
+  uint32_t p[2] = { idx, nj_emit_expr(fb, val) };
+  nir_push_record(&fb->ops, NIR_OP_GLOBAL_SET, p, 2);
 }
 
-void nj_op_localset(Mp *m, uint32_t idx, const E *val) {
-  int fields;
-  int mk = op_variant(m, "LocalSet", &fields);
-  size_t n = 0;
-  mp_key(m, "idx");
-  mp_uint(m, idx);
-  n++;
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val, uint32_t offset, uint32_t align) {
+  uint32_t p[5] = {
+    nir_mem_type_id(memty),
+    nj_emit_expr(fb, ptr),
+    nj_emit_expr(fb, val),
+    offset,
+    align
+  };
+  nir_push_record(&fb->ops, NIR_OP_STORE, p, 5);
 }
 
-void nj_op_globalset(Mp *m, uint32_t idx, const E *val) {
-  int fields;
-  int mk = op_variant(m, "GlobalSet", &fields);
-  size_t n = 0;
-  mp_key(m, "idx");
-  mp_uint(m, idx);
-  n++;
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_memorycopy(NirFuncBuf *fb, const E *dest, const E *src, const E *len) {
+  uint32_t p[3] = { nj_emit_expr(fb, dest), nj_emit_expr(fb, src), nj_emit_expr(fb, len) };
+  nir_push_record(&fb->ops, NIR_OP_MEMORY_COPY, p, 3);
 }
 
-void nj_op_store(Mp *m, const char *memty, const E *ptr, const E *val, uint32_t offset, uint32_t align) {
-  int fields;
-  int mk = op_variant(m, "Store", &fields);
-  size_t n = 0;
-  mp_key(m, "ty");
-  mp_variant_unit(m, memty);
-  n++;
-  mp_key(m, "ptr");
-  nj_emit_expr(m, ptr);
-  n++;
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  n++;
-  mp_key(m, "offset");
-  mp_uint(m, offset);
-  n++;
-  mp_key(m, "align");
-  mp_uint(m, align);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_memoryinit(NirFuncBuf *fb, uint32_t data_idx, const E *dest, const E *src, const E *len) {
+  uint32_t p[4] = {
+    data_idx,
+    nj_emit_expr(fb, dest),
+    nj_emit_expr(fb, src),
+    nj_emit_expr(fb, len)
+  };
+  nir_push_record(&fb->ops, NIR_OP_MEMORY_INIT, p, 4);
 }
 
-void nj_op_memorycopy(Mp *m, const E *dest, const E *src, const E *len) {
-  int fields;
-  int mk = op_variant(m, "MemoryCopy", &fields);
-  size_t n = 0;
-  mp_key(m, "dest");
-  nj_emit_expr(m, dest);
-  n++;
-  mp_key(m, "src");
-  nj_emit_expr(m, src);
-  n++;
-  mp_key(m, "len");
-  nj_emit_expr(m, len);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_datadrop(NirFuncBuf *fb, uint32_t data_idx) {
+  uint32_t p[1] = { data_idx };
+  nir_push_record(&fb->ops, NIR_OP_DATA_DROP, p, 1);
 }
 
-void nj_op_memoryinit(Mp *m, uint32_t data_idx, const E *dest, const E *src, const E *len) {
-  int fields;
-  int mk = op_variant(m, "MemoryInit", &fields);
-  size_t n = 0;
-  mp_key(m, "data_idx");
-  mp_uint(m, data_idx);
-  n++;
-  mp_key(m, "dest");
-  nj_emit_expr(m, dest);
-  n++;
-  mp_key(m, "src");
-  nj_emit_expr(m, src);
-  n++;
-  mp_key(m, "len");
-  nj_emit_expr(m, len);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_memoryfill(NirFuncBuf *fb, const E *dest, const E *val, const E *len) {
+  uint32_t p[3] = { nj_emit_expr(fb, dest), nj_emit_expr(fb, val), nj_emit_expr(fb, len) };
+  nir_push_record(&fb->ops, NIR_OP_MEMORY_FILL, p, 3);
 }
 
-void nj_op_datadrop(Mp *m, uint32_t data_idx) {
-  int fields;
-  int mk = op_variant(m, "DataDrop", &fields);
-  mp_key(m, "data_idx");
-  mp_uint(m, data_idx);
-  op_end(m, mk, fields, 1);
+void nj_op_memorygrow(NirFuncBuf *fb, const E *delta) {
+  uint32_t p[1] = { nj_emit_expr(fb, delta) };
+  nir_push_record(&fb->ops, NIR_OP_MEMORY_GROW, p, 1);
 }
 
-void nj_op_memoryfill(Mp *m, const E *dest, const E *val, const E *len) {
-  int fields;
-  int mk = op_variant(m, "MemoryFill", &fields);
-  size_t n = 0;
-  mp_key(m, "dest");
-  nj_emit_expr(m, dest);
-  n++;
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  n++;
-  mp_key(m, "len");
-  nj_emit_expr(m, len);
-  n++;
-  op_end(m, mk, fields, n);
+void nj_op_memorysize(NirFuncBuf *fb) {
+  nir_push_record(&fb->ops, NIR_OP_MEMORY_SIZE, NULL, 0);
 }
 
-void nj_op_atomic(Mp *m, const char *op, uint32_t width, uint32_t offset, const E *ptr,
+void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
                   const E *val, const E *replacement, int32_t dest) {
-  int fields;
-  int mk = op_variant(m, "Atomic", &fields);
-  size_t n = 0;
-  mp_key(m, "op");
-  mp_variant_unit(m, op);
-  n++;
-  mp_key(m, "width");
-  mp_uint(m, width);
-  n++;
-  mp_key(m, "offset");
-  mp_uint(m, offset);
-  n++;
-  // An absent operand is an explicit nil, which is the None of the IR's
-  // Option fields; so is an absent destination.
-  mp_key(m, "ptr");
-  if (ptr)
-    nj_emit_expr(m, ptr);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "val");
-  if (val)
-    nj_emit_expr(m, val);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "replacement");
-  if (replacement)
-    nj_emit_expr(m, replacement);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "dest");
-  if (dest < 0)
-    mp_nil(m);
-  else
-    mp_uint(m, (uint64_t)dest);
-  n++;
-  op_end(m, mk, fields, n);
+  uint32_t ptr_id = ptr ? nj_emit_expr(fb, ptr) : NIR_NONE_U32;
+  uint32_t val_id = val ? nj_emit_expr(fb, val) : NIR_NONE_U32;
+  uint32_t rep_id = replacement ? nj_emit_expr(fb, replacement) : NIR_NONE_U32;
+  uint32_t dest_id = dest < 0 ? NIR_NONE_U32 : (uint32_t)dest;
+  uint32_t p[7] = {
+    nir_atomic_op_id(op), width, offset, ptr_id, val_id, rep_id, dest_id
+  };
+  nir_push_record(&fb->ops, NIR_OP_ATOMIC, p, 7);
 }
 
-void nj_op_memorygrow(Mp *m, const E *delta) {
-  int fields;
-  int mk = op_variant(m, "MemoryGrow", &fields);
-  mp_key(m, "delta");
-  nj_emit_expr(m, delta);
-  op_end(m, mk, fields, 1);
+void nj_op_setjmp(NirFuncBuf *fb, const E *buf, uint32_t dest) {
+  uint32_t p[2] = { nj_emit_expr(fb, buf), dest };
+  nir_push_record(&fb->ops, NIR_OP_SETJMP, p, 2);
 }
 
-void nj_op_memorysize(Mp *m) {
-  mp_variant_unit(m, "MemorySize");
+void nj_op_longjmp(NirFuncBuf *fb, const E *buf, const E *val) {
+  uint32_t p[2] = { nj_emit_expr(fb, buf), nj_emit_expr(fb, val) };
+  nir_push_record(&fb->ops, NIR_OP_LONGJMP, p, 2);
 }
 
-static void call_fields(Mp *m, uint32_t func, E *const *args, size_t nargs, size_t *pn) {
-  size_t n = 0;
-  mp_key(m, "func_idx");
-  mp_uint(m, func);
-  n++;
-  mp_key(m, "args");
-  int a = mp_begin_arr(m);
+void nj_op_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs) {
+  size_t total = 2 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = func;
+  p[1] = (uint32_t)nargs;
   for (size_t i = 0; i < nargs; i++)
-    nj_emit_expr(m, args[i]);
-  mp_end_container(m, a, nargs);
-  n++;
-  *pn = n;
+    p[2 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, NIR_OP_CALL, p, total);
+  if (p != stack_buf)
+    free(p);
 }
 
-void nj_op_call(Mp *m, uint32_t func, E *const *args, size_t nargs) {
-  int fields;
-  int mk = op_variant(m, "Call", &fields);
-  size_t n;
-  call_fields(m, func, args, nargs, &n);
-  op_end(m, mk, fields, n);
-}
-
-void nj_expr_call(Mp *m, uint32_t func, E *const *args, size_t nargs) {
-  int mk = mp_variant(m, "Call");
-  int fields = mp_begin_map(m);
-  size_t n;
-  call_fields(m, func, args, nargs, &n);
-  op_end(m, mk, fields, n);
-}
-
-static void indirect_fields(Mp *m, uint32_t type_idx, uint32_t table_idx, const E *callee,
-                            E *const *args, size_t nargs, size_t *pn) {
-  size_t n = 0;
-  mp_key(m, "type_idx");
-  mp_uint(m, type_idx);
-  n++;
-  mp_key(m, "table_idx");
-  mp_uint(m, table_idx);
-  n++;
-  mp_key(m, "callee");
-  nj_emit_expr(m, callee);
-  n++;
-  mp_key(m, "args");
-  int a = mp_begin_arr(m);
+void nj_op_localset_call(NirFuncBuf *fb, uint32_t idx, uint32_t func, E *const *args, size_t nargs) {
+  size_t total = 2 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = func;
+  p[1] = (uint32_t)nargs;
   for (size_t i = 0; i < nargs; i++)
-    nj_emit_expr(m, args[i]);
-  mp_end_container(m, a, nargs);
-  n++;
-  *pn = n;
+    p[2 + i] = nj_emit_expr(fb, args[i]);
+  uint32_t call_id = push_expr_rec(fb, NIR_EXPR_CALL, p, total);
+  if (p != stack_buf)
+    free(p);
+  uint32_t lp[2] = { idx, call_id };
+  nir_push_record(&fb->ops, NIR_OP_LOCAL_SET, lp, 2);
 }
 
-void nj_expr_callindirect(Mp *m, uint32_t type_idx, uint32_t table_idx, const E *callee,
-                          E *const *args, size_t nargs) {
-  int mk = mp_variant(m, "CallIndirect");
-  int fields = mp_begin_map(m);
-  size_t n;
-  indirect_fields(m, type_idx, table_idx, callee, args, nargs, &n);
-  op_end(m, mk, fields, n);
+void nj_op_callindirect(NirFuncBuf *fb, uint32_t type_idx, uint32_t table_idx, const E *callee,
+                        E *const *args, size_t nargs) {
+  uint32_t callee_id = nj_emit_expr(fb, callee);
+  size_t total = 4 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = type_idx;
+  p[1] = table_idx;
+  p[2] = callee_id;
+  p[3] = (uint32_t)nargs;
+  for (size_t i = 0; i < nargs; i++)
+    p[4 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, NIR_OP_CALL_INDIRECT, p, total);
+  if (p != stack_buf)
+    free(p);
 }
 
-void nj_op_return(Mp *m, const E *val) {
-  int fields;
-  int mk = op_variant(m, "Return", &fields);
-  mp_key(m, "vals");
-  int a = mp_begin_arr(m);
-  if (val)
-    nj_emit_expr(m, val);
-  mp_end_container(m, a, val ? 1 : 0);
-  op_end(m, mk, fields, 1);
-}
-
-void nj_op_return_void(Mp *m) {
-  nj_op_return(m, NULL);
-}
-
-void nj_op_drop(Mp *m, const E *val) {
-  int fields;
-  int mk = op_variant(m, "Drop", &fields);
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  op_end(m, mk, fields, 1);
-}
-
-void nj_op_gotoindirect(Mp *m, const E *target) {
-  int mk = mp_variant(m, "GotoIndirect");
-  int fields = mp_begin_map(m);
-  mp_key(m, "target");
-  nj_emit_expr(m, target);
-  mp_end_container(m, fields, 1);
-  mp_end_container(m, mk, 1);
-}
-
-void nj_op_setjmp(Mp *m, const E *buf, uint32_t dest) {
-  int fields;
-  int mk = op_variant(m, "Setjmp", &fields);
-  size_t n = 0;
-  mp_key(m, "buf");
-  nj_emit_expr(m, buf);
-  n++;
-  mp_key(m, "dest");
-  mp_uint(m, dest);
-  n++;
-  op_end(m, mk, fields, n);
-}
-
-void nj_op_longjmp(Mp *m, const E *buf, const E *val) {
-  int fields;
-  int mk = op_variant(m, "Longjmp", &fields);
-  size_t n = 0;
-  mp_key(m, "buf");
-  nj_emit_expr(m, buf);
-  n++;
-  mp_key(m, "val");
-  nj_emit_expr(m, val);
-  n++;
-  op_end(m, mk, fields, n);
-}
-
-void nj_op_localset_call(Mp *m, uint32_t idx, uint32_t func, E *const *args, size_t nargs) {
-  int mk = mp_variant(m, "LocalSet");
-  int fields = mp_begin_map(m);
-  size_t n = 0;
-  mp_key(m, "idx");
-  mp_uint(m, idx);
-  n++;
-  mp_key(m, "val");
-  nj_expr_call(m, func, args, nargs);
-  n++;
-  mp_end_container(m, fields, n);
-  mp_end_container(m, mk, 1);
-}
-
-void nj_op_callindirect(Mp *m, uint32_t type_idx, uint32_t table_idx, const E *callee,
-                         E *const *args, size_t nargs) {
-  int fields;
-  int mk = op_variant(m, "CallIndirect", &fields);
-  size_t n;
-  indirect_fields(m, type_idx, table_idx, callee, args, nargs, &n);
-  op_end(m, mk, fields, n);
-}
-
-void nj_op_localset_callindirect(Mp *m, uint32_t idx, uint32_t type_idx, uint32_t table_idx,
+void nj_op_localset_callindirect(NirFuncBuf *fb, uint32_t idx, uint32_t type_idx, uint32_t table_idx,
                                  const E *callee, E *const *args, size_t nargs) {
-  int mk = mp_variant(m, "LocalSet");
-  int fields = mp_begin_map(m);
-  size_t n = 0;
-  mp_key(m, "idx");
-  mp_uint(m, idx);
-  n++;
-  mp_key(m, "val");
-  nj_expr_callindirect(m, type_idx, table_idx, callee, args, nargs);
-  n++;
-  mp_end_container(m, fields, n);
-  mp_end_container(m, mk, 1);
+  uint32_t callee_id = nj_emit_expr(fb, callee);
+  size_t total = 4 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = type_idx;
+  p[1] = table_idx;
+  p[2] = callee_id;
+  p[3] = (uint32_t)nargs;
+  for (size_t i = 0; i < nargs; i++)
+    p[4 + i] = nj_emit_expr(fb, args[i]);
+  uint32_t call_id = push_expr_rec(fb, NIR_EXPR_CALL_INDIRECT, p, total);
+  if (p != stack_buf)
+    free(p);
+  uint32_t lp[2] = { idx, call_id };
+  nir_push_record(&fb->ops, NIR_OP_LOCAL_SET, lp, 2);
 }
 
-void nj_op_unreachable(Mp *m) {
-  mp_variant_unit(m, "Unreachable");
-}
-
-void nj_op_callc(Mp *m, uint32_t func_idx, int32_t sig_override, E *const *args, size_t nargs,
+void nj_op_callc(NirFuncBuf *fb, uint32_t func_idx, int32_t sig_override, E *const *args, size_t nargs,
                  const E *sret_dst, int32_t ret_local) {
-  int fields;
-  int mk = op_variant(m, "CallC", &fields);
-  size_t n = 0;
-  mp_key(m, "func_idx");
-  mp_uint(m, func_idx);
-  n++;
-  mp_key(m, "sig_override");
-  if (sig_override >= 0)
-    mp_uint(m, (uint32_t)sig_override);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "args");
-  int a = mp_begin_arr(m);
+  uint32_t sret_id = sret_dst ? nj_emit_expr(fb, sret_dst) : NIR_NONE_U32;
+  size_t total = 5 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = func_idx;
+  p[1] = sig_override >= 0 ? (uint32_t)sig_override : NIR_NONE_U32;
+  p[2] = sret_id;
+  p[3] = ret_local >= 0 ? (uint32_t)ret_local : NIR_NONE_U32;
+  p[4] = (uint32_t)nargs;
   for (size_t i = 0; i < nargs; i++)
-    nj_emit_expr(m, args[i]);
-  mp_end_container(m, a, nargs);
-  n++;
-  mp_key(m, "sret_dst");
-  if (sret_dst)
-    nj_emit_expr(m, sret_dst);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "ret_local");
-  if (ret_local >= 0)
-    mp_uint(m, (uint32_t)ret_local);
-  else
-    mp_nil(m);
-  n++;
-  op_end(m, mk, fields, n);
+    p[5 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, NIR_OP_CALL_C, p, total);
+  if (p != stack_buf)
+    free(p);
 }
 
-void nj_op_callc_indirect(Mp *m, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs,
+void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs,
                           const E *sret_dst, int32_t ret_local) {
-  int fields;
-  int mk = op_variant(m, "CallCIndirect", &fields);
-  size_t n = 0;
-  mp_key(m, "sig_idx");
-  mp_uint(m, sig_idx);
-  n++;
-  mp_key(m, "callee");
-  nj_emit_expr(m, callee);
-  n++;
-  mp_key(m, "args");
-  int a = mp_begin_arr(m);
+  uint32_t callee_id = nj_emit_expr(fb, callee);
+  uint32_t sret_id = sret_dst ? nj_emit_expr(fb, sret_dst) : NIR_NONE_U32;
+  size_t total = 5 + nargs;
+  uint32_t stack_buf[32];
+  uint32_t *p = total <= 32 ? stack_buf : malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  p[0] = sig_idx;
+  p[1] = callee_id;
+  p[2] = sret_id;
+  p[3] = ret_local >= 0 ? (uint32_t)ret_local : NIR_NONE_U32;
+  p[4] = (uint32_t)nargs;
   for (size_t i = 0; i < nargs; i++)
-    nj_emit_expr(m, args[i]);
-  mp_end_container(m, a, nargs);
-  n++;
-  mp_key(m, "sret_dst");
-  if (sret_dst)
-    nj_emit_expr(m, sret_dst);
-  else
-    mp_nil(m);
-  n++;
-  mp_key(m, "ret_local");
-  if (ret_local >= 0)
-    mp_uint(m, (uint32_t)ret_local);
-  else
-    mp_nil(m);
-  n++;
-  op_end(m, mk, fields, n);
+    p[5 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, NIR_OP_CALL_C_INDIRECT, p, total);
+  if (p != stack_buf)
+    free(p);
 }
 
-void nj_op_nop(Mp *m) {
-  mp_variant_unit(m, "Nop");
+void nj_op_return(NirFuncBuf *fb, const E *val) {
+  if (val) {
+    uint32_t p[2] = { 1, nj_emit_expr(fb, val) };
+    nir_push_record(&fb->ops, NIR_OP_RETURN, p, 2);
+  } else {
+    uint32_t p[1] = { 0 };
+    nir_push_record(&fb->ops, NIR_OP_RETURN, p, 1);
+  }
+}
+
+void nj_op_return_void(NirFuncBuf *fb) {
+  nj_op_return(fb, NULL);
+}
+
+void nj_op_drop(NirFuncBuf *fb, const E *val) {
+  uint32_t p[1] = { nj_emit_expr(fb, val) };
+  nir_push_record(&fb->ops, NIR_OP_DROP, p, 1);
+}
+
+void nj_op_gotoindirect(NirFuncBuf *fb, const E *target) {
+  uint32_t p[1] = { nj_emit_expr(fb, target) };
+  nir_push_record(&fb->ops, NIR_OP_GOTO_INDIRECT, p, 1);
+}
+
+void nj_op_unreachable(NirFuncBuf *fb) {
+  nir_push_record(&fb->ops, NIR_OP_UNREACHABLE, NULL, 0);
+}
+
+void nj_op_nop(NirFuncBuf *fb) {
+  nir_push_record(&fb->ops, NIR_OP_NOP, NULL, 0);
 }

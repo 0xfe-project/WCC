@@ -77,14 +77,14 @@ for name in $cases; do
   # Compiled from the chibicc tree with a relative path, because a case asserts its
   # own __FILE__ ("test/macro.c"), and chibicc own driver runs it that way. The
   # libc units are absolute and unaffected.
-  if ! (cd "$root/vendor/chibicc" && "$cc" -I"$tdir" -o "$out.mp" $units "$tdir/common" \
+  if ! (cd "$root/vendor/chibicc" && "$cc" -I"$tdir" -o "$out.nir" $units "$tdir/common" \
          "test/$name.c") > "$out.compile" 2>&1; then
     echo "[FAIL] $name: njvm-cc rejected the source"
     sed -e "s|$libc/||g" -e "s|$root/||g" "$out.compile" | head -3 | sed "s/^/        /"
     fail=$((fail+1)); failed="$failed $name"; continue
   fi
   echo main > "$out.calls"
-  "$runner" run "$out.mp" --batch "$out.calls" > "$out.out" 2> "$out.err"; wnjr_rc=$?
+  "$runner" run "$out.nir" --batch "$out.calls" > "$out.out" 2> "$out.err"; wnjr_rc=$?
   # The batch driver prints one "<export> -> <value>" line per call, and the last
   # one is the return value of main, which the C driver never prints. A case that
   # exits before returning from main has no such line, and dropping the last line

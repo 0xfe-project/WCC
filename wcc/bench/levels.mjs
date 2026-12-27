@@ -161,7 +161,7 @@ for (const name of benches) {
     cells.push({ id: "aot" + n, kind: "aot", ms: t.min, median: t.median, samples: t.samples, buildMs, bytes: size(bin), rssKb: peakRss(bin, [], env) });
   }
 
-  const module = join(work, name + ".mp");
+  const module = join(work, name + ".nir");
   const t0 = performance.now();
   sh(wcc, ["-o", module, ...units, src]);
   const moduleMs = performance.now() - t0;

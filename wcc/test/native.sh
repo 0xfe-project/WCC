@@ -28,8 +28,8 @@ check simd 100 ''
 objdump -d "$work/simd" >"$work/disasm"
 grep -E 'paddd|add[[:space:]]+v[0-9]+[.]4s' "$work/disasm"
 ./wcc --target=native --emit-njvm test/native/libc.c -o "$work/ir"
-./wcc --target=native test/native/libc.c -o "$work/libc.mp"
-cmp "$work/ir" "$work/libc.mp"
+./wcc --target=native test/native/libc.c -o "$work/libc.nir"
+cmp "$work/ir" "$work/libc.nir"
 for lvl in 0 1 2; do
   NJVM_OPT_LEVEL="$lvl" ./wcc -c test/native/abi_export_wcc.c -o "$work/abi_export_o$lvl.o"
   cc test/native/abi_export_gcc.c "$work/abi_export_o$lvl.o" -o "$work/abi_export_o$lvl"

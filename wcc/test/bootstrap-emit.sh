@@ -42,7 +42,7 @@ cd "$root" || exit 1
 
 make -C njvm-cc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
 [ -x "$run" ] || cargo build --offline -q -p njvm-cli --bin njvm-cli || { echo "FAIL: cannot build njvm-cli"; exit 1; }
-if [ ! -f .bootstrap/stage2.mp ]; then
+if [ ! -f .bootstrap/stage2.nir ]; then
   njvm-cc/test/bootstrap.sh > /dev/null || { echo "FAIL: no self-built compiler"; exit 1; }
 fi
 mkdir -p "$work" || exit 1
@@ -58,7 +58,7 @@ guest() { # $1 = file for stdout; the rest = the compiler's words
   local words=(--guest-arg ./njvm-cc/wcc)
   local w
   for w in "$@"; do words+=(--guest-arg "$w"); done
-  "$run" run .bootstrap/stage2.mp "${words[@]}" bootstrap_main > "$out" 2> "$out.err"
+  "$run" run .bootstrap/stage2.nir "${words[@]}" bootstrap_main > "$out" 2> "$out.err"
   local rc=$?
   # njvm-cli run prints the export's return value as the last line of stdout; the
   # compiler's own output is everything above it.
@@ -111,8 +111,8 @@ done
 # relative paths so that both compilers see the same __FILE__ strings.
 libc_units njvm-cc-libc
 for name in arith initializer control; do
-  host="$work/$name.host.mp"
-  gst=".bootstrap/emit/$name.guest.mp"
+  host="$work/$name.host.nir"
+  gst=".bootstrap/emit/$name.guest.nir"
   rm -f "$gst"
   if ! ./njvm-cc/wcc -o "$host" $units "vendor/chibicc/test/$name.c" vendor/chibicc/test/common; then
     echo "[FAIL] $name: the host compiler rejected the case"

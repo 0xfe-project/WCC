@@ -56,7 +56,7 @@ static void usage(int status) {
           "njvm-cc <file>... [-o <path>] [--target=<spec>] [-I<dir>] [-D<m>] [-U<m>]\n"
           "  A file that has a main and no _start is a whole program: the libc\n"
           "  this compiler carries is linked into it, and the result is written\n"
-          "  to <file>.mp unless -o says otherwise.\n"
+          "  to <file>.nir unless -o says otherwise.\n"
           "  -E, --dump-ast, --deps and --dump-escapes take one file and report\n"
           "  what it became.\n");
   exit(status);
@@ -414,11 +414,11 @@ int main(int argc, char **argv) {
     opt_target = "native";
   init_target(opt_target);
 #if defined(__linux__) || defined(__APPLE__)
-  // Preserve the .mp and .njvm conventions used by existing IR consumers.
+  // Preserve the .nir and .njvm conventions used by IR consumers.
   // Enable AOT linking for any Native64 target when not emitting raw IR.
   bool is_native_target = target.kind != TGT_WASM32 && opt_target && strcmp(opt_target, "njvm") != 0;
   native_link = opt_emit_njvm && !explicit_ir && is_native_target &&
-                !(opt_o && strlen(opt_o) >= 3 && !strcmp(opt_o + strlen(opt_o) - 3, ".mp")) &&
+                !(opt_o && strlen(opt_o) >= 4 && !strcmp(opt_o + strlen(opt_o) - 4, ".nir")) &&
                 !(opt_o && strlen(opt_o) >= 5 && !strcmp(opt_o + strlen(opt_o) - 5, ".njvm"));
   if (native_link && !opt_o) {
     if (opt_c) {
@@ -578,19 +578,19 @@ int main(int argc, char **argv) {
   }
 
   // No -o: the module is named after the first unit, so "wcc main.c" is a
-  // complete command. A ".c" becomes ".mp"; any other name gets ".mp" appended.
+  // complete command. A ".c" becomes ".nir"; any other name gets ".nir" appended.
   if (opt_emit_njvm && !opt_o) {
     char *name = inputs.data[0];
     int len = strlen(name);
     if (len > 2 && !strcmp(name + len - 2, ".c"))
       len -= 2;
-    opt_o = format("%.*s.mp", len, name);
+    opt_o = format("%.*s.nir", len, name);
   }
 
   if (opt_emit_njvm) {
-    Mp mp;
-    mp_init(&mp);
-    njvm_emit_module(prog, &mp);
+    NirMod mod;
+    nir_mod_init(&mod);
+    njvm_emit_module(prog, &mod);
 #if defined(__linux__) || defined(__APPLE__)
     if (native_link) {
       // Hand the IR to the sibling driver without a shell.
@@ -609,7 +609,7 @@ int main(int argc, char **argv) {
       FILE *ir = tmpfile();
       if (!ir)
         error("cannot create temporary IR: %s", strerror(errno));
-      mp_write_file(&mp, ir);
+      nir_mod_write_file(&mod, ir);
       if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
         error("cannot pass IR to wcc-aot: %s", strerror(errno));
       const char *dargs[6];
@@ -631,10 +631,10 @@ int main(int argc, char **argv) {
       if (!out)
         error("cannot open output file: %s: %s", opt_o, strerror(errno));
     }
-    mp_write_file(&mp, out);
+    nir_mod_write_file(&mod, out);
     if (out != stdout)
       fclose(out);
-    mp_free(&mp);
+    nir_mod_free(&mod);
     return 0;
   }
 

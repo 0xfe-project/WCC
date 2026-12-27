@@ -61,14 +61,14 @@ fail=0
 for shape in init stmts; do
   # The stack bound applies to the compiler alone: the emitted program has a
   # frame of its own, and how much stack it uses is its business, not this test's.
-  ( ulimit -s 256; "$cc" -o "$work/$shape.mp" "$work/$shape.c" ) 2> "$work/$shape.err"
+  ( ulimit -s 256; "$cc" -o "$work/$shape.nir" "$work/$shape.c" ) 2> "$work/$shape.err"
   if [ $? -ne 0 ]; then
     echo "[FAIL] $shape: the compiler did not survive a 256 KB stack on $n elements"
     sed -n '1,5p' "$work/$shape.err"
     fail=1
     continue
   fi
-  got=$("$runner" run "$work/$shape.mp" main 2>&1 | tail -1)
+  got=$("$runner" run "$work/$shape.nir" main 2>&1 | tail -1)
   if [ "$got" != "$want" ]; then
     echo "[FAIL] $shape: the checksum came back $got, want $want"
     fail=1

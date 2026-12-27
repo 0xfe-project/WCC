@@ -22,11 +22,11 @@
   </p>
 </div>
 
-> **WCC** compiles C to **NJVM-IR** (`.mp`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm-link`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
+> **WCC** compiles C to **NJVM Binary IR** (`.nir`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm-link`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
 
 ## Overview
 
-`wcc` is a C compiler based on [chibicc](https://github.com/rui314/chibicc) (MIT) that emits typed **NJVM-IR v2** (MessagePack `.mp` modules) and drives native AOT compilation through `wcc-aot` and `aot_rt`.
+`wcc` is a C compiler based on [chibicc](https://github.com/rui314/chibicc) (MIT) that emits typed **NJVM Binary IR** (SPIR-V-style 32-bit word stream `.nir` modules) and drives native AOT compilation through `wcc-aot` and `aot_rt`.
 
 ### Implemented C features
 
@@ -70,20 +70,20 @@ make -C wcc check-native
 
 `wcc-aot` compiles NJVM-IR v2 via [NJVM](https://github.com/0xfe-project/NJVM)'s unified SSA + `regalloc2` pipeline, writes a relocatable ELF object with `aot-core`, and invokes host `cc` only to link the object with `libaot_rt.a` and system libc. The resulting executable needs no runtime installation.
 
-Use `--emit-njvm` or a `.mp` output filename to emit NJVM-IR directly (which can also be executed with `njvm-jit` from NJVM):
+Use `--emit-njvm` or a `.nir` output filename to emit NJVM Binary IR directly (which can also be executed with `njvm-jit` from NJVM):
 
 ```bash
-wcc/wcc --target=native prog.c --emit-njvm -o prog.mp
-njvm-jit prog.mp -O2
+wcc/wcc --target=native prog.c --emit-njvm -o prog.nir
+njvm-jit prog.nir -O2
 ```
 
 ## WebAssembly target
 
-For `wasm32-wasip1`, `wcc` emits NJVM-IR (`.mp`) which NJVM's `njvm-io` / `njvm-link` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
+For `wasm32-wasip1`, `wcc` emits NJVM Binary IR (`.nir`) which NJVM's `njvm-io` / `njvm-link` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
 
 ```bash
-wcc/wcc prog.c                                     # produces prog.mp
-njvm prog.mp prog.wasm                             # lower & encode via NJVM
+wcc/wcc prog.c                                     # produces prog.nir
+njvm prog.nir prog.wasm                            # lower & encode via NJVM
 wnjr-cli prog.wasm                                 # run on WNJR
 ```
 

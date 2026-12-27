@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end: C source -> NJVM-IR MessagePack (njvm-cc) -> reader -> lowering ->
+# End-to-end: C source -> NJVM Binary IR (.nir) (njvm-cc) -> reader -> lowering ->
 # WNJR, compared call by call against the host C compiler.
 #
 # Each case is compiled twice, once by njvm-cc for WNJR and once by $CC for the
@@ -73,7 +73,7 @@ for src in $cases; do
     for u in $(cat "$here/e2e/$name.units"); do srcs="$srcs $here/e2e/$u"; done
   fi
 
-  msgpack="$work/$name.msgpack"
+  msgpack="$work/$name.nir"
   if ! "$root/njvm-cc/wcc" -o "$msgpack" $srcs; then
     echo "[FAIL] $name: njvm-cc rejected the source"
     fail=$((fail + 1))

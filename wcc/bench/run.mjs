@@ -106,7 +106,7 @@ for (const name of benches) {
     throw new Error(`no such benchmark: ${name}`);
 
   const nativeBin = join(work, `${name}.native`);
-  const module = join(work, `${name}.mp`);
+  const module = join(work, `${name}.nir`);
 
   let t0 = performance.now();
   sh(cc[0], [...cc.slice(1), "-o", nativeBin, src]);

@@ -32,10 +32,10 @@ for name in $cases; do
             | grep -v 'src/crt1-command.c' | grep -v 'src/__main_void.c' \
             | sed "s|^|$root/njvm-cc-libc/|")
         WNJR_CACHE=0 "$cc" -DGC_TEST -D_REENTRANT --import-memory --shared-memory \
-            -o "$work/$name.mp" "$src" "$here/../pthread/wasi_threads_stubs.c" $libc_srcs \
+            -o "$work/$name.nir" "$src" "$here/../pthread/wasi_threads_stubs.c" $libc_srcs \
             >"$work/$name.compile" 2>&1
     else
-        WNJR_CACHE=0 "$cc" -DGC_TEST -o "$work/$name.mp" "$src" >"$work/$name.compile" 2>&1
+        WNJR_CACHE=0 "$cc" -DGC_TEST -o "$work/$name.nir" "$src" >"$work/$name.compile" 2>&1
     fi
     if [ "$?" -ne 0 ]; then
         echo "[FAIL] $name: compile"
@@ -44,7 +44,7 @@ for name in $cases; do
         continue
     fi
     echo main >"$work/$name.calls"
-    "$runner" run "$work/$name.mp" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
+    "$runner" run "$work/$name.nir" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
     rc=$?
     if [ "$rc" -eq 0 ] && [ "$(tail -1 "$work/$name.out")" = "main -> 0" ]; then
         echo "[pass] $name"

@@ -127,7 +127,7 @@ function loops(blocks, byId) {
 for (const name of benches) {
   const src = join(here, `${name}.c`);
   if (!existsSync(src)) throw new Error(`no such benchmark: ${name}`);
-  const module = join(work, `${name}.mp`);
+  const module = join(work, `${name}.nir`);
   if (rebuild || !existsSync(module)) {
     const units = sh("bash", ["-c", `. ${join("njvm-cc", "test", "libc-units.sh")}; libc_units ${join("njvm-cc-libc")}; echo "$units"`])
       .stdout.trim().split(/\s+/).filter(Boolean);

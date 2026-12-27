@@ -236,6 +236,20 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
         TargetKind::IosArm64 => Ok(TargetSpec::ios_arm64_aot()),
         TargetKind::WindowsX86_64 => Ok(TargetSpec::windows_x86_64_aot()),
         TargetKind::WindowsArm64 => Ok(TargetSpec::windows_arm64_aot()),
+        TargetKind::Portable64 => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            { Ok(TargetSpec::linux_x86_64_native()) }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { Ok(TargetSpec::linux_arm64_native()) }
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            { Ok(TargetSpec::darwin_x86_64_aot()) }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            { Ok(TargetSpec::darwin_arm64_aot()) }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            { Ok(TargetSpec::windows_x86_64_aot()) }
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            { Ok(TargetSpec::windows_arm64_aot()) }
+        }
         TargetKind::Wasm32 => Err("wcc-aot requires a Native64 target layout".into()),
     }
 }

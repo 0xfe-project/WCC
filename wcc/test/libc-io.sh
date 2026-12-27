@@ -52,7 +52,7 @@ for name in $cases; do
   want="$here/libc-io/$name.expect"
   if [ ! -f "$src" ]; then echo "[FAIL] $name: no such probe"; fail=$((fail+1)); failed="$failed $name"; continue; fi
   if [ ! -f "$want" ]; then echo "[FAIL] $name: no $name.expect"; fail=$((fail+1)); failed="$failed $name"; continue; fi
-  if ! "$cc" -o "$work/$name.mp" $units "$src" > "$work/$name.compile" 2>&1; then
+  if ! "$cc" -o "$work/$name.nir" $units "$src" > "$work/$name.compile" 2>&1; then
     echo "[FAIL] $name: njvm-cc rejected the probe"
     sed -e "s|$libc/||g" -e "s|$root/||g" "$work/$name.compile" | head -3 | sed "s/^/        /"
     fail=$((fail+1)); failed="$failed $name"; continue
@@ -60,7 +60,7 @@ for name in $cases; do
   echo main > "$work/$name.calls"
   # The probe runs with the scratch directory as the working directory, and the
   # export's return value is main's, which the file already checks against zero.
-  ( cd "$work" && "$runner" run "$work/$name.mp" --batch "$work/$name.calls" ) \
+  ( cd "$work" && "$runner" run "$work/$name.nir" --batch "$work/$name.calls" ) \
     > "$work/$name.out" 2> "$work/$name.err"
   rc=$?
   # njvm-cli run appends "main -> <value>"; the probe's own output is what is compared.

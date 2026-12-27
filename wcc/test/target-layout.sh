@@ -214,9 +214,9 @@ else
 fi
 
 if [ -x "$runner" ]; then
-  if "$cc" --target=wasm -DEXPECT_ILP32 -o "$work/layout.mp" "$work/layout.c" 2>"$work/err.log"; then
+  if "$cc" --target=wasm -DEXPECT_ILP32 -o "$work/layout.nir" "$work/layout.c" 2>"$work/err.log"; then
     echo "check_runtime" > "$work/layout.calls"
-    out=$("$runner" run "$work/layout.mp" --batch "$work/layout.calls" 2>"$work/err.log")
+    out=$("$runner" run "$work/layout.nir" --batch "$work/layout.calls" 2>"$work/err.log")
     if [ "$out" = "check_runtime -> 0" ]; then
       ok "--target=wasm runtime execution via njvm-cli"
     else

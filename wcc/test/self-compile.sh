@@ -80,7 +80,7 @@ if [ "$mode" = run ]; then
   rm -rf "$scratch"; mkdir -p "$scratch" || exit 1
   trap 'rm -rf "$scratch"' EXIT
 
-  self="$work/wcc-self.mp"
+  self="$work/wcc-self.nir"
   echo "building the self-compiler (this takes a while)"
   if ! "$cc" -Dmain=__main_argc_argv -o "$self" $units \
         "$libc/src/crt1-command.c" "$libc/src/__main_void.c" "$root"/njvm-cc/*.c; then
@@ -103,23 +103,23 @@ if [ "$mode" = run ]; then
       echo "[FAIL] $name: no such case"; differ=$((differ+1)); bad="$bad $name"; continue
     fi
     # A case the host compiler itself rejects is not a bootstrap question.
-    if ! "$cc" -o "$work/host-$name.mp" "$src" > "$work/host-$name.log" 2>&1; then
+    if ! "$cc" -o "$work/host-$name.nir" "$src" > "$work/host-$name.log" 2>&1; then
       skipped=$((skipped+1)); echo "[skip] $name: the host compiler rejects it"; continue
     fi
     if ! ( cd "$root" && "$runner" "$self" _start \
              --guest-arg njvm-cc/wcc \
-             --guest-arg -o --guest-arg "njvm-cc/.self-run/$name.mp" \
+             --guest-arg -o --guest-arg "njvm-cc/.self-run/$name.nir" \
              --guest-arg "$rel" ) > "$work/self-$name.log" 2>&1; then
       differ=$((differ+1)); bad="$bad $name"
       echo "[FAIL] $name: the self-compiler did not finish a run"
       head -3 "$work/self-$name.log" | sed 's/^/        /'
       continue
     fi
-    if cmp -s "$work/host-$name.mp" "$scratch/$name.mp"; then
+    if cmp -s "$work/host-$name.nir" "$scratch/$name.nir"; then
       same=$((same+1)); echo "[ok]   $name"
     else
       differ=$((differ+1)); bad="$bad $name"
-      echo "[FAIL] $name: $(cmp "$work/host-$name.mp" "$scratch/$name.mp" 2>&1 | head -1)"
+      echo "[FAIL] $name: $(cmp "$work/host-$name.nir" "$scratch/$name.nir" 2>&1 | head -1)"
     fi
   done
 

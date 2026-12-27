@@ -1,15 +1,7 @@
-// NJVM-IR emitter: a MessagePack writer, a small expression tree, and the IR
-// constructs njvm-cc needs.
+// NJVM Binary IR (.nir) v1 emitter: 32-bit little-endian word stream writer,
+// expression tree, and IR op builders.
 //
-// The wire format is the one documented in njvm-io/src/lib.rs: every
-// struct is a map from field name to value, a fieldless enum variant is its
-// name as a string, and any other variant is a one-entry map { "Name": <payload> }.
-// Integers use the shortest encoding rmp_serde picks, so a module written here
-// is byte-identical to the same module written by the Rust side.
-//
-// Containers always use the 32-bit header (map32 / array32) so that the entry
-// count can be patched after the contents are written; the reader accepts any
-// MessagePack width.
+// Wire constants mirror NJVM/njvm-io/src/wire.rs (single source of truth).
 
 #ifndef NJVM_H
 #define NJVM_H
@@ -19,47 +11,163 @@
 #include <stdint.h>
 #include <stdio.h>
 
-//
-// MessagePack writer (njvm_mp.c)
-//
+// ───────────────────────── .nir v1 wire constants ─────────────────────────
+
+#define NIR_MAGIC              0x52494E4Au
+#define NIR_VERSION_MAJOR      1u
+#define NIR_VERSION_MINOR      0u
+#define NIR_FORMAT_VERSION     ((NIR_VERSION_MAJOR << 16) | NIR_VERSION_MINOR)
+#define NIR_HEADER_WORDS       5u
+#define NIR_SECTION_ENTRY_W    3u
+#define NIR_NONE_U32           0xFFFFFFFFu
+#define NIR_LONG_RECORD_MARKER 0xFFFFu
+
+#define NIR_GEN_WCC            2u
+
+#define NIR_SEC_STRTAB         1u
+#define NIR_SEC_MODULE_META    2u
+#define NIR_SEC_ABI_INFO       3u
+#define NIR_SEC_DATA           4u
+#define NIR_SEC_DATA_META      5u
+#define NIR_SEC_FUNC_INDEX     6u
+#define NIR_SEC_FUNC_BODIES    7u
+
+#define NIR_IMPORT_FUNCTION    0u
+#define NIR_IMPORT_TABLE       1u
+#define NIR_IMPORT_MEMORY      2u
+#define NIR_IMPORT_GLOBAL      3u
+#define NIR_IMPORT_TAG         4u
+
+#define NIR_INIT_CONST         0u
+#define NIR_INIT_GLOBAL_GET    1u
+
+#define NIR_SEG_PASSIVE        0u
+#define NIR_SEG_ACTIVE         1u
+
+#define NIR_CONST_I32          0u
+#define NIR_CONST_I64          1u
+#define NIR_CONST_F32          2u
+#define NIR_CONST_F64          3u
+#define NIR_CONST_V128         4u
+
+#define NIR_RELOC_DATA_OFFSET   0u
+#define NIR_RELOC_BSS_OFFSET    1u
+#define NIR_RELOC_LOCAL_FUNC    2u
+#define NIR_RELOC_EXTERN_SYMBOL 3u
+
+#define NIR_DATA_SYM_IS_BSS    (1u << 0)
+#define NIR_DATA_SYM_IS_TLS    (1u << 1)
+#define NIR_DATA_SYM_WEAK      (1u << 2)
+#define NIR_DATA_SYM_IS_LOCAL  (1u << 3)
+
+// Expr opcodes (0x0001..0x00FF)
+#define NIR_EXPR_CONST              0x0001u
+#define NIR_EXPR_BINARY             0x0002u
+#define NIR_EXPR_UNARY              0x0003u
+#define NIR_EXPR_CONVERT            0x0004u
+#define NIR_EXPR_BITCAST            0x0005u
+#define NIR_EXPR_SELECT             0x0006u
+#define NIR_EXPR_LOAD               0x0007u
+#define NIR_EXPR_LOCAL_GET          0x0008u
+#define NIR_EXPR_GLOBAL_GET         0x0009u
+#define NIR_EXPR_LOCAL_TEE          0x000Au
+#define NIR_EXPR_MEMORY_SIZE        0x000Bu
+#define NIR_EXPR_MEMORY_GROW        0x000Cu
+#define NIR_EXPR_CALL               0x000Du
+#define NIR_EXPR_CALL_INDIRECT      0x000Eu
+#define NIR_EXPR_LABEL_ADDR         0x000Fu
+#define NIR_EXPR_EXTERN_GLOBAL_ADDR 0x0010u
+#define NIR_EXPR_FUNC_ADDR          0x0011u
+#define NIR_EXPR_CALL_C             0x0012u
+#define NIR_EXPR_CALL_C_INDIRECT    0x0013u
+
+// Op opcodes (0x0100..0x01FF)
+#define NIR_OP_NOP             0x0100u
+#define NIR_OP_UNREACHABLE     0x0101u
+#define NIR_OP_LABEL           0x0102u
+#define NIR_OP_JMP             0x0103u
+#define NIR_OP_JMP_IF          0x0104u
+#define NIR_OP_BR_TABLE        0x0105u
+#define NIR_OP_GOTO_INDIRECT   0x0106u
+#define NIR_OP_STORE           0x0107u
+#define NIR_OP_RETURN          0x0110u
+#define NIR_OP_CALL            0x0111u
+#define NIR_OP_CALL_INDIRECT   0x0112u
+#define NIR_OP_CALL_C          0x0113u
+#define NIR_OP_CALL_C_INDIRECT 0x0114u
+#define NIR_OP_SETJMP          0x0116u
+#define NIR_OP_LONGJMP         0x0117u
+#define NIR_OP_LOCAL_SET       0x0119u
+#define NIR_OP_GLOBAL_SET      0x011Au
+#define NIR_OP_MEMORY_COPY     0x011Bu
+#define NIR_OP_MEMORY_FILL     0x011Cu
+#define NIR_OP_MEMORY_INIT     0x011Du
+#define NIR_OP_DATA_DROP       0x011Eu
+#define NIR_OP_MEMORY_SIZE     0x011Fu
+#define NIR_OP_MEMORY_GROW     0x0120u
+#define NIR_OP_ATOMIC          0x0121u
+#define NIR_OP_DROP            0x0124u
+
+// ───────────────────────── word buffer & string table (njvm_bin.c) ─────────────────────────
 
 typedef struct {
-  unsigned char *data;
+  uint32_t *words;
   size_t len;
   size_t cap;
-} Mp;
+} NirBuf;
 
-void mp_init(Mp *m);
-void mp_free(Mp *m);
-void mp_write_file(Mp *m, FILE *out);
+typedef struct {
+  char **strings;
+  size_t len;
+  size_t cap;
+  // Open-addressing hash table mapping string -> id+1 (0 = empty).
+  uint32_t *buckets;
+  size_t nbuckets;
+} NirStrTab;
 
-// Begin a map/array: writes a 32-bit header with a zero count and returns a
-// marker for mp_end_container.
-int mp_begin_map(Mp *m);
-int mp_begin_arr(Mp *m);
-void mp_end_container(Mp *m, int marker, size_t n);
+typedef struct {
+  NirBuf exprs;
+  uint32_t expr_count;
+  NirBuf ops;
+} NirFuncBuf;
 
-void mp_key(Mp *m, const char *k);
-void mp_str(Mp *m, const char *s, size_t len);
-void mp_uint(Mp *m, uint64_t v);
-void mp_int(Mp *m, int64_t v);
-void mp_nil(Mp *m);
-void mp_bool(Mp *m, bool v);
+// Final assembled .nir module buffer (also passed between main.c and codegen.c).
+typedef struct {
+  NirBuf buf;
+} NirMod;
 
-// A one-entry map { "name": <payload> }: the payload follows, and the caller
-// closes this map with mp_end_container(m, marker, 1).
-int mp_variant(Mp *m, const char *name);
+void nir_buf_init(NirBuf *b);
+void nir_buf_free(NirBuf *b);
+void nir_buf_clear(NirBuf *b);
+void nir_push(NirBuf *b, uint32_t w);
+void nir_push_u64(NirBuf *b, uint64_t v);
+void nir_push_i64(NirBuf *b, int64_t v);
+void nir_push_bytes_padded(NirBuf *b, const void *data, size_t byte_len);
+void nir_push_words(NirBuf *b, const uint32_t *words, size_t n);
+void nir_push_record(NirBuf *b, uint16_t opcode, const uint32_t *payload, size_t nwords);
 
-// A fieldless enum variant: the bare variant name.
-void mp_variant_unit(Mp *m, const char *name);
+void nir_strtab_init(NirStrTab *st);
+void nir_strtab_free(NirStrTab *st);
+uint32_t nir_strtab_intern(NirStrTab *st, const char *s);
+void nir_strtab_encode(const NirStrTab *st, NirBuf *out);
 
-//
-// Expression tree (njvm_ir.c)
-//
-// Only value-producing nodes live here. Anything with an effect (a call, a
-// store) is emitted as an op by codegen and its result read back from a local,
-// so an expression can be emitted at the point of use without reordering
-// effects.
+void nir_func_init(NirFuncBuf *fb);
+void nir_func_free(NirFuncBuf *fb);
+void nir_func_reset(NirFuncBuf *fb);
+
+void nir_mod_init(NirMod *m);
+void nir_mod_free(NirMod *m);
+void nir_mod_write_file(const NirMod *m, FILE *out);
+
+// Enum string -> discriminant lookups (njvm_bin.c)
+uint32_t nir_target_kind_id(const char *name);
+uint32_t nir_type_id(const char *name);
+uint32_t nir_mem_type_id(const char *name);
+uint32_t nir_binary_op_id(const char *name);
+uint32_t nir_unary_op_id(const char *name);
+uint32_t nir_atomic_op_id(const char *name);
+
+// ───────────────────────── expression tree (njvm_ir.c) ─────────────────────────
 
 typedef struct E E;
 
@@ -84,23 +192,14 @@ typedef enum {
 
 struct E {
   EKind kind;
-  // IR type name of this expression's value ("I32", "I64", "F32", "F64", "Ptr").
   const char *ty;
-  // E_LOCAL, E_GLOBAL
   uint32_t idx;
-  // E_CONST_*: the value. F32/F64 hold raw IEEE-754 bits.
   int64_t val;
-  // E_BINARY, E_UNARY: operator name ("Add", "Neg", ...).
   const char *op;
-  // E_BINARY: the type the operation is performed in. A comparison takes
-  // operands of this type and yields I32, so it cannot reuse `ty`.
   const char *op_ty;
-  // Operands: E_BINARY uses a and b, E_UNARY/E_CONVERT/E_LOAD use a,
-  // E_SELECT uses a (cond), b (then), c (else).
   E *a;
   E *b;
   E *c;
-  // E_LOAD
   const char *memty;
   uint32_t offset;
   uint32_t align;
@@ -125,75 +224,49 @@ E *e_memsize(void);
 E *e_memgrow(E *delta);
 void e_free(E *e);
 
-void nj_emit_expr(Mp *m, const E *e);
+uint32_t nj_emit_expr(NirFuncBuf *fb, const E *e);
 
-//
-// Ops (njvm_ir.c). Expression fields take an E *; the emitter frees nothing.
-//
+// ───────────────────────── ops (njvm_ir.c) ─────────────────────────
 
-void nj_op_label(Mp *m, uint32_t id);
-void nj_op_jmp(Mp *m, uint32_t target);
-void nj_op_jmpif(Mp *m, const E *cond, uint32_t target);
-void nj_op_brtable(Mp *m, const E *index, const uint32_t *targets, size_t n, uint32_t dflt);
-void nj_op_localset(Mp *m, uint32_t idx, const E *val);
-void nj_op_globalset(Mp *m, uint32_t idx, const E *val);
-void nj_op_store(Mp *m, const char *memty, const E *ptr, const E *val, uint32_t offset, uint32_t align);
-void nj_op_memorycopy(Mp *m, const E *dest, const E *src, const E *len);
-void nj_op_memoryinit(Mp *m, uint32_t data_idx, const E *dest, const E *src, const E *len);
-void nj_op_datadrop(Mp *m, uint32_t data_idx);
-void nj_op_memoryfill(Mp *m, const E *dest, const E *val, const E *len);
-void nj_op_memorygrow(Mp *m, const E *delta);
-void nj_op_memorysize(Mp *m);
-// Op::Atomic { op, width, offset, ptr, val, replacement, dest }. `op` is one of
-// "Load", "Store", "Add", "Sub", "And", "Or", "Xor", "Xchg", "Cmpxchg", "Wait",
-// "Notify", "Fence"; `width` is the access size in bytes; any of ptr/val/
-// replacement may be NULL, and `dest` is -1 when the result is discarded.
-void nj_op_atomic(Mp *m, const char *op, uint32_t width, uint32_t offset, const E *ptr,
+void nj_op_label(NirFuncBuf *fb, uint32_t id);
+void nj_op_jmp(NirFuncBuf *fb, uint32_t target);
+void nj_op_jmpif(NirFuncBuf *fb, const E *cond, uint32_t target);
+void nj_op_brtable(NirFuncBuf *fb, const E *index, const uint32_t *targets, size_t n, uint32_t dflt);
+void nj_op_localset(NirFuncBuf *fb, uint32_t idx, const E *val);
+void nj_op_globalset(NirFuncBuf *fb, uint32_t idx, const E *val);
+void nj_op_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val, uint32_t offset, uint32_t align);
+void nj_op_memorycopy(NirFuncBuf *fb, const E *dest, const E *src, const E *len);
+void nj_op_memoryinit(NirFuncBuf *fb, uint32_t data_idx, const E *dest, const E *src, const E *len);
+void nj_op_datadrop(NirFuncBuf *fb, uint32_t data_idx);
+void nj_op_memoryfill(NirFuncBuf *fb, const E *dest, const E *val, const E *len);
+void nj_op_memorygrow(NirFuncBuf *fb, const E *delta);
+void nj_op_memorysize(NirFuncBuf *fb);
+void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
                   const E *val, const E *replacement, int32_t dest);
-// Op::Setjmp { buf, dest } and Op::Longjmp { buf, val }: the pre-lowering markers.
-void nj_op_setjmp(Mp *m, const E *buf, uint32_t dest);
-void nj_op_longjmp(Mp *m, const E *buf, const E *val);
-// Op::Call (result discarded).
-void nj_op_call(Mp *m, uint32_t func, E *const *args, size_t nargs);
-void nj_op_return(Mp *m, const E *val);
-void nj_op_return_void(Mp *m);
-void nj_op_drop(Mp *m, const E *val);
-// Op::GotoIndirect { target }: the pre-lowering `goto *p` marker.
-void nj_op_gotoindirect(Mp *m, const E *target);
-// LocalSet { idx, val: Call { func_idx, args } }: a call whose single result
-// lands in local `idx`.
-void nj_op_localset_call(Mp *m, uint32_t idx, uint32_t func, E *const *args, size_t nargs);
-// Op::CallIndirect (result discarded). `type_idx` indexes Module::types.
-void nj_op_callindirect(Mp *m, uint32_t type_idx, uint32_t table_idx, const E *callee,
+void nj_op_setjmp(NirFuncBuf *fb, const E *buf, uint32_t dest);
+void nj_op_longjmp(NirFuncBuf *fb, const E *buf, const E *val);
+void nj_op_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);
+void nj_op_return(NirFuncBuf *fb, const E *val);
+void nj_op_return_void(NirFuncBuf *fb);
+void nj_op_drop(NirFuncBuf *fb, const E *val);
+void nj_op_gotoindirect(NirFuncBuf *fb, const E *target);
+void nj_op_localset_call(NirFuncBuf *fb, uint32_t idx, uint32_t func, E *const *args, size_t nargs);
+void nj_op_callindirect(NirFuncBuf *fb, uint32_t type_idx, uint32_t table_idx, const E *callee,
                         E *const *args, size_t nargs);
-// LocalSet { idx, val: CallIndirect { .. } }: an indirect call whose single
-// result lands in local `idx`.
-void nj_op_localset_callindirect(Mp *m, uint32_t idx, uint32_t type_idx, uint32_t table_idx,
+void nj_op_localset_callindirect(NirFuncBuf *fb, uint32_t idx, uint32_t type_idx, uint32_t table_idx,
                                  const E *callee, E *const *args, size_t nargs);
-void nj_op_unreachable(Mp *m);
-void nj_op_nop(Mp *m);
-
-// Expr::Call as a value (one result).
-void nj_expr_call(Mp *m, uint32_t func, E *const *args, size_t nargs);
-// Expr::CallIndirect as a value.
-void nj_expr_callindirect(Mp *m, uint32_t type_idx, uint32_t table_idx, const E *callee,
-                          E *const *args, size_t nargs);
-// Op::CallC (NJVM v2 platform-independent C call).
-// sig_override < 0 -> None, sret_dst == NULL -> None, ret_local < 0 -> None.
-void nj_op_callc(Mp *m, uint32_t func_idx, int32_t sig_override, E *const *args, size_t nargs,
+void nj_op_unreachable(NirFuncBuf *fb);
+void nj_op_nop(NirFuncBuf *fb);
+void nj_op_callc(NirFuncBuf *fb, uint32_t func_idx, int32_t sig_override, E *const *args, size_t nargs,
                  const E *sret_dst, int32_t ret_local);
-// Op::CallCIndirect (NJVM v2 indirect C call).
-void nj_op_callc_indirect(Mp *m, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs,
+void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs,
                           const E *sret_dst, int32_t ret_local);
 
-//
-// codegen.c
-//
+// ───────────────────────── codegen.c ─────────────────────────
 
 typedef struct Obj Obj;
 
-// Translate a parsed translation unit into a complete NJVM-IR module, written
-// to `m` as the versioned MessagePack envelope.
-void njvm_emit_module(Obj *prog, Mp *m);
+// Translate a parsed translation unit into a complete .nir v1 module.
+void njvm_emit_module(Obj *prog, NirMod *m);
 
 #endif

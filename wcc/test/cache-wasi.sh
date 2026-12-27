@@ -36,14 +36,14 @@ EOF
 
 (
   cd "$work/main" || exit 1
-  "$wasmtime" run --dir . wcc.wasm -o cold.mp main.c &&
-  "$wasmtime" run --dir . wcc.wasm -o warm.mp main.c
+  "$wasmtime" run --dir . wcc.wasm -o cold.nir main.c &&
+  "$wasmtime" run --dir . wcc.wasm -o warm.nir main.c
 ) > "$work/main/build.log" 2>&1 || {
   bad "the default cache build failed"; head -5 "$work/main/build.log"; exit 1;
 }
 
 n=$(count "$work/main")
-if [ "$n" -gt 0 ] && cmp -s "$work/main/cold.mp" "$work/main/warm.mp"; then
+if [ "$n" -gt 0 ] && cmp -s "$work/main/cold.nir" "$work/main/warm.nir"; then
   ok "the default .wcc-cache is used and a hit emits the same module"
 else
   bad "the default cache did not hit, or its output differs ($n entries)"
@@ -51,7 +51,7 @@ fi
 
 keys "$work/main" > "$work/keys.before"
 (
-  cd "$work/main" && "$wasmtime" run --dir . wcc.wasm -o warm2.mp main.c
+  cd "$work/main" && "$wasmtime" run --dir . wcc.wasm -o warm2.nir main.c
 ) > "$work/main/warm2.log" 2>&1
 keys "$work/main" > "$work/keys.after"
 if cmp -s "$work/keys.before" "$work/keys.after" && [ "$(count "$work/main")" -eq "$n" ]; then
@@ -65,14 +65,14 @@ cp "$work/main/wcc.wasm" "$work/main/changed.wasm"
 printf '\000\002\001x' >> "$work/main/changed.wasm"
 (
   cd "$work/main" &&
-  "$wasmtime" run --dir . changed.wasm -o changed.mp main.c &&
-  "$wasmtime" run --dir . changed.wasm -o changed-warm.mp main.c
+  "$wasmtime" run --dir . changed.wasm -o changed.nir main.c &&
+  "$wasmtime" run --dir . changed.wasm -o changed-warm.nir main.c
 ) > "$work/main/changed.log" 2>&1 || {
   bad "the modified compiler failed"; head -5 "$work/main/changed.log"; exit 1;
 }
 if [ "$(count "$work/main")" -eq $((2*n)) ] &&
-   cmp -s "$work/main/cold.mp" "$work/main/changed.mp" &&
-   cmp -s "$work/main/cold.mp" "$work/main/changed-warm.mp"; then
+   cmp -s "$work/main/cold.nir" "$work/main/changed.nir" &&
+   cmp -s "$work/main/cold.nir" "$work/main/changed-warm.nir"; then
   ok "a changed compiler has a disjoint cache and a warm hit"
 else
   bad "a changed compiler reused old entries or changed its output"
@@ -89,7 +89,7 @@ cp "$work/main/main.c" "$work/no-self/main.c"
   bad "an unreadable argv[0] made compilation fail"; head -5 "$work/no-self/build.log"; exit 1;
 }
 if [ "$(count "$work/no-self")" -eq 0 ] &&
-   cmp -s "$work/main/cold.mp" "$work/no-self/main.mp"; then
+   cmp -s "$work/main/cold.nir" "$work/no-self/main.nir"; then
   ok "an unreadable compiler image disables caching safely"
 else
   bad "an unreadable compiler image used the cache or changed the output"
@@ -106,7 +106,7 @@ cp "$work/main/main.c" "$work/bad-cache/main.c"
 ) > "$work/bad-cache/build.log" 2>&1 || {
   bad "an unusable cache directory made compilation fail"; head -5 "$work/bad-cache/build.log"; exit 1;
 }
-if cmp -s "$work/main/cold.mp" "$work/bad-cache/main.mp"; then
+if cmp -s "$work/main/cold.nir" "$work/bad-cache/main.nir"; then
   ok "an unusable cache directory does not prevent compilation"
 else
   bad "an unusable cache directory changed the output"

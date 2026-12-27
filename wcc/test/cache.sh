@@ -32,12 +32,12 @@ run_case() {
   name=$1; src=$2; shift 2
   dir="$work/$name"
   mkdir -p "$dir" && rm -rf "$cache"
-  ( cd "$dir" && cp "$src" main.c && "$cc" "$@" -o cold.mp main.c ) > "$dir/cold.log" 2>&1     || { bad "$name: the cold build failed"; sed 's/^/        /' "$dir/cold.log" | head -3; return; }
-  ( cd "$dir" && "$cc" "$@" -o warm.mp main.c ) > "$dir/warm.log" 2>&1     || { bad "$name: the warm build failed"; sed 's/^/        /' "$dir/warm.log" | head -3; return; }
-  if cmp -s "$dir/cold.mp" "$dir/warm.mp"; then
+  ( cd "$dir" && cp "$src" main.c && "$cc" "$@" -o cold.nir main.c ) > "$dir/cold.log" 2>&1     || { bad "$name: the cold build failed"; sed 's/^/        /' "$dir/cold.log" | head -3; return; }
+  ( cd "$dir" && "$cc" "$@" -o warm.nir main.c ) > "$dir/warm.log" 2>&1     || { bad "$name: the warm build failed"; sed 's/^/        /' "$dir/warm.log" | head -3; return; }
+  if cmp -s "$dir/cold.nir" "$dir/warm.nir"; then
     ok "$name: a hit builds the same module a cold run does"
   else
-    bad "$name: a hit built a different module ($(stat -c%s "$dir/cold.mp") vs $(stat -c%s "$dir/warm.mp") bytes)"
+    bad "$name: a hit built a different module ($(stat -c%s "$dir/cold.nir") vs $(stat -c%s "$dir/warm.nir") bytes)"
   fi
 }
 
@@ -72,9 +72,9 @@ int main(void) { printf("%d\n", SCALE * 3); return 0; }
 EOF
 dir="$work/define"
 mkdir -p "$dir" && rm -rf "$cache"
-( cd "$dir" && cp "$work/src/define.c" main.c   && "$cc" -DSCALE=2 -o a.mp main.c && "$cc" -DSCALE=7 -o b.mp main.c ) > "$dir/log" 2>&1   || { bad "define: the build failed"; sed 's/^/        /' "$dir/log" | head -3; }
-if [ -s "$dir/a.mp" ] && [ -s "$dir/b.mp" ]; then
-  if cmp -s "$dir/a.mp" "$dir/b.mp"; then
+( cd "$dir" && cp "$work/src/define.c" main.c   && "$cc" -DSCALE=2 -o a.nir main.c && "$cc" -DSCALE=7 -o b.nir main.c ) > "$dir/log" 2>&1   || { bad "define: the build failed"; sed 's/^/        /' "$dir/log" | head -3; }
+if [ -s "$dir/a.nir" ] && [ -s "$dir/b.nir" ]; then
+  if cmp -s "$dir/a.nir" "$dir/b.nir"; then
     bad "define: -DSCALE=2 and -DSCALE=7 shared one cache entry"
   else
     ok "define: a different -D takes a different entry"
@@ -94,12 +94,12 @@ cat > "$dir/main.c" <<'EOF'
 #include "config.h"
 int main(void) { printf("%s\\n", GREETING); return 0; }
 EOF
-( cd "$dir" && "$cc" -o before.mp main.c ) > "$dir/log" 2>&1   || { bad "header: the first build failed"; sed 's/^/        /' "$dir/log" | head -3; }
+( cd "$dir" && "$cc" -o before.nir main.c ) > "$dir/log" 2>&1   || { bad "header: the first build failed"; sed 's/^/        /' "$dir/log" | head -3; }
 printf '#define GREETING "second"
 ' > "$dir/config.h"
-( cd "$dir" && "$cc" -o after.mp main.c ) > "$dir/log2" 2>&1   || { bad "header: the second build failed"; sed 's/^/        /' "$dir/log2" | head -3; }
-if [ -s "$dir/before.mp" ] && [ -s "$dir/after.mp" ]; then
-  if cmp -s "$dir/before.mp" "$dir/after.mp"; then
+( cd "$dir" && "$cc" -o after.nir main.c ) > "$dir/log2" 2>&1   || { bad "header: the second build failed"; sed 's/^/        /' "$dir/log2" | head -3; }
+if [ -s "$dir/before.nir" ] && [ -s "$dir/after.nir" ]; then
+  if cmp -s "$dir/before.nir" "$dir/after.nir"; then
     bad "header: an edited header did not invalidate the entry"
   else
     ok "header: an edited header takes a new entry"

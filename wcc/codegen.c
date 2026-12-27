@@ -1,4 +1,4 @@
-// njvm-cc codegen: C AST -> NJVM-IR (MessagePack). Based on chibicc by Rui
+// wcc codegen: C AST -> NJVM Binary IR (.nir). Based on chibicc by Rui
 // Ueyama (MIT license, see LICENSE).
 //
 // Shape of the emitted IR
@@ -66,7 +66,7 @@ static uint32_t stack_base;
 
 // ───────────────────────── state ─────────────────────────
 
-static Mp *out;
+static NirFuncBuf *out;
 
 static uint32_t next_label;
 
@@ -723,26 +723,24 @@ static const char *abi_type_ir_name(AbiTypeVal t) {
   }
 }
 
-static void emit_abi_type(Mp *m, AbiTypeVal t) {
+static void emit_abi_type(NirBuf *b, AbiTypeVal t) {
   switch (t.kind) {
-  case ABI_VOID: mp_variant_unit(m, "Void"); return;
-  case ABI_I8: mp_variant_unit(m, "I8"); return;
-  case ABI_U8: mp_variant_unit(m, "U8"); return;
-  case ABI_I16: mp_variant_unit(m, "I16"); return;
-  case ABI_U16: mp_variant_unit(m, "U16"); return;
-  case ABI_I32: mp_variant_unit(m, "I32"); return;
-  case ABI_U32: mp_variant_unit(m, "U32"); return;
-  case ABI_I64: mp_variant_unit(m, "I64"); return;
-  case ABI_U64: mp_variant_unit(m, "U64"); return;
-  case ABI_F32: mp_variant_unit(m, "F32"); return;
-  case ABI_F64: mp_variant_unit(m, "F64"); return;
-  case ABI_PTR: mp_variant_unit(m, "Ptr"); return;
-  case ABI_STRUCT: {
-    int mk = mp_variant(m, "Struct");
-    mp_uint(m, t.struct_id);
-    mp_end_container(m, mk, 1);
+  case ABI_VOID: nir_push(b, 0); return;
+  case ABI_I8: nir_push(b, 1); return;
+  case ABI_U8: nir_push(b, 2); return;
+  case ABI_I16: nir_push(b, 3); return;
+  case ABI_U16: nir_push(b, 4); return;
+  case ABI_I32: nir_push(b, 5); return;
+  case ABI_U32: nir_push(b, 6); return;
+  case ABI_I64: nir_push(b, 7); return;
+  case ABI_U64: nir_push(b, 8); return;
+  case ABI_F32: nir_push(b, 9); return;
+  case ABI_F64: nir_push(b, 10); return;
+  case ABI_PTR: nir_push(b, 11); return;
+  case ABI_STRUCT:
+    nir_push(b, 13);
+    nir_push(b, t.struct_id);
     return;
-  }
   }
 }
 
@@ -3614,15 +3612,14 @@ static void assign_lvar_offsets(Obj *prog) {
     fn->stack_size = frame;
   }
 }
-static void emit_type_array(const char **tys, int n) {
-  int a = mp_begin_arr(out);
+static void emit_type_array(NirBuf *b, const char **tys, int n) {
+  nir_push(b, (uint32_t)n);
   for (int i = 0; i < n; i++)
-    mp_variant_unit(out, tys[i]);
-  mp_end_container(out, a, (size_t)n);
+    nir_push(b, nir_type_id(tys[i]));
 }
 
 
-static void emit_function(Obj *fn) {
+static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   emitting_fn = fn;
   reset_locals();
   reset_labels();
@@ -3700,11 +3697,9 @@ static void emit_function(Obj *fn) {
 
   fp_local = new_temp(PTR_TY);
 
-  int f = mp_begin_map(out);
-  size_t fields = 0;
-
-  mp_key(out, "body");
-  int body = mp_begin_arr(out);
+  NirFuncBuf fb;
+  nir_func_init(&fb);
+  out = &fb;
 
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && fn->uses_alloca)
@@ -3825,32 +3820,26 @@ static void emit_function(Obj *fn) {
   else
     OP(nj_op_return(out, zero_of(ir_ty(rty))));
 
-  mp_end_container(out, body, body_len);
-  fields++;
-
-  mp_key(out, "results");
+  uint32_t start_word = (uint32_t)func_bodies->len;
+  emit_type_array(func_bodies, local_ty, nparams);
   if (fn->ty->return_ty->kind == TY_VOID || sret) {
-    // A struct return writes through the hidden parameter and yields nothing.
-    int a = mp_begin_arr(out);
-    mp_end_container(out, a, 0);
+    nir_push(func_bodies, 0);
   } else {
     const char *rt = ir_ty(fn->ty->return_ty);
-    emit_type_array(&rt, 1);
+    emit_type_array(func_bodies, &rt, 1);
   }
-  fields++;
-
-  mp_key(out, "params");
-  emit_type_array(local_ty, nparams);
-  fields++;
-
-  mp_key(out, "locals");
-  emit_type_array(local_ty + nparams, nlocals - nparams);
-  fields++;
-
-  mp_end_container(out, f, fields);
+  emit_type_array(func_bodies, local_ty + nparams, nlocals - nparams);
+  nir_push(func_bodies, fb.expr_count);
+  nir_push_words(func_bodies, fb.exprs.words, fb.exprs.len);
+  nir_push_words(func_bodies, fb.ops.words, fb.ops.len);
+  uint32_t body_words = (uint32_t)func_bodies->len - start_word;
+  nir_push(fn_index_buf, start_word);
+  nir_push(fn_index_buf, body_words);
+  nir_func_free(&fb);
+  out = NULL;
 }
 
-void njvm_emit_module(Obj *prog, Mp *m) {
+void njvm_emit_module(Obj *prog, NirMod *m) {
   if (native_link) {
     // Also mark any static function referenced from a static initializer as live.
     for (Obj *v = prog; v; v = v->next) {
@@ -3870,7 +3859,7 @@ void njvm_emit_module(Obj *prog, Mp *m) {
         v->is_definition = false;
     }
   }
-  out = m;
+  out = NULL;
   nsigs = 0;
   indirect_used = false;
   nabi_structs = 0;
@@ -3973,639 +3962,404 @@ void njvm_emit_module(Obj *prog, Mp *m) {
   if (opt_shared_memory)
     collect_data_segments(prog);
 
-  int env = mp_begin_map(out);
-  mp_key(out, "version");
-  mp_uint(out, 2);
-  mp_key(out, "module");
-  int mod = mp_begin_map(out);
-  size_t fields = 0;
-
-  mp_key(out, "target_layout");
-  {
-    int tl = mp_begin_map(out);
-    mp_key(out, "target");
-    mp_variant_unit(out, target.ir_target_name);
-    mp_key(out, "ptr_bytes");
-    mp_uint(out, (uint64_t)target.ptr_size);
-    mp_key(out, "ptr_align");
-    mp_uint(out, (uint64_t)target.ptr_align);
-    mp_key(out, "long_bytes");
-    mp_uint(out, (uint64_t)target.long_size);
-    mp_key(out, "endian");
-    mp_variant_unit(out, "Little");
-    mp_end_container(out, tl, 5);
-  }
-  fields++;
-
-  // The imports themselves: the signature index is a wasm type index, which is
-  // Module.types' index (the encoder seeds its type section from that list).
-  mp_key(out, "imports");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < nimports; i++) {
-      int im = mp_begin_map(out);
-      size_t nif = 0;
-      mp_key(out, "module");
-      mp_str(out, imports[i].module, strlen(imports[i].module));
-      nif++;
-      mp_key(out, "name");
-      mp_str(out, imports[i].field, strlen(imports[i].field));
-      nif++;
-      mp_key(out, "kind");
-      int kind = mp_variant(out, "Function");
-      mp_uint(out, imports[i].type_idx);
-      mp_end_container(out, kind, 1);
-      nif++;
-      mp_end_container(out, im, nif);
-    }
-    mp_end_container(out, a, (size_t)nimports + (opt_import_memory ? 1 : 0));
-  }
-    // Memory import when --import-memory is set.
-    if (opt_import_memory) {
-      int im = mp_begin_map(out);
-      size_t nif = 0;
-      mp_key(out, "module");
-      mp_str(out, "env", 3);
-      nif++;
-      mp_key(out, "name");
-      mp_str(out, "memory", 6);
-      nif++;
-      mp_key(out, "kind");
-      int kind = mp_variant(out, "Memory");
-      int mt = mp_begin_map(out);
-      mp_key(out, "min");
-      mp_uint(out, MEMORY_PAGES);
-      mp_key(out, "max");
-      if (opt_shared_memory)
-        mp_uint(out, MEMORY_PAGES);
-      else
-        mp_nil(out);
-      mp_key(out, "shared");
-      mp_bool(out, opt_shared_memory);
-      mp_end_container(out, mt, 3);
-      mp_end_container(out, kind, 1);
-      nif++;
-      mp_end_container(out, im, nif);
-    }
-  fields++;
-
   sp_global = 0;
   tls_global = 1; /* meaningful only when opt_shared_memory */
 
-  mp_key(out, "functions");
-  {
-    int a = mp_begin_arr(out);
-    size_t nf = 0;
-    for (Obj *fn = prog; fn; fn = fn->next) {
-      if (!fn->is_function || !fn->is_definition)
-        continue;
-      emit_function(fn);
-      nf++;
-    }
-    mp_end_container(out, a, nf);
-  }
-  fields++;
+  NirStrTab strtab;
+  nir_strtab_init(&strtab);
 
-  // The types a function pointer can have, collected while the bodies were
-  // emitted: Module::types[i] is declared at wasm type index i, which is what
-  // CallIndirect's type_idx names.
-  mp_key(out, "types");
-  {
-    int a = mp_begin_arr(out);
-    for (int k = 0; k < nsigs; k++) {
-      int ft = mp_begin_map(out);
-      size_t nft = 0;
-      mp_key(out, "params");
-      emit_type_array(sigs[k].params, sigs[k].nparams);
-      nft++;
-      mp_key(out, "results");
-      if (sigs[k].result)
-        emit_type_array(&sigs[k].result, 1);
-      else
-        emit_type_array(NULL, 0);
-      nft++;
-      mp_end_container(out, ft, nft);
-    }
-    mp_end_container(out, a, (size_t)nsigs);
+  // 1. Emit all function bodies first (populates sigs, indirect_used, extern_funcs,
+  //    extern_globals, abi_structs, call_c_sigs, and label records).
+  NirBuf sec_func_index, sec_func_bodies;
+  nir_buf_init(&sec_func_index);
+  nir_buf_init(&sec_func_bodies);
+  nir_push(&sec_func_index, 0); // placeholder for func_count
+  uint32_t nf = 0;
+  for (Obj *fn = prog; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_definition)
+      continue;
+    emit_function(fn, &sec_func_bodies, &sec_func_index);
+    nf++;
   }
-  fields++;
+  sec_func_index.words[0] = nf;
 
-  // Table 0 is the function-pointer table, and it holds function i at index
-  // i, so a C function pointer is just the function's own index.
-  mp_key(out, "tables");
-  {
-    int a = mp_begin_arr(out);
-    size_t nt = 0;
-    if (indirect_used) {
-      int t = mp_begin_map(out);
-      mp_key(out, "min");
-      mp_uint(out, nfunc);
-      mp_key(out, "max");
-      mp_nil(out);
-      mp_end_container(out, t, 2);
-      nt = 1;
-    }
-    mp_end_container(out, a, nt);
-  }
-  fields++;
-
-  mp_key(out, "memories");
-  {
-    int a = mp_begin_arr(out);
-    // When --import-memory is set, memory 0 is imported and not defined here.
-    // The import goes in the imports section above.
-    if (!opt_import_memory) {
-      int t = mp_begin_map(out);
-      mp_key(out, "min");
-      mp_uint(out, MEMORY_PAGES);
-      mp_key(out, "max");
-      // Shared memory requires a maximum (wasm threads spec).
-      if (opt_shared_memory)
-        mp_uint(out, MEMORY_PAGES);
-      else
-        mp_nil(out);
-      mp_key(out, "shared");
-      mp_bool(out, opt_shared_memory);
-      mp_end_container(out, t, 3);
-      mp_end_container(out, a, 1);
+  // 2. DATA section (also populates label_fixups).
+  NirBuf sec_data;
+  nir_buf_init(&sec_data);
+  nir_push(&sec_data, 0); // placeholder for nseg
+  uint32_t nseg = 0;
+  for (Obj *var = prog; var; var = var->next) {
+    if (var->is_function || !var->is_definition || !var->init_data)
+      continue;
+    if (native_link && var->is_tls)
+      continue;
+    if (opt_shared_memory) {
+      nir_push(&sec_data, NIR_SEG_PASSIVE);
     } else {
-      mp_end_container(out, a, 0);
+      nir_push(&sec_data, NIR_SEG_ACTIVE);
+      nir_push(&sec_data, 0); // memory 0
+      nir_push(&sec_data, NIR_INIT_CONST);
+      nir_push(&sec_data, NIR_CONST_I32);
+      nir_push(&sec_data, (uint32_t)(int32_t)var->offset);
     }
+    nir_push_bytes_padded(&sec_data, var->init_data, (size_t)var->ty->size);
+    for (Relocation *rel = var->rel; rel; rel = rel->next) {
+      if (!rel->owner)
+        continue;
+      uint32_t id;
+      if (!label_id_of(rel->owner, *rel->label, &id))
+        error_tok(var->tok,
+                  "njvm-cc: %s is not a label of %s, which this initialiser "
+                  "names it from",
+                  *rel->label, rel->owner->name ? rel->owner->name : "a function");
+      push_label_fixup(nseg, (uint32_t)rel->offset,
+                       (uint32_t)(rel->owner->offset - nimports), id);
+    }
+    nseg++;
   }
-  fields++;
+  sec_data.words[0] = nseg;
 
-  mp_key(out, "globals");
+  // tls_data in DATA section
+  if (native_link && native_tdata_size > 0) {
+    unsigned char *tbuf = calloc((size_t)native_tdata_size, 1);
+    if (!tbuf)
+      error("out of memory");
+    for (Obj *var = prog; var; var = var->next) {
+      if (var->is_function || !var->is_definition || !var->is_tls || !var->init_data)
+        continue;
+      memcpy(tbuf + var->offset, var->init_data, (size_t)var->ty->size);
+    }
+    nir_push_bytes_padded(&sec_data, tbuf, (size_t)native_tdata_size);
+    free(tbuf);
+  } else {
+    nir_push_bytes_padded(&sec_data, NULL, 0);
+  }
+
+  // 3. MODULE_META section.
+  NirBuf sec_meta;
+  nir_buf_init(&sec_meta);
+  nir_push(&sec_meta, nir_target_kind_id(target.ir_target_name));
+  uint32_t tl_packed = ((uint32_t)target.ptr_size) |
+                       (((uint32_t)target.ptr_align) << 8) |
+                       (((uint32_t)target.long_size) << 16) |
+                       (0u << 24); // Endian::Little = 0
+  nir_push(&sec_meta, tl_packed);
+  nir_push(&sec_meta, (opt_shared_memory && ctor_obj) ? (uint32_t)ctor_obj->offset : NIR_NONE_U32);
+  nir_push(&sec_meta, (uint32_t)sp_global);
+  nir_push(&sec_meta, opt_shared_memory ? (uint32_t)tls_global : NIR_NONE_U32);
+  nir_push_u64(&sec_meta, (native_link && native_tbss_size > 0) ? (uint64_t)native_tbss_size : 0);
+
+  // types
+  nir_push(&sec_meta, (uint32_t)nsigs);
+  for (int k = 0; k < nsigs; k++) {
+    emit_type_array(&sec_meta, sigs[k].params, sigs[k].nparams);
+    if (sigs[k].result)
+      emit_type_array(&sec_meta, &sigs[k].result, 1);
+    else
+      nir_push(&sec_meta, 0);
+  }
+
+  // imports
+  nir_push(&sec_meta, (uint32_t)nimports + (opt_import_memory ? 1u : 0u));
+  for (int i = 0; i < nimports; i++) {
+    nir_push(&sec_meta, nir_strtab_intern(&strtab, imports[i].module));
+    nir_push(&sec_meta, nir_strtab_intern(&strtab, imports[i].field));
+    nir_push(&sec_meta, NIR_IMPORT_FUNCTION);
+    nir_push(&sec_meta, imports[i].type_idx);
+  }
+  if (opt_import_memory) {
+    nir_push(&sec_meta, nir_strtab_intern(&strtab, "env"));
+    nir_push(&sec_meta, nir_strtab_intern(&strtab, "memory"));
+    nir_push(&sec_meta, NIR_IMPORT_MEMORY);
+    nir_push(&sec_meta, MEMORY_PAGES);
+    nir_push(&sec_meta, opt_shared_memory ? (uint32_t)MEMORY_PAGES : NIR_NONE_U32);
+    nir_push(&sec_meta, opt_shared_memory ? 1u : 0u);
+  }
+
+  // tables
+  if (indirect_used) {
+    nir_push(&sec_meta, 1);
+    nir_push(&sec_meta, nfunc);
+    nir_push(&sec_meta, NIR_NONE_U32);
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // memories
+  if (!opt_import_memory) {
+    nir_push(&sec_meta, 1);
+    nir_push(&sec_meta, MEMORY_PAGES);
+    nir_push(&sec_meta, opt_shared_memory ? (uint32_t)MEMORY_PAGES : NIR_NONE_U32);
+    nir_push(&sec_meta, opt_shared_memory ? 1u : 0u);
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // globals
   {
     const char *sty = sp_ir_ty();
-    const char *cvar = target.ptr_size == 8 ? "I64" : "I32";
-    int a = mp_begin_arr(out);
-    int g = mp_begin_map(out);
-    mp_key(out, "ty");
-    int gt = mp_begin_map(out);
-    mp_key(out, "ty");
-    mp_variant_unit(out, sty);
-    mp_key(out, "mutable");
-    mp_bool(out, true);
-    mp_end_container(out, gt, 2);
-    mp_key(out, "init");
-    int init = mp_variant(out, "Const");
-    int cv = mp_variant(out, cvar);
-    mp_int(out, native_link ? data_end : (int64_t)stack_top);
-    mp_end_container(out, cv, 1);
-    mp_end_container(out, init, 1);
-    mp_end_container(out, g, 2);
-    // Global 1 holds the worker TLS base in shared-memory mode or
-    // the loader-provided image base for non-shared Native64.
-    size_t nglobals = 1;
-    if (opt_shared_memory || target.ptr_size == 8) {
-      int g2 = mp_begin_map(out);
-      mp_key(out, "ty");
-      int gt2 = mp_begin_map(out);
-      mp_key(out, "ty");
-      mp_variant_unit(out, sty);
-      mp_key(out, "mutable");
-      mp_bool(out, opt_shared_memory);
-      mp_end_container(out, gt2, 2);
-      mp_key(out, "init");
-      int init2 = mp_variant(out, "Const");
-      int cv2 = mp_variant(out, cvar);
-      mp_int(out, opt_shared_memory ? (int64_t)tls_base : (native_link ? bss_base : 0));
-      mp_end_container(out, cv2, 1);
-      mp_end_container(out, init2, 1);
-      mp_end_container(out, g2, 2);
-      nglobals = 2;
+    uint32_t sty_id = nir_type_id(sty);
+    bool is64 = target.ptr_size == 8;
+    uint32_t nglobals = (opt_shared_memory || is64) ? 2u : 1u;
+    nir_push(&sec_meta, nglobals);
+    // global 0
+    nir_push(&sec_meta, sty_id);
+    nir_push(&sec_meta, 1); // mutable = true
+    nir_push(&sec_meta, NIR_INIT_CONST);
+    int64_t g0_val = native_link ? data_end : (int64_t)stack_top;
+    if (is64) {
+      nir_push(&sec_meta, NIR_CONST_I64);
+      nir_push_i64(&sec_meta, g0_val);
+    } else {
+      nir_push(&sec_meta, NIR_CONST_I32);
+      nir_push(&sec_meta, (uint32_t)(int32_t)g0_val);
     }
-    mp_end_container(out, a, nglobals);
+    if (nglobals == 2) {
+      nir_push(&sec_meta, sty_id);
+      nir_push(&sec_meta, opt_shared_memory ? 1u : 0u);
+      nir_push(&sec_meta, NIR_INIT_CONST);
+      int64_t g1_val = opt_shared_memory ? (int64_t)tls_base : (native_link ? bss_base : 0);
+      if (is64) {
+        nir_push(&sec_meta, NIR_CONST_I64);
+        nir_push_i64(&sec_meta, g1_val);
+      } else {
+        nir_push(&sec_meta, NIR_CONST_I32);
+        nir_push(&sec_meta, (uint32_t)(int32_t)g1_val);
+      }
+    }
   }
-  fields++;
 
-  mp_key(out, "tags");
-  {
-    int a = mp_begin_arr(out);
-    mp_end_container(out, a, 0);
-  }
-  fields++;
+  // tags (empty)
+  nir_push(&sec_meta, 0);
 
-  mp_key(out, "exports");
+  // exports
   {
-    int a = mp_begin_arr(out);
-    size_t ne = 0;
+    size_t cnt_pos = sec_meta.len;
+    nir_push(&sec_meta, 0);
+    uint32_t ne = 0;
     for (Obj *fn = prog; fn; fn = fn->next) {
-      // An alias has an index and a name but no body of its own, and that name
-      // is the whole point of it.
       if (!fn->is_function || (!fn->is_definition && !fn->is_alias))
         continue;
-      // A static function has no name outside the module, unless an attribute
-      // gave it one.
       if (fn->is_static && !fn->export_name)
         continue;
       char *name = fn->export_name ? fn->export_name : fn->name;
-      int e = mp_begin_map(out);
-      mp_key(out, "name");
-      mp_str(out, name, strlen(name));
-      mp_key(out, "kind");
-      mp_variant_unit(out, "Function");
-      mp_key(out, "index");
-      mp_uint(out, (uint32_t)fn->offset);
-      mp_end_container(out, e, 3);
+      nir_push(&sec_meta, nir_strtab_intern(&strtab, name));
+      nir_push(&sec_meta, 0); // ExportKind::Function
+      nir_push(&sec_meta, (uint32_t)fn->offset);
       ne++;
     }
-    mp_end_container(out, a, ne);
-  }
-  fields++;
-
-  mp_key(out, "start");
-  if (opt_shared_memory && ctor_obj)
-    mp_uint(out, (uint32_t)ctor_obj->offset);
-  else
-    mp_nil(out);
-  fields++;
-
-  mp_key(out, "elements");
-  {
-    int a = mp_begin_arr(out);
-    size_t ne = 0;
-    if (indirect_used) {
-      int e = mp_begin_map(out);
-      size_t nf = 0;
-      mp_key(out, "mode");
-      int mode = mp_variant(out, "Active");
-      int act = mp_begin_map(out);
-      mp_key(out, "index");
-      mp_uint(out, 0);
-      mp_key(out, "offset");
-      int off = mp_variant(out, "Const");
-      int cv = mp_variant(out, "I32");
-      mp_int(out, 0);
-      mp_end_container(out, cv, 1);
-      mp_end_container(out, off, 1);
-      mp_end_container(out, act, 2);
-      mp_end_container(out, mode, 1);
-      nf++;
-      mp_key(out, "funcs");
-      int fa = mp_begin_arr(out);
-      for (uint32_t k = 0; k < nfunc; k++)
-        mp_uint(out, k);
-      mp_end_container(out, fa, nfunc);
-      nf++;
-      mp_end_container(out, e, nf);
-      ne = 1;
-    }
-    mp_end_container(out, a, ne);
-  }
-  fields++;
-
-  mp_key(out, "data");
-  {
-    int a = mp_begin_arr(out);
-    size_t nseg = 0;
-    for (Obj *var = prog; var; var = var->next) {
-      if (var->is_function || !var->is_definition || !var->init_data)
-        continue;
-      if (native_link && var->is_tls)
-        continue;
-      int seg = mp_begin_map(out);
-      mp_key(out, "mode");
-      if (opt_shared_memory) {
-        // Passive: each instance must call memory.init explicitly.
-        mp_variant_unit(out, "Passive");
-      } else {
-        int mode = mp_variant(out, "Active");
-        int act = mp_begin_map(out);
-        mp_key(out, "index");
-        mp_uint(out, 0);
-        mp_key(out, "offset");
-        int off = mp_variant(out, "Const");
-        int cv = mp_variant(out, "I32");
-        mp_int(out, var->offset);
-        mp_end_container(out, cv, 1);
-        mp_end_container(out, off, 1);
-        mp_end_container(out, act, 2);
-        mp_end_container(out, mode, 1);
-      }
-      mp_key(out, "bytes");
-      int bytes = mp_begin_arr(out);
-      for (int i = 0; i < var->ty->size; i++)
-        mp_uint(out, (unsigned char)var->init_data[i]);
-      mp_end_container(out, bytes, (size_t)var->ty->size);
-      mp_end_container(out, seg, 2);
-      // A word of this initialiser that is a computed-goto label number: say
-      // where it is and which label it names. Every body has been emitted by
-      // now, so the label's id is known.
-      for (Relocation *rel = var->rel; rel; rel = rel->next) {
-        if (!rel->owner)
-          continue;
-        uint32_t id;
-        if (!label_id_of(rel->owner, *rel->label, &id))
-          error_tok(var->tok,
-                    "njvm-cc: %s is not a label of %s, which this initialiser "
-                    "names it from",
-                    *rel->label, rel->owner->name ? rel->owner->name : "a function");
-        push_label_fixup((uint32_t)nseg, (uint32_t)rel->offset,
-                         (uint32_t)(rel->owner->offset - nimports), id);
-      }
-      nseg++;
-    }
-    mp_end_container(out, a, nseg);
-  }
-  fields++;
-
-  mp_key(out, "data_label_fixups");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < nlabel_fixups; i++) {
-      int f = mp_begin_map(out);
-      mp_key(out, "segment");
-      mp_uint(out, label_fixups[i].segment);
-      mp_key(out, "offset");
-      mp_uint(out, label_fixups[i].offset);
-      mp_key(out, "function");
-      mp_uint(out, label_fixups[i].function);
-      mp_key(out, "label");
-      mp_uint(out, label_fixups[i].label);
-      mp_end_container(out, f, 4);
-    }
-    mp_end_container(out, a, (size_t)nlabel_fixups);
-  }
-  fields++;
-
-  mp_key(out, "stack_pointer");
-  mp_uint(out, (uint32_t)sp_global);
-  fields++;
-
-  mp_key(out, "tls_base");
-  if (opt_shared_memory)
-    mp_uint(out, (uint32_t)tls_global);
-  else
-    mp_nil(out);
-  fields++;
-
-  mp_key(out, "abi_structs");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < nabi_structs; i++) {
-      AbiStructEnt *s = &abi_structs[i];
-      int sm = mp_begin_map(out);
-      mp_key(out, "size");
-      mp_uint(out, s->size);
-      mp_key(out, "align");
-      mp_uint(out, s->align);
-      mp_key(out, "fields");
-      int fa = mp_begin_arr(out);
-      for (int j = 0; j < s->nfields; j++) {
-        int fm = mp_begin_map(out);
-        mp_key(out, "offset");
-        mp_uint(out, s->fields[j].offset);
-        mp_key(out, "ty");
-        emit_abi_type(out, s->fields[j].ty);
-        mp_end_container(out, fm, 2);
-      }
-      mp_end_container(out, fa, (size_t)s->nfields);
-      mp_end_container(out, sm, 3);
-    }
-    mp_end_container(out, a, (size_t)nabi_structs);
-  }
-  fields++;
-
-  mp_key(out, "call_c_sigs");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < ncall_c_sigs; i++) {
-      CallCSigEnt *s = &call_c_sigs[i];
-      int sm = mp_begin_map(out);
-      mp_key(out, "params");
-      int pa = mp_begin_arr(out);
-      for (int j = 0; j < s->nparams; j++)
-        emit_abi_type(out, s->params[j]);
-      mp_end_container(out, pa, (size_t)s->nparams);
-      mp_key(out, "ret");
-      emit_abi_type(out, s->ret);
-      mp_key(out, "fixed_args");
-      if (s->fixed_args >= 0)
-        mp_uint(out, (uint32_t)s->fixed_args);
-      else
-        mp_nil(out);
-      mp_end_container(out, sm, 3);
-    }
-    mp_end_container(out, a, (size_t)ncall_c_sigs);
-  }
-  fields++;
-
-  mp_key(out, "extern_funcs");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < nextern_funcs; i++) {
-      int em = mp_begin_map(out);
-      mp_key(out, "name");
-      mp_str(out, extern_funcs[i].name, strlen(extern_funcs[i].name));
-      mp_key(out, "sig");
-      mp_uint(out, extern_funcs[i].sig);
-      mp_end_container(out, em, 2);
-    }
-    mp_end_container(out, a, (size_t)nextern_funcs);
-  }
-  fields++;
-
-  mp_key(out, "extern_globals");
-  {
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < nextern_globals; i++) {
-      ExternGlobalEnt *eg = &extern_globals[i];
-      int em = mp_begin_map(out);
-      mp_key(out, "name");
-      mp_str(out, eg->name, strlen(eg->name));
-      mp_key(out, "ty");
-      mp_variant_unit(out, eg->ty);
-      mp_key(out, "mutable");
-      mp_bool(out, eg->mutable);
-      mp_key(out, "size");
-      mp_uint(out, eg->size);
-      mp_key(out, "align");
-      mp_uint(out, eg->align);
-      mp_end_container(out, em, 5);
-    }
-    mp_end_container(out, a, (size_t)nextern_globals);
-  }
-  fields++;
-
-  if (ndata_relocs > 0) {
-    mp_key(out, "data_relocs");
-    int a = mp_begin_arr(out);
-    for (int i = 0; i < ndata_relocs; i++) {
-      DataRelocEnt *r = &data_relocs[i];
-      int rm = mp_begin_map(out);
-      mp_key(out, "offset");
-      mp_uint(out, r->offset);
-      mp_key(out, "target");
-      if (r->kind == DREL_DATA_OFFSET) {
-        int tv = mp_variant(out, "DataOffset");
-        mp_uint(out, r->target_val);
-        mp_end_container(out, tv, 1);
-      } else if (r->kind == DREL_BSS_OFFSET) {
-        int tv = mp_variant(out, "BssOffset");
-        mp_uint(out, r->target_val);
-        mp_end_container(out, tv, 1);
-      } else if (r->kind == DREL_LOCAL_FUNC) {
-        int tv = mp_variant(out, "LocalFunc");
-        mp_uint(out, (uint32_t)r->target_val);
-        mp_end_container(out, tv, 1);
-      } else {
-        int tv = mp_variant(out, "ExternSymbol");
-        mp_str(out, r->extern_name, strlen(r->extern_name));
-        mp_end_container(out, tv, 1);
-      }
-      mp_key(out, "addend");
-      mp_int(out, r->addend);
-      mp_end_container(out, rm, 3);
-    }
-    mp_end_container(out, a, (size_t)ndata_relocs);
-    fields++;
+    sec_meta.words[cnt_pos] = ne;
   }
 
+  // elements
+  if (indirect_used) {
+    nir_push(&sec_meta, 1);
+    nir_push(&sec_meta, NIR_SEG_ACTIVE);
+    nir_push(&sec_meta, 0);
+    nir_push(&sec_meta, NIR_INIT_CONST);
+    nir_push(&sec_meta, NIR_CONST_I32);
+    nir_push(&sec_meta, 0);
+    nir_push(&sec_meta, nfunc);
+    for (uint32_t k = 0; k < nfunc; k++)
+      nir_push(&sec_meta, k);
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // weak_exports
   if (native_link) {
-    // Export defined global variables (and per-object static data under -fdata-sections).
-    int ndsyms = 0;
+    size_t cnt_pos = sec_meta.len;
+    nir_push(&sec_meta, 0);
+    uint32_t nweak = 0;
+    for (Obj *fn = prog; fn; fn = fn->next) {
+      if (!fn->is_function || (!fn->is_definition && !fn->is_alias))
+        continue;
+      if (fn->is_static && !fn->export_name)
+        continue;
+      char *name = fn->export_name ? fn->export_name : fn->name;
+      if (is_weak_symbol(name)) {
+        nir_push(&sec_meta, nir_strtab_intern(&strtab, name));
+        nweak++;
+      }
+    }
+    sec_meta.words[cnt_pos] = nweak;
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // func_c_abi_sigs
+  if (native_link) {
+    nir_push(&sec_meta, (uint32_t)nfunc_c_abi_sigs);
+    for (int i = 0; i < nfunc_c_abi_sigs; i++) {
+      nir_push(&sec_meta, func_c_abi_sigs[i].func_idx);
+      nir_push(&sec_meta, func_c_abi_sigs[i].sig_idx);
+    }
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // extern_tls_globals
+  if (native_link) {
+    size_t cnt_pos = sec_meta.len;
+    nir_push(&sec_meta, 0);
+    uint32_t netls = 0;
+    for (int i = 0; i < nextern_globals; i++) {
+      if (extern_globals[i].is_tls) {
+        nir_push(&sec_meta, (uint32_t)i);
+        netls++;
+      }
+    }
+    sec_meta.words[cnt_pos] = netls;
+  } else {
+    nir_push(&sec_meta, 0);
+  }
+
+  // 4. ABI_INFO section.
+  NirBuf sec_abi;
+  nir_buf_init(&sec_abi);
+  nir_push(&sec_abi, (uint32_t)nabi_structs);
+  for (int i = 0; i < nabi_structs; i++) {
+    AbiStructEnt *s = &abi_structs[i];
+    nir_push(&sec_abi, s->size);
+    nir_push(&sec_abi, s->align);
+    nir_push(&sec_abi, (uint32_t)s->nfields);
+    for (int j = 0; j < s->nfields; j++) {
+      nir_push(&sec_abi, s->fields[j].offset);
+      emit_abi_type(&sec_abi, s->fields[j].ty);
+    }
+  }
+  nir_push(&sec_abi, (uint32_t)ncall_c_sigs);
+  for (int i = 0; i < ncall_c_sigs; i++) {
+    CallCSigEnt *s = &call_c_sigs[i];
+    nir_push(&sec_abi, (uint32_t)s->nparams);
+    for (int j = 0; j < s->nparams; j++)
+      emit_abi_type(&sec_abi, s->params[j]);
+    emit_abi_type(&sec_abi, s->ret);
+    nir_push(&sec_abi, s->fixed_args >= 0 ? (uint32_t)s->fixed_args : NIR_NONE_U32);
+  }
+  nir_push(&sec_abi, (uint32_t)nextern_funcs);
+  for (int i = 0; i < nextern_funcs; i++) {
+    nir_push(&sec_abi, nir_strtab_intern(&strtab, extern_funcs[i].name));
+    nir_push(&sec_abi, extern_funcs[i].sig);
+  }
+  nir_push(&sec_abi, (uint32_t)nextern_globals);
+  for (int i = 0; i < nextern_globals; i++) {
+    ExternGlobalEnt *eg = &extern_globals[i];
+    nir_push(&sec_abi, nir_strtab_intern(&strtab, eg->name));
+    nir_push(&sec_abi, nir_type_id(eg->ty));
+    nir_push(&sec_abi, eg->mutable ? 1u : 0u);
+    nir_push(&sec_abi, eg->size);
+    nir_push(&sec_abi, eg->align);
+  }
+
+  // 5. DATA_META section.
+  NirBuf sec_data_meta;
+  nir_buf_init(&sec_data_meta);
+  nir_push(&sec_data_meta, (uint32_t)nlabel_fixups);
+  for (int i = 0; i < nlabel_fixups; i++) {
+    nir_push(&sec_data_meta, label_fixups[i].segment);
+    nir_push(&sec_data_meta, label_fixups[i].offset);
+    nir_push(&sec_data_meta, label_fixups[i].function);
+    nir_push(&sec_data_meta, label_fixups[i].label);
+  }
+  nir_push(&sec_data_meta, (uint32_t)ndata_relocs);
+  for (int i = 0; i < ndata_relocs; i++) {
+    DataRelocEnt *r = &data_relocs[i];
+    nir_push_u64(&sec_data_meta, r->offset);
+    if (r->kind == DREL_DATA_OFFSET) {
+      nir_push(&sec_data_meta, NIR_RELOC_DATA_OFFSET);
+      nir_push_u64(&sec_data_meta, r->target_val);
+    } else if (r->kind == DREL_BSS_OFFSET) {
+      nir_push(&sec_data_meta, NIR_RELOC_BSS_OFFSET);
+      nir_push_u64(&sec_data_meta, r->target_val);
+    } else if (r->kind == DREL_LOCAL_FUNC) {
+      nir_push(&sec_data_meta, NIR_RELOC_LOCAL_FUNC);
+      nir_push(&sec_data_meta, (uint32_t)r->target_val);
+    } else {
+      nir_push(&sec_data_meta, NIR_RELOC_EXTERN_SYMBOL);
+      nir_push(&sec_data_meta, nir_strtab_intern(&strtab, r->extern_name));
+    }
+    nir_push_i64(&sec_data_meta, r->addend);
+  }
+  if (native_link) {
+    size_t cnt_pos = sec_data_meta.len;
+    nir_push(&sec_data_meta, 0);
+    uint32_t ndsyms = 0;
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition || var->is_provided)
         continue;
       if (var->is_static && !var->data_bind_name)
         continue;
+      bool in_bss = var->is_tls
+                        ? !var->init_data
+                        : (!var->init_data && bss_base > 0 && var->offset >= bss_base);
+      uint64_t off = var->is_tls
+                         ? (uint64_t)var->offset
+                         : (in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset);
+      uint32_t flags = 0;
+      if (in_bss) flags |= NIR_DATA_SYM_IS_BSS;
+      if (var->is_tls) flags |= NIR_DATA_SYM_IS_TLS;
+      if (is_weak_symbol(var->name)) flags |= NIR_DATA_SYM_WEAK;
+      if (var->is_static) flags |= NIR_DATA_SYM_IS_LOCAL;
+      nir_push(&sec_data_meta, nir_strtab_intern(&strtab, var->name));
+      nir_push_u64(&sec_data_meta, off);
+      nir_push_u64(&sec_data_meta, (uint64_t)var->ty->size);
+      nir_push(&sec_data_meta, flags);
+      nir_push(&sec_data_meta, var->align > 0 ? (uint32_t)var->align : 0u);
+      nir_push(&sec_data_meta, var->data_bind_name
+                                   ? nir_strtab_intern(&strtab, var->data_bind_name)
+                                   : NIR_NONE_U32);
       ndsyms++;
     }
-    if (ndsyms > 0) {
-      mp_key(out, "data_symbols");
-      int a = mp_begin_arr(out);
-      for (Obj *var = prog; var; var = var->next) {
-        if (var->is_function || !var->is_definition || var->is_provided)
-          continue;
-        if (var->is_static && !var->data_bind_name)
-          continue;
-        bool in_bss = var->is_tls
-                          ? !var->init_data
-                          : (!var->init_data && bss_base > 0 && var->offset >= bss_base);
-        uint64_t off = var->is_tls
-                           ? (uint64_t)var->offset
-                           : (in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset);
-        int sm = mp_begin_map(out);
-        size_t sfields = 0;
-        mp_key(out, "name");
-        mp_str(out, var->name, strlen(var->name));
-        sfields++;
-        mp_key(out, "offset");
-        mp_uint(out, off);
-        sfields++;
-        mp_key(out, "size");
-        mp_uint(out, (uint64_t)var->ty->size);
-        sfields++;
-        mp_key(out, "is_bss");
-        mp_bool(out, in_bss);
-        sfields++;
-        mp_key(out, "is_tls");
-        mp_bool(out, var->is_tls);
-        sfields++;
-        mp_key(out, "weak");
-        mp_bool(out, is_weak_symbol(var->name));
-        sfields++;
-        if (var->is_static) {
-          mp_key(out, "is_local");
-          mp_bool(out, true);
-          sfields++;
-        }
-        if (var->align > 0) {
-          mp_key(out, "align");
-          mp_uint(out, (uint64_t)var->align);
-          sfields++;
-        }
-        if (var->data_bind_name) {
-          mp_key(out, "bind_name");
-          mp_str(out, var->data_bind_name, strlen(var->data_bind_name));
-          sfields++;
-        }
-        mp_end_container(out, sm, sfields);
-      }
-      mp_end_container(out, a, (size_t)ndsyms);
-      fields++;
-    }
-
-    // Collect weak function export names.
-    int nweak = 0;
-    for (Obj *fn = prog; fn; fn = fn->next) {
-      if (!fn->is_function || (!fn->is_definition && !fn->is_alias))
-        continue;
-      if (fn->is_static && !fn->export_name)
-        continue;
-      char *name = fn->export_name ? fn->export_name : fn->name;
-      if (is_weak_symbol(name))
-        nweak++;
-    }
-    if (nweak > 0) {
-      mp_key(out, "weak_exports");
-      int a = mp_begin_arr(out);
-      for (Obj *fn = prog; fn; fn = fn->next) {
-        if (!fn->is_function || (!fn->is_definition && !fn->is_alias))
-          continue;
-        if (fn->is_static && !fn->export_name)
-          continue;
-        char *name = fn->export_name ? fn->export_name : fn->name;
-        if (is_weak_symbol(name))
-          mp_str(out, name, strlen(name));
-      }
-      mp_end_container(out, a, (size_t)nweak);
-      fields++;
-    }
-
-    if (nfunc_c_abi_sigs > 0) {
-      mp_key(out, "func_c_abi_sigs");
-      int a = mp_begin_arr(out);
-      for (int i = 0; i < nfunc_c_abi_sigs; i++) {
-        int pair = mp_begin_arr(out);
-        mp_uint(out, func_c_abi_sigs[i].func_idx);
-        mp_uint(out, func_c_abi_sigs[i].sig_idx);
-        mp_end_container(out, pair, 2);
-      }
-      mp_end_container(out, a, (size_t)nfunc_c_abi_sigs);
-      fields++;
-    }
-
-    int netls = 0;
-    for (int i = 0; i < nextern_globals; i++)
-      if (extern_globals[i].is_tls)
-        netls++;
-    if (netls > 0) {
-      mp_key(out, "extern_tls_globals");
-      int a = mp_begin_arr(out);
-      for (int i = 0; i < nextern_globals; i++)
-        if (extern_globals[i].is_tls)
-          mp_uint(out, (uint32_t)i);
-      mp_end_container(out, a, (size_t)netls);
-      fields++;
-    }
-    if (native_tdata_size > 0) {
-      unsigned char *tbuf = calloc((size_t)native_tdata_size, 1);
-      if (!tbuf)
-        error("out of memory");
-      for (Obj *var = prog; var; var = var->next) {
-        if (var->is_function || !var->is_definition || !var->is_tls || !var->init_data)
-          continue;
-        memcpy(tbuf + var->offset, var->init_data, (size_t)var->ty->size);
-      }
-      mp_key(out, "tls_data");
-      int a = mp_begin_arr(out);
-      for (long i = 0; i < native_tdata_size; i++)
-        mp_uint(out, tbuf[i]);
-      mp_end_container(out, a, (size_t)native_tdata_size);
-      free(tbuf);
-      fields++;
-    }
-    if (native_tbss_size > 0) {
-      mp_key(out, "tls_bss_size");
-      mp_uint(out, (uint64_t)native_tbss_size);
-      fields++;
-    }
+    sec_data_meta.words[cnt_pos] = ndsyms;
+  } else {
+    nir_push(&sec_data_meta, 0);
   }
 
-  mp_end_container(out, mod, fields);
-  mp_end_container(out, env, 2);
+  // 6. Encode STRTAB now that all strings are interned.
+  NirBuf sec_strtab;
+  nir_buf_init(&sec_strtab);
+  nir_strtab_encode(&strtab, &sec_strtab);
+
+  // 7. Assemble final .nir file: 5-word header + 7 section entries + payloads.
+  const uint32_t sec_kinds[7] = {
+    NIR_SEC_STRTAB,
+    NIR_SEC_MODULE_META,
+    NIR_SEC_ABI_INFO,
+    NIR_SEC_DATA,
+    NIR_SEC_DATA_META,
+    NIR_SEC_FUNC_INDEX,
+    NIR_SEC_FUNC_BODIES
+  };
+  NirBuf *sec_bufs[7] = {
+    &sec_strtab,
+    &sec_meta,
+    &sec_abi,
+    &sec_data,
+    &sec_data_meta,
+    &sec_func_index,
+    &sec_func_bodies
+  };
+
+  nir_buf_clear(&m->buf);
+  nir_push(&m->buf, NIR_MAGIC);
+  nir_push(&m->buf, NIR_FORMAT_VERSION);
+  nir_push(&m->buf, NIR_GEN_WCC);
+  nir_push(&m->buf, 0); // flags
+  nir_push(&m->buf, 7); // section_count
+
+  uint32_t cursor = NIR_HEADER_WORDS + 7 * NIR_SECTION_ENTRY_W;
+  for (int i = 0; i < 7; i++) {
+    nir_push(&m->buf, sec_kinds[i]);
+    nir_push(&m->buf, cursor);
+    nir_push(&m->buf, (uint32_t)sec_bufs[i]->len);
+    cursor += (uint32_t)sec_bufs[i]->len;
+  }
+  for (int i = 0; i < 7; i++) {
+    nir_push_words(&m->buf, sec_bufs[i]->words, sec_bufs[i]->len);
+    nir_buf_free(sec_bufs[i]);
+  }
+  nir_strtab_free(&strtab);
 
   // A reference to something nothing defines was given index 0 or address 0
   // above so that the rest of the program could still be checked. Say which, and
