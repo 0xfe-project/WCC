@@ -33,7 +33,15 @@ int main(void) {
 }
 EOF
 
-for tgt in njvm native linux-x86_64 linux-arm64; do
+if [ "$(uname -s)" = "Darwin" ]; then
+  linux_tgts="linux-x86_64 linux-arm64"
+  apple_tgts="njvm native darwin-arm64 ios-arm64"
+else
+  linux_tgts="njvm native linux-x86_64 linux-arm64"
+  apple_tgts="darwin-arm64 ios-arm64"
+fi
+
+for tgt in $linux_tgts; do
   mp="$work/hello_$tgt.nir"
   txt="$work/hello_$tgt.txt"
   if ! "$cc" --target="$tgt" "$work/hello.c" -o "$mp" 2>"$work/err.log"; then
@@ -76,7 +84,7 @@ int main(void) {
 }
 EOF
 
-for tgt in darwin-arm64 ios-arm64; do
+for tgt in $apple_tgts; do
   mp="$work/hello_$tgt.nir"
   txt="$work/hello_$tgt.txt"
   if ! "$cc" --target="$tgt" "$work/hello_apple.c" -o "$mp" 2>"$work/err.log"; then
