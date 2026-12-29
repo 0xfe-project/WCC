@@ -90,7 +90,7 @@ jobs:
           fi
           bash wcc/test/target-layout.sh
       - name: Run wcc-aot unit tests
-        run: cargo test --workspace --lib
+        run: cargo test --workspace
 
   e2e:
     name: E2E (${{ matrix.name }})
