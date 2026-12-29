@@ -32,7 +32,7 @@ jobs:
       - name: Read the version from the tag
         id: version
         run: |
-          if [[ "$GITHUB_REF_TYPE" != "tag" || ! "$TAG" =~ ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ "$GITHUB_REF_TYPE" != "tag" || ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::A release runs on a tag like v0.9.3, not on $GITHUB_REF."
             exit 1
           fi
@@ -144,7 +144,7 @@ jobs:
           fi
 
           cd "$try/$pkg"
-          "./wcc$EXE" --help 2>&1 | grep -qi 'njvm-cc\|wcc'
+          out=$("./wcc$EXE" --help 2>&1 || true); grep -qiE 'njvm-cc|wcc' <<<"$out"
           cat > "$try/smoke.c" <<'EOF'
           int main(void) { return 42; }
           EOF
