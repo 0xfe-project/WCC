@@ -1,0 +1,54 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+  push:
+    branches: [master]
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: WCC Benchmarks (run.mjs + levels.mjs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Ensure clang and gcc are installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+      - name: Build WCC native toolchain
+        run: make -C wcc native
+      - name: Run wcc/bench/run.mjs and levels.mjs
+        run: |
+          set -euo pipefail
+          mkdir -p bench-results
+          node wcc/bench/run.mjs --runs 3 --out bench-results/RESULTS.md
+          node wcc/bench/levels.mjs --runs 3 --out bench-results/LEVELS.md
+      - name: Write benchmark summary
+        run: |
+          {
+            cat bench-results/RESULTS.md
+            echo ""
+            cat bench-results/LEVELS.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: wcc-benchmark-results
+          path: bench-results/
+          retention-days: 30

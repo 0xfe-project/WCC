@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets
+
+  unit:
+    name: Unit (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Linux
+          - os: macos-latest
+            name: macOS
+          - os: windows-latest
+            name: Windows
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Setup MSYS2 MinGW-w64 (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc make
+          path-type: inherit
+      - name: Build and test aot_rt
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            make -C aot_rt check
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
+            make -C aot_rt CC=gcc AR=ar all
+            gcc -Os -std=c11 aot_rt/smoke.c aot_rt/target/libaot_rt.a -o aot_rt/target/smoke.exe
+            rc=0; aot_rt/target/smoke.exe ok || rc=$?; test "$rc" -eq 42
+            rc=0; aot_rt/target/smoke.exe trap || rc=$?; test "$rc" -eq 125
+          else
+            make -C aot_rt all
+            cc -Os -std=c11 aot_rt/smoke.c aot_rt/target/libaot_rt.a -o aot_rt/target/smoke
+            rc=0; aot_rt/target/smoke ok || rc=$?; test "$rc" -eq 42
+            rc=0; aot_rt/target/smoke trap || rc=$?; test "$rc" -eq 125
+          fi
+      - name: Build wcc frontend and run target-layout tests
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
+            make -C wcc CC=gcc wcc
+          else
+            make -C wcc wcc
+          fi
+          bash wcc/test/target-layout.sh
+      - name: Run wcc-aot unit tests
+        run: cargo test --workspace --lib
+
+  e2e:
+    name: E2E (${{ matrix.name }})
+    needs: unit
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Linux
+          - os: macos-latest
+            name: macOS
+          - os: windows-latest
+            name: Windows
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: 0xfe-project/NJVM
+          ref: master
+          path: _njvm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Setup MSYS2 MinGW-w64 (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc make
+          path-type: inherit
+      - name: Build njvm-dump for IR verification
+        run: cargo build --manifest-path _njvm/Cargo.toml -p njvm-io --bin njvm-dump
+      - name: Build wcc, wcc-aot, and aot_rt
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
+            make -C wcc CC=gcc wcc
+            make -C aot_rt CC=gcc AR=ar all
+            cargo build --release -p wcc-aot
+            cp target/release/wcc-aot.exe wcc/wcc-aot.exe
+            cp aot_rt/target/libaot_rt.a wcc/libaot_rt.a
+          else
+            make -C wcc native
+          fi
+      - name: Run frontend and NJVM v2 codegen tests
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
+            export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump.exe"
+          else
+            export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump"
+          fi
+          bash wcc/test/target-layout.sh
+          bash wcc/test/njvm-v2-codegen.sh
+      - name: Run Linux headers and native ELF E2E tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          bash wcc/test/linux-headers.sh
+          bash wcc/test/native.sh
+      - name: Run macOS native AOT E2E smoke
+        if: matrix.os == 'macos-latest'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cat > "$work/hi.c" <<'EOF'
+          int add(int a, int b) { return a + b; }
+          int main(void) { return add(20, 22); }
+          EOF
+          ./wcc/wcc --target=darwin-arm64 "$work/hi.c" -o "$work/hi"
+          rc=0; "$work/hi" || rc=$?
+          test "$rc" -eq 42
+          rm -rf "$work"
+      - name: Run Windows wcc-aot object emission E2E smoke
+        if: matrix.os == 'windows-latest'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cat > "$work/hi.c" <<'EOF'
+          int add(int a, int b) { return a + b; }
+          int main(void) { return add(20, 22); }
+          EOF
+          ./wcc/wcc.exe --target=windows-x86_64 --emit-njvm "$work/hi.c" -o "$work/hi.nir"
+          ./wcc/wcc-aot.exe -c "$work/hi.obj" < "$work/hi.nir"
+          test -s "$work/hi.obj"
+          rm -rf "$work"

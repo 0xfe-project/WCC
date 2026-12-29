@@ -100,22 +100,14 @@ function checksum(out, what) {
 }
 
 const build = () => {
-  sh("make", ["-C", "njvm-cc"]);
-  sh("cargo", ["build", "--offline", "-q", "-p", "njvm-cli"]);
+  sh("make", ["-C", "wcc", "native"]);
 };
 
-const wcc = join(root, "njvm-cc", "wcc");
-const njvmCli = join(root, "target", "debug", "njvm-cli");
+const wcc = join(root, "wcc", "wcc");
+const njvmJit = process.env.NJVM_JIT && existsSync(process.env.NJVM_JIT) ? process.env.NJVM_JIT : null;
 const size = (p) => statSync(p).size;
 
 build();
-
-// The WNJR column runs a module that holds the benchmark and the whole libc,
-// because wcc links nothing yet; its build column is therefore the libc too.
-const units = spawnSync("bash", ["-c", ". " + join("njvm-cc", "test", "libc-units.sh") + "; libc_units " + join("njvm-cc-libc") + '; echo "$units"'], {
-  cwd: root,
-  encoding: "utf8",
-}).stdout.trim().split(/\s+/).filter(Boolean);
 
 const refs = [
   { id: "gcc-O0", cmd: "gcc", args: ["-O0", "-w"] },
@@ -161,16 +153,17 @@ for (const name of benches) {
     cells.push({ id: "aot" + n, kind: "aot", ms: t.min, median: t.median, samples: t.samples, buildMs, bytes: size(bin), rssKb: peakRss(bin, [], env) });
   }
 
-  const module = join(work, name + ".nir");
-  const t0 = performance.now();
-  sh(wcc, ["-o", module, ...units, src]);
-  const moduleMs = performance.now() - t0;
-  // One column, not four: NJVM_OPT_LEVEL is read by NJVM's native backends, and
-  // this path is not one of them. njvm-cli hands the module to WNJR's engine.
-  const t = measure(njvmCli, ["run", module, "main"], {});
-  const sum = checksum(t.out, name + " WNJR");
-  if (sum !== want) throw new Error(name + ": WNJR prints " + sum + ", gcc -O0 prints " + want);
-  cells.push({ id: "wnjr", kind: "wnjr", ms: t.min, median: t.median, samples: t.samples, buildMs: moduleMs, bytes: size(module), rssKb: peakRss(njvmCli, ["run", module, "main"], {}) });
+  if (njvmJit) {
+    const module = join(work, name + ".nir");
+    const t0 = performance.now();
+    sh(wcc, ["--target=native", "--emit-njvm", src, "-o", module]);
+    const moduleMs = performance.now() - t0;
+    const env = { NJVM_OPT_LEVEL: "2" };
+    const t = measure(njvmJit, [module], env);
+    const sum = checksum(t.out, name + " njvm-jit");
+    if (sum !== want) throw new Error(name + ": njvm-jit prints " + sum + ", gcc -O0 prints " + want);
+    cells.push({ id: "jit2", kind: "jit", ms: t.min, median: t.median, samples: t.samples, buildMs: moduleMs, bytes: size(module), rssKb: peakRss(njvmJit, [module], env) });
+  }
 
   rows.push({ name, checksum: want, cells });
   const line = cells.map((c) => c.id + " " + c.ms.toFixed(1)).join("  ");
@@ -184,8 +177,8 @@ const work_ = (r, c) => Math.max(0, c.ms - floor(c.id));
 const cell = (r, id) => r.cells.find((c) => c.id === id);
 const fmt = (v, d = 1) => v.toFixed(d);
 
-const ids = ["gcc-O0", "gcc-O1", "gcc-O2", "clang-O1", "aot0", "aot1", "aot2", "aot3", "wnjr"];
-const head = (id) => (id.startsWith("aot") ? "AOT O" + id.slice(3) : id === "wnjr" ? "WNJR" : id);
+const ids = njvmJit ? ["gcc-O0", "gcc-O1", "gcc-O2", "clang-O1", "aot0", "aot1", "aot2", "aot3", "jit2"] : ["gcc-O0", "gcc-O1", "gcc-O2", "clang-O1", "aot0", "aot1", "aot2", "aot3"];
+const head = (id) => (id.startsWith("aot") ? "AOT O" + id.slice(3) : id === "jit2" ? "JIT O2" : id);
 
 const L = [];
 L.push("# The NJVM optimizer at O0..O3, against gcc and clang");
@@ -246,11 +239,12 @@ L.push("AOT: one \`wcc --target=native\` run per level, and the executable it wr
 L.push("");
 L.push("Compile time on this machine moves by a factor of two between runs of the same build (WSL2 scheduling and page cache), even though the times below are each the fastest of three; the size column is the one to read, the milliseconds only for scale.");
 L.push("");
-L.push("| benchmark | " + levels.map((n) => "AOT O" + n + " compile ms").join(" | ") + " | " + levels.map((n) => "AOT O" + n + " bytes").join(" | ") + " | module bytes | module build ms |");
-L.push("|---|" + levels.map(() => "---:").join("|") + "|" + levels.map(() => "---:").join("|") + "|---:|---:|");
+L.push("| benchmark | " + levels.map((n) => "AOT O" + n + " compile ms").join(" | ") + " | " + levels.map((n) => "AOT O" + n + " bytes").join(" | ") + (njvmJit ? " | .nir bytes | .nir build ms |" : " |"));
+L.push("|---|" + levels.map(() => "---:").join("|") + "|" + levels.map(() => "---:").join("|") + (njvmJit ? "|---:|---:|" : "|"));
 for (const r of rows) {
   const a = (n) => cell(r, "aot" + n);
-  L.push("| " + r.name + " | " + levels.map((n) => fmt(a(n).buildMs)).join(" | ") + " | " + levels.map((n) => String(a(n).bytes)).join(" | ") + " | " + cell(r, "wnjr").bytes + " | " + fmt(cell(r, "wnjr").buildMs) + " |");
+  const extra = njvmJit ? " | " + cell(r, "jit2").bytes + " | " + fmt(cell(r, "jit2").buildMs) + " |" : " |";
+  L.push("| " + r.name + " | " + levels.map((n) => fmt(a(n).buildMs)).join(" | ") + " | " + levels.map((n) => String(a(n).bytes)).join(" | ") + extra);
 }
 L.push("");
 L.push("## Peak resident set of one run (KiB)");

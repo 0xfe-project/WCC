@@ -18,14 +18,21 @@ void strarray_push(StringArray *arr, char *s) {
 
 // Takes a printf-style format string and returns a formatted string.
 char *format(char *fmt, ...) {
-  char *buf;
-  size_t buflen;
-  FILE *out = open_memstream(&buf, &buflen);
-
-  va_list ap;
+  va_list ap, ap2;
   va_start(ap, fmt);
-  vfprintf(out, fmt, ap);
+  va_copy(ap2, ap);
+  int len = vsnprintf(NULL, 0, fmt, ap);
   va_end(ap);
-  fclose(out);
+  if (len < 0) {
+    va_end(ap2);
+    error("vsnprintf failed");
+  }
+  char *buf = malloc((size_t)len + 1);
+  if (!buf) {
+    va_end(ap2);
+    error("out of memory");
+  }
+  vsnprintf(buf, (size_t)len + 1, fmt, ap2);
+  va_end(ap2);
   return buf;
 }

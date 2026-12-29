@@ -1281,7 +1281,14 @@ static Token *timestamp_macro(Token *tmpl) {
     return new_str_token("??? ??? ?? ??:??:?? ????", tmpl);
 
   char buf[30];
+#ifdef _WIN32
+  const char *ct = ctime(&st.st_mtime);
+  if (!ct)
+    return new_str_token("??? ??? ?? ??:??:?? ????", tmpl);
+  strncpy(buf, ct, 24);
+#else
   ctime_r(&st.st_mtime, buf);
+#endif
   buf[24] = '\0';
   return new_str_token(buf, tmpl);
 }

@@ -24,6 +24,18 @@ _Bool is_weak_symbol(const char *name);
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+static inline char *wcc_strndup(const char *s, size_t n) {
+  size_t len = 0;
+  while (len < n && s[len]) len++;
+  char *r = malloc(len + 1);
+  if (!r) return NULL;
+  memcpy(r, s, len);
+  r[len] = '\0';
+  return r;
+}
+#define strndup wcc_strndup
+#endif
 
 #define MAX(x, y) ((x) < (y) ? (y) : (x))
 #define MIN(x, y) ((x) < (y) ? (x) : (y))

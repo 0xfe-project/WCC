@@ -27,3 +27,5 @@ wcc/bench/.site/
 
 /wcc/wcc-aot
 /wcc/libaot_rt.a
+wcc/wcc.exe
+wcc/wcc-aot.exe

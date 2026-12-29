@@ -26,11 +26,22 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "wcc.h"
-#if defined(__APPLE__)
-#define st_mtim st_mtimespec
-#endif
 #include "cache.h"
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define WCC_MKDIR(p) _mkdir(p)
+#define WCC_MTIME_SEC(st) ((long long)(st).st_mtime)
+#define WCC_MTIME_NSEC(st) (0LL)
+#elif defined(__APPLE__)
+#define WCC_MKDIR(p) mkdir((p), 0755)
+#define WCC_MTIME_SEC(st) ((long long)(st).st_mtimespec.tv_sec)
+#define WCC_MTIME_NSEC(st) ((long long)(st).st_mtimespec.tv_nsec)
+#else
+#define WCC_MKDIR(p) mkdir((p), 0755)
+#define WCC_MTIME_SEC(st) ((long long)(st).st_mtim.tv_sec)
+#define WCC_MTIME_NSEC(st) ((long long)(st).st_mtim.tv_nsec)
+#endif
 
 // Bumped whenever the entry format or the meaning of the key changes: an entry
 // from another version is never read.
@@ -88,11 +99,11 @@ static void ensure_cache_dir(void) {
   for (; *p; p++) {
     if (*p == '/') {
       *p = '\0';
-      mkdir(path_copy, 0755);
+      WCC_MKDIR(path_copy);
       *p = '/';
     }
   }
-  mkdir(path_copy, 0755);
+  WCC_MKDIR(path_copy);
   free(path_copy);
 }
 
@@ -142,8 +153,10 @@ static uint64_t compiler_signature(void) {
     if (stat("/proc/self/exe", &st) == 0) {
       uint64_t h = HASH_SEED;
       h = hash_bytes(&st.st_size, sizeof(st.st_size), h);
-      h = hash_bytes(&st.st_mtim.tv_sec, sizeof(st.st_mtim.tv_sec), h);
-      h = hash_bytes(&st.st_mtim.tv_nsec, sizeof(st.st_mtim.tv_nsec), h);
+      long long mt_sec = WCC_MTIME_SEC(st);
+      long long mt_nsec = WCC_MTIME_NSEC(st);
+      h = hash_bytes(&mt_sec, sizeof(mt_sec), h);
+      h = hash_bytes(&mt_nsec, sizeof(mt_nsec), h);
       sig = h ? h : 1;
     }
 #ifdef __wasi__
@@ -222,8 +235,8 @@ static bool dep_ok(const char *path, uint64_t hash, long long size,
   if (size < 0)
     return false;
 
-  if ((long long)st.st_size == size && (long long)st.st_mtim.tv_sec == sec &&
-      (long long)st.st_mtim.tv_nsec == nsec)
+  if ((long long)st.st_size == size && WCC_MTIME_SEC(st) == sec &&
+      WCC_MTIME_NSEC(st) == nsec)
     return true;
 
   return hash_file(path) == hash;
@@ -323,8 +336,8 @@ static bool write_entry(char *key_path, Token *tok) {
     struct stat st;
     if (stat(dep, &st) == 0)
       fprintf(f, "dep %016lx %lld %lld %lld %s\n", hash_file(dep),
-              (long long)st.st_size, (long long)st.st_mtim.tv_sec,
-              (long long)st.st_mtim.tv_nsec, dep);
+              (long long)st.st_size, WCC_MTIME_SEC(st),
+              WCC_MTIME_NSEC(st), dep);
     else
       fprintf(f, "dep %016lx -1 -1 -1 %s\n", (uint64_t)0, dep);
   }

@@ -698,28 +698,33 @@ static char *read_file(char *path) {
       return NULL;
   }
 
-  char *buf;
-  size_t buflen;
-  FILE *out = open_memstream(&buf, &buflen);
+  size_t cap = 4096;
+  size_t buflen = 0;
+  char *buf = malloc(cap);
+  if (!buf)
+    error("out of memory");
 
   // Read the entire file.
   for (;;) {
-    char buf2[4096];
-    int n = fread(buf2, 1, sizeof(buf2), fp);
+    if (buflen + 4096 + 2 > cap) {
+      cap = (cap * 2 > buflen + 4096 + 2) ? cap * 2 : buflen + 4096 + 2;
+      buf = realloc(buf, cap);
+      if (!buf)
+        error("out of memory");
+    }
+    size_t n = fread(buf + buflen, 1, 4096, fp);
     if (n == 0)
       break;
-    fwrite(buf2, 1, n, out);
+    buflen += n;
   }
 
   if (fp != stdin)
     fclose(fp);
 
   // Make sure that the last line is properly terminated with '\n'.
-  fflush(out);
   if (buflen == 0 || buf[buflen - 1] != '\n')
-    fputc('\n', out);
-  fputc('\0', out);
-  fclose(out);
+    buf[buflen++] = '\n';
+  buf[buflen] = '\0';
   return buf;
 }
 

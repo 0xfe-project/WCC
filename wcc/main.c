@@ -7,6 +7,10 @@
 #include "cache.h"
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <process.h>
+#include <io.h>
 #endif
 
 StringArray include_paths;
@@ -591,7 +595,7 @@ int main(int argc, char **argv) {
     NirMod mod;
     nir_mod_init(&mod);
     njvm_emit_module(prog, &mod);
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     if (native_link) {
       // Hand the IR to the sibling driver without a shell.
       char path[4096];
@@ -599,13 +603,20 @@ int main(int argc, char **argv) {
       uint32_t sz = sizeof(path);
       if (_NSGetExecutablePath(path, &sz) != 0)
         error("cannot locate wcc executable");
+      char *driver = format("%s/wcc-aot", dirname(path));
+#elif defined(_WIN32)
+      DWORD n = GetModuleFileNameA(NULL, path, (DWORD)(sizeof(path) - 1));
+      if (n == 0 || n >= sizeof(path) - 1)
+        error("cannot locate wcc executable");
+      path[n] = 0;
+      char *driver = format("%s/wcc-aot.exe", dirname(path));
 #else
       ssize_t n = readlink("/proc/self/exe", path, sizeof(path)-1);
       if (n < 0 || n == sizeof(path)-1)
         error("cannot locate wcc executable");
       path[n] = 0;
-#endif
       char *driver = format("%s/wcc-aot", dirname(path));
+#endif
       FILE *ir = tmpfile();
       if (!ir)
         error("cannot create temporary IR: %s", strerror(errno));
@@ -621,8 +632,15 @@ int main(int argc, char **argv) {
         dargs[di++] = "-ffunction-sections";
       dargs[di++] = opt_o;
       dargs[di] = NULL;
+#if defined(_WIN32)
+      intptr_t rc = _spawnv(_P_WAIT, driver, (const char *const *)dargs);
+      if (rc < 0)
+        error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
+      return (int)rc;
+#else
       execv(driver, (char *const *)dargs);
       error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
+#endif
     }
 #endif
     FILE *out = stdout;

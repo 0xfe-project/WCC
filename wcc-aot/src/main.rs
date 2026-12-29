@@ -238,17 +238,29 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
         TargetKind::WindowsArm64 => Ok(TargetSpec::windows_arm64_aot()),
         TargetKind::Portable64 => {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            { Ok(TargetSpec::linux_x86_64_native()) }
+            {
+                Ok(TargetSpec::linux_x86_64_native())
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { Ok(TargetSpec::linux_arm64_native()) }
+            {
+                Ok(TargetSpec::linux_arm64_native())
+            }
             #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-            { Ok(TargetSpec::darwin_x86_64_aot()) }
+            {
+                Ok(TargetSpec::darwin_x86_64_aot())
+            }
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            { Ok(TargetSpec::darwin_arm64_aot()) }
+            {
+                Ok(TargetSpec::darwin_arm64_aot())
+            }
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            { Ok(TargetSpec::windows_x86_64_aot()) }
+            {
+                Ok(TargetSpec::windows_x86_64_aot())
+            }
             #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-            { Ok(TargetSpec::windows_arm64_aot()) }
+            {
+                Ok(TargetSpec::windows_arm64_aot())
+            }
         }
         TargetKind::Wasm32 => Err("wcc-aot requires a Native64 target layout".into()),
     }
@@ -270,7 +282,9 @@ fn compile(
     let target = target_spec_from_layout(m.target_layout)?;
     let level = level_from_env();
     let mut sections = Vec::new();
-    let split_data = data_symbols.iter().any(|s| !s.is_tls && s.bind_name.is_some())
+    let split_data = data_symbols
+        .iter()
+        .any(|s| !s.is_tls && s.bind_name.is_some())
         && !matches!(target.os, TargetOs::Darwin | TargetOs::Ios);
 
     // Track section order for O(1) lookup after attach_sections_batch.
@@ -398,14 +412,9 @@ fn compile(
     }
 
     let num_attached = sections.len();
-    let mut artifact = njvm::compile_artifact_with_options(
-        target,
-        &m,
-        level,
-        sections,
-        function_sections,
-    )
-    .map_err(|e| format!("compile_artifact_with_options: {e:?}"))?;
+    let mut artifact =
+        njvm::compile_artifact_with_options(target, &m, level, sections, function_sections)
+            .map_err(|e| format!("compile_artifact_with_options: {e:?}"))?;
 
     let attached_start = artifact.object.sections.len() - num_attached;
     let mut data_sec_id = None;
@@ -482,7 +491,8 @@ fn compile(
                             offset: toff,
                         }
                     } else {
-                        let dsec = data_sec_id.ok_or("DataOffset reloc without matching split object")?;
+                        let dsec =
+                            data_sec_id.ok_or("DataOffset reloc without matching split object")?;
                         RelocTarget::SectionOffset {
                             section: dsec,
                             offset: off,
@@ -504,7 +514,8 @@ fn compile(
                             offset: toff,
                         }
                     } else {
-                        let bsec = bss_sec_id.ok_or("BssOffset reloc without matching split BSS object")?;
+                        let bsec = bss_sec_id
+                            .ok_or("BssOffset reloc without matching split BSS object")?;
                         RelocTarget::SectionOffset {
                             section: bsec,
                             offset: off,
@@ -628,7 +639,13 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
     ])
     .ok_or("cannot locate ld-linux-x86-64.so.2")?;
 
-    let crt_dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib64", "/lib"];
+    let crt_dirs = [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib64",
+        "/lib",
+    ];
     let find_crt = |name: &str| -> Option<PathBuf> {
         crt_dirs
             .iter()
@@ -642,28 +659,24 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         .ok_or("cannot locate Scrt1.o or crt1.o")?;
     let crti = find_crt("crti.o");
     let crtn = find_crt("crtn.o");
-    let crtbegin = gcc_dir
-        .as_ref()
-        .and_then(|d| {
-            let s = d.join("crtbeginS.o");
-            if s.exists() {
-                Some(s)
-            } else {
-                let n = d.join("crtbegin.o");
-                n.exists().then_some(n)
-            }
-        });
-    let crtend = gcc_dir
-        .as_ref()
-        .and_then(|d| {
-            let s = d.join("crtendS.o");
-            if s.exists() {
-                Some(s)
-            } else {
-                let n = d.join("crtend.o");
-                n.exists().then_some(n)
-            }
-        });
+    let crtbegin = gcc_dir.as_ref().and_then(|d| {
+        let s = d.join("crtbeginS.o");
+        if s.exists() {
+            Some(s)
+        } else {
+            let n = d.join("crtbegin.o");
+            n.exists().then_some(n)
+        }
+    });
+    let crtend = gcc_dir.as_ref().and_then(|d| {
+        let s = d.join("crtendS.o");
+        if s.exists() {
+            Some(s)
+        } else {
+            let n = d.join("crtend.o");
+            n.exists().then_some(n)
+        }
+    });
 
     let mut argv: Vec<OsString> = vec![
         "wcc-aot".into(),
