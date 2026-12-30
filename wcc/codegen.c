@@ -1266,7 +1266,7 @@ static E *gen_addr(Node *node) {
       return frame_addr(node->var->offset);
     if (node->var->is_function) {
       Obj *fn = definition_of(node->var);
-      if (native_link) {
+      if (native_link || target.kind == TGT_GPU64) {
         if (fn->is_definition || fn->is_alias)
           return e_func_addr((uint32_t)(fn->offset - nimports));
         Obj ext = {.name = fn->name, .align = 8};
@@ -1284,6 +1284,8 @@ static E *gen_addr(Node *node) {
       return e_ptr(fn->offset);
     }
     Obj *def = definition_of(node->var);
+    if (def->is_gpu_shared && def->gpu_shared_idx >= 0)
+      return e_gpu_shared_addr((uint32_t)def->gpu_shared_idx);
     if (!def->is_definition) {
       if (!target.link_embedded_libc)
         return e_extern_global_addr(intern_extern_global(def));
@@ -2432,7 +2434,7 @@ static E *gen_call(Node *node) {
     if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
       return gen_call_c_indirect(node);
   }
-  if (!direct && native_link)
+  if (!direct && (native_link || target.kind == TGT_GPU64))
     return gen_call_c_indirect(node);
   uint32_t idx = 0;
   uint32_t type_idx = 0;
@@ -2662,6 +2664,13 @@ static E *gen_expr(Node *node) {
   // local, and every use of it is a separate read of that local: e_free() walks
   // a tree and frees every node in it, so one node reached twice would be freed
   // twice.
+  case ND_GPU_BUILTIN:
+    return e_gpu_builtin((uint32_t)node->fclass);
+
+  case ND_GPU_BARRIER:
+    OP(nj_op_gpu_barrier(out, (uint32_t)(node->fclass >> 8), (uint32_t)(node->fclass & 0xFF)));
+    return e_new(E_CONST_I32, "I32");
+
   case ND_TLS: {
     const char *sty = sp_ir_ty();
     if (node->fclass == TLS_GET_STACK_PTR)
@@ -3461,9 +3470,15 @@ static void assign_global_offsets(Obj *prog) {
   // Pass 1: non-TLS initialized globals (with init_data)
   // Pass 2: non-TLS zero-initialized globals (BSS, no init_data)
   // Placing zero-initialized globals last lets native AOT trim trailing zeros into SHT_NOBITS (.bss).
+  int next_gpu_shared = 0;
+  for (Obj *var = prog; var; var = var->next) {
+    if (var->is_function || !var->is_definition || !var->is_gpu_shared)
+      continue;
+    var->gpu_shared_idx = next_gpu_shared++;
+  }
   for (int pass = native_link ? 1 : 0; pass < 3; pass++) {
     for (Obj *var = prog; var; var = var->next) {
-      if (var->is_function || !var->is_definition)
+      if (var->is_function || !var->is_definition || var->is_gpu_shared)
         continue;
       if (pass == 0 && !var->is_tls)
         continue;
@@ -3989,7 +4004,7 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   nir_push(&sec_data, 0); // placeholder for nseg
   uint32_t nseg = 0;
   for (Obj *var = prog; var; var = var->next) {
-    if (var->is_function || !var->is_definition || !var->init_data)
+    if (var->is_function || !var->is_definition || !var->init_data || var->is_gpu_shared)
       continue;
     if (native_link && var->is_tls)
       continue;
@@ -4316,49 +4331,94 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_data_meta, 0);
   }
 
+  // 5b. Optional GPU_META section.
+  NirBuf sec_gpu_meta;
+  nir_buf_init(&sec_gpu_meta);
+  uint32_t ngpu_k = 0, ngpu_sv = 0;
+  for (Obj *fn = prog; fn; fn = fn->next)
+    if (fn->is_function && fn->is_definition && fn->is_gpu_kernel)
+      ngpu_k++;
+  for (Obj *var = prog; var; var = var->next)
+    if (!var->is_function && var->is_definition && var->is_gpu_shared)
+      ngpu_sv++;
+  bool has_gpu_meta = (ngpu_k > 0 || ngpu_sv > 0);
+  if (has_gpu_meta) {
+    nir_push(&sec_gpu_meta, ngpu_k);
+    for (Obj *fn = prog; fn; fn = fn->next) {
+      if (!fn->is_function || !fn->is_definition || !fn->is_gpu_kernel)
+        continue;
+      const char *kname = fn->export_name ? fn->export_name : fn->name;
+      nir_push(&sec_gpu_meta, (uint32_t)(fn->offset - nimports));
+      nir_push(&sec_gpu_meta, nir_strtab_intern(&strtab, kname));
+      nir_push(&sec_gpu_meta, fn->gpu_wg_size[0]);
+      nir_push(&sec_gpu_meta, fn->gpu_wg_size[1]);
+      nir_push(&sec_gpu_meta, fn->gpu_wg_size[2]);
+    }
+    nir_push(&sec_gpu_meta, ngpu_sv);
+    for (Obj *var = prog; var; var = var->next) {
+      if (var->is_function || !var->is_definition || !var->is_gpu_shared)
+        continue;
+      Type *et = var->ty;
+      uint32_t count = 1;
+      while (et->kind == TY_ARRAY) {
+        count *= (uint32_t)et->array_len;
+        et = et->base;
+      }
+      nir_push(&sec_gpu_meta, nir_strtab_intern(&strtab, var->name));
+      nir_push(&sec_gpu_meta, nir_type_id(ir_ty(et)));
+      nir_push(&sec_gpu_meta, count);
+      nir_push(&sec_gpu_meta, var->align > 0 ? (uint32_t)var->align : (uint32_t)et->align);
+    }
+  }
+
   // 6. Encode STRTAB now that all strings are interned.
   NirBuf sec_strtab;
   nir_buf_init(&sec_strtab);
   nir_strtab_encode(&strtab, &sec_strtab);
 
-  // 7. Assemble final .nir file: 5-word header + 7 section entries + payloads.
-  const uint32_t sec_kinds[7] = {
+  // 7. Assemble final .nir file: 5-word header + 7 (or 8) section entries + payloads.
+  const uint32_t sec_kinds[8] = {
     NIR_SEC_STRTAB,
     NIR_SEC_MODULE_META,
     NIR_SEC_ABI_INFO,
     NIR_SEC_DATA,
     NIR_SEC_DATA_META,
     NIR_SEC_FUNC_INDEX,
-    NIR_SEC_FUNC_BODIES
+    NIR_SEC_FUNC_BODIES,
+    NIR_SEC_GPU_META
   };
-  NirBuf *sec_bufs[7] = {
+  NirBuf *sec_bufs[8] = {
     &sec_strtab,
     &sec_meta,
     &sec_abi,
     &sec_data,
     &sec_data_meta,
     &sec_func_index,
-    &sec_func_bodies
+    &sec_func_bodies,
+    &sec_gpu_meta
   };
+  int nsec = has_gpu_meta ? 8 : 7;
 
   nir_buf_clear(&m->buf);
   nir_push(&m->buf, NIR_MAGIC);
   nir_push(&m->buf, NIR_FORMAT_VERSION);
   nir_push(&m->buf, NIR_GEN_WCC);
   nir_push(&m->buf, 0); // flags
-  nir_push(&m->buf, 7); // section_count
+  nir_push(&m->buf, (uint32_t)nsec); // section_count
 
-  uint32_t cursor = NIR_HEADER_WORDS + 7 * NIR_SECTION_ENTRY_W;
-  for (int i = 0; i < 7; i++) {
+  uint32_t cursor = NIR_HEADER_WORDS + (uint32_t)nsec * NIR_SECTION_ENTRY_W;
+  for (int i = 0; i < nsec; i++) {
     nir_push(&m->buf, sec_kinds[i]);
     nir_push(&m->buf, cursor);
     nir_push(&m->buf, (uint32_t)sec_bufs[i]->len);
     cursor += (uint32_t)sec_bufs[i]->len;
   }
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < nsec; i++) {
     nir_push_words(&m->buf, sec_bufs[i]->words, sec_bufs[i]->len);
     nir_buf_free(sec_bufs[i]);
   }
+  if (!has_gpu_meta)
+    nir_buf_free(&sec_gpu_meta);
   nir_strtab_free(&strtab);
 
   // A reference to something nothing defines was given index 0 or address 0

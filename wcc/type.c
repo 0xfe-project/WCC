@@ -347,6 +347,12 @@ void add_type(Node *node) {
     // The base is an address; the other two are sizes.
     node->ty = node->fclass == TLS_BASE ? pointer_to(ty_void) : ty_ulong;
     return;
+  case ND_GPU_BUILTIN:
+    node->ty = ty_uint;
+    return;
+  case ND_GPU_BARRIER:
+    node->ty = ty_void;
+    return;
   case ND_FLOAT_TEST:
     if (!is_flonum(node->lhs->ty))
       error_tok(node->tok, "a floating-point operand is required");

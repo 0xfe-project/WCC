@@ -420,7 +420,7 @@ int main(int argc, char **argv) {
 #if defined(__linux__) || defined(__APPLE__)
   // Preserve the .nir and .njvm conventions used by IR consumers.
   // Enable AOT linking for any Native64 target when not emitting raw IR.
-  bool is_native_target = target.kind != TGT_WASM32 && opt_target && strcmp(opt_target, "njvm") != 0;
+  bool is_native_target = target.kind != TGT_WASM32 && target.kind != TGT_GPU64 && opt_target && strcmp(opt_target, "njvm") != 0;
   native_link = opt_emit_njvm && !explicit_ir && is_native_target &&
                 !(opt_o && strlen(opt_o) >= 4 && !strcmp(opt_o + strlen(opt_o) - 4, ".nir")) &&
                 !(opt_o && strlen(opt_o) >= 5 && !strcmp(opt_o + strlen(opt_o) - 5, ".njvm"));

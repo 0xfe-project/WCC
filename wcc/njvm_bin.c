@@ -232,6 +232,7 @@ uint32_t nir_target_kind_id(const char *name) {
   if (!strcmp(name, "WindowsX86_64")) return 6;
   if (!strcmp(name, "WindowsArm64")) return 7;
   if (!strcmp(name, "Portable64")) return 8;
+  if (!strcmp(name, "Gpu64")) return 9;
   error("internal error: unknown TargetKind %s", name);
 }
 

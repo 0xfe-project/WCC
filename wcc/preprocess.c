@@ -1464,6 +1464,11 @@ void init_macros(void) {
     define_macro("_WIN64", "1");
     define_macro("__LLP64__", "1");
     break;
+  case TGT_GPU64:
+    define_macro("__njvm_gpu__", "1");
+    define_macro("__gpu64__", "1");
+    define_macro("__LP64__", "1");
+    break;
   }
   define_macro("__WCHAR_TYPE__", "unsigned int");
   define_macro("__WINT_TYPE__", "unsigned int");

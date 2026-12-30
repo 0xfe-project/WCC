@@ -54,6 +54,9 @@ typedef struct {
   // The name this declaration is another name for (GCC's alias attribute).
   char *alias_target;
   bool is_used;
+  bool is_gpu_kernel;
+  uint32_t gpu_wg_size[3];
+  bool is_gpu_shared;
 } VarAttr;
 
 // This struct represents a variable initializer. Since initializers
@@ -3019,6 +3022,33 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
         continue;
       }
 
+      if (equal(tok, "njvm_kernel") || equal(tok, "__njvm_kernel__")) {
+        if (!attr)
+          error_tok(tok, "njvm_kernel is not allowed here");
+        attr->is_gpu_kernel = true;
+        attr->gpu_wg_size[0] = 64;
+        attr->gpu_wg_size[1] = 1;
+        attr->gpu_wg_size[2] = 1;
+        tok = tok->next;
+        if (consume(&tok, tok, "(")) {
+          attr->gpu_wg_size[0] = (uint32_t)const_expr(&tok, tok);
+          if (consume(&tok, tok, ","))
+            attr->gpu_wg_size[1] = (uint32_t)const_expr(&tok, tok);
+          if (consume(&tok, tok, ","))
+            attr->gpu_wg_size[2] = (uint32_t)const_expr(&tok, tok);
+          tok = skip(tok, ")");
+        }
+        continue;
+      }
+
+      if (equal(tok, "njvm_shared") || equal(tok, "__njvm_shared__")) {
+        if (!attr)
+          error_tok(tok, "njvm_shared is not allowed here");
+        attr->is_gpu_shared = true;
+        tok = tok->next;
+        continue;
+      }
+
       if (is_ignored_attr(tok)) {
         tok = tok->next;
         if (equal(tok, "("))
@@ -3601,6 +3631,59 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
+  {
+    struct {
+      char *name;
+      int id;
+    } gpu_builtins[] = {
+      {"__builtin_njvm_global_id_x", 0},
+      {"__builtin_njvm_global_id_y", 1},
+      {"__builtin_njvm_global_id_z", 2},
+      {"__builtin_njvm_local_id_x", 3},
+      {"__builtin_njvm_local_id_y", 4},
+      {"__builtin_njvm_local_id_z", 5},
+      {"__builtin_njvm_group_id_x", 6},
+      {"__builtin_njvm_group_id_y", 7},
+      {"__builtin_njvm_group_id_z", 8},
+      {"__builtin_njvm_group_size_x", 9},
+      {"__builtin_njvm_group_size_y", 10},
+      {"__builtin_njvm_group_size_z", 11},
+      {"__builtin_njvm_num_groups_x", 12},
+      {"__builtin_njvm_num_groups_y", 13},
+      {"__builtin_njvm_num_groups_z", 14},
+      {"__builtin_njvm_subgroup_id", 15},
+      {"__builtin_njvm_subgroup_local_id", 16},
+      {"__builtin_njvm_subgroup_size", 17},
+    };
+    for (int i = 0; i < (int)(sizeof(gpu_builtins) / sizeof(*gpu_builtins)); i++) {
+      if (!equal(tok, gpu_builtins[i].name))
+        continue;
+      Node *node = new_node(ND_GPU_BUILTIN, start);
+      node->fclass = gpu_builtins[i].id;
+      tok = skip(tok->next, "(");
+      *rest = skip(tok, ")");
+      return node;
+    }
+  }
+
+  if (equal(tok, "__builtin_njvm_workgroup_barrier") ||
+      equal(tok, "__builtin_njvm_subgroup_barrier") ||
+      equal(tok, "__builtin_njvm_memory_barrier") ||
+      equal(tok, "__builtin_njvm_workgroup_memory_barrier")) {
+    Node *node = new_node(ND_GPU_BARRIER, start);
+    if (equal(tok, "__builtin_njvm_workgroup_barrier"))
+      node->fclass = (0 << 8) | 0; // Control, Workgroup
+    else if (equal(tok, "__builtin_njvm_subgroup_barrier"))
+      node->fclass = (0 << 8) | 1; // Control, Subgroup
+    else if (equal(tok, "__builtin_njvm_workgroup_memory_barrier"))
+      node->fclass = (1 << 8) | 0; // Memory, Workgroup
+    else
+      node->fclass = (1 << 8) | 2; // Memory, Device
+    tok = skip(tok->next, "(");
+    *rest = skip(tok, ")");
+    return node;
+  }
+
   if (equal(tok, "__builtin_wasm_set_tls_base") ||
       equal(tok, "__builtin_wasm_set_stack_pointer")) {
     Node *node = new_node(ND_TLS, start);
@@ -4034,10 +4117,18 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   // it; the name's token is the useful caret anyway.
   fn->tok = ty->name_pos;
 
+  if (attr->is_gpu_kernel) {
+    fn->is_gpu_kernel = true;
+    fn->gpu_wg_size[0] = attr->gpu_wg_size[0];
+    fn->gpu_wg_size[1] = attr->gpu_wg_size[1];
+    fn->gpu_wg_size[2] = attr->gpu_wg_size[2];
+    fn->is_live = true;
+  }
+
   if (attr->is_used)
     fn->is_live = true;
 
-  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name;
+  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel;
 
   // One declaration can hold several function declarators:
   //   int __overflow(FILE *, int), __uflow(FILE *);
@@ -4201,7 +4292,7 @@ void mark_escapes(Obj *fn) {
     // local of the word size would lose it.
     // Pointer locals stay in linear memory as well: the conservative GC scans
     // Wasm's shadow stack, not engine-held Wasm locals.
-    if ((ty->kind == TY_PTR && strcmp(var->name, "__alloca_size__") != 0) ||
+    if ((ty->kind == TY_PTR && target.kind != TGT_GPU64 && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
         ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic ||
         (ty->size != 4 && ty->size != 8))
@@ -4246,6 +4337,8 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
     var->is_definition = !attr->is_extern;
     var->is_static = attr->is_static;
     var->is_tls = attr->is_tls;
+    var->is_gpu_shared = attr->is_gpu_shared;
+    var->gpu_shared_idx = -1;
     if (attr->is_used)
       var->is_live = true;
     if (attr->align)
@@ -4365,8 +4458,10 @@ Obj *parse(Token *tok, int tu) {
       continue;
     }
     VarAttr attr = {};
-    if (decl_prefix(&tok, tok, &attr))
-      continue;
+    while (decl_prefix(&tok, tok, &attr))
+      ;
+    if (tok->kind == TK_EOF)
+      break;
     Type *basety = declspec(&tok, tok, &attr);
 
     // Typedef

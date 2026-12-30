@@ -118,6 +118,18 @@ E *e_func_addr(uint32_t idx) {
   return e;
 }
 
+E *e_gpu_builtin(uint32_t id) {
+  E *e = e_alloc(E_GPU_BUILTIN, "U32");
+  e->idx = id;
+  return e;
+}
+
+E *e_gpu_shared_addr(uint32_t idx) {
+  E *e = e_alloc(E_GPU_SHARED_ADDR, "Ptr");
+  e->idx = idx;
+  return e;
+}
+
 E *e_memsize(void) {
   return e_alloc(E_MEMSIZE, "I32");
 }
@@ -228,6 +240,14 @@ uint32_t nj_emit_expr(NirFuncBuf *fb, const E *e) {
   case E_FUNC_ADDR: {
     uint32_t p[1] = { e->idx };
     return push_expr_rec(fb, NIR_EXPR_FUNC_ADDR, p, 1);
+  }
+  case E_GPU_BUILTIN: {
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_GPU_BUILTIN, p, 1);
+  }
+  case E_GPU_SHARED_ADDR: {
+    uint32_t p[1] = { e->idx };
+    return push_expr_rec(fb, NIR_EXPR_GPU_SHARED_ADDR, p, 1);
   }
   }
   error("internal error: unknown EKind %d", (int)e->kind);
@@ -487,4 +507,9 @@ void nj_op_unreachable(NirFuncBuf *fb) {
 
 void nj_op_nop(NirFuncBuf *fb) {
   nir_push_record(&fb->ops, NIR_OP_NOP, NULL, 0);
+}
+
+void nj_op_gpu_barrier(NirFuncBuf *fb, uint32_t kind, uint32_t scope) {
+  uint32_t p[2] = { kind, scope };
+  nir_push_record(&fb->ops, NIR_OP_GPU_BARRIER, p, 2);
 }

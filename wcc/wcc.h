@@ -213,6 +213,10 @@ struct Obj {
   // Global variable
   bool is_tentative;
   bool is_tls;
+  bool is_gpu_shared;
+  int gpu_shared_idx;
+  bool is_gpu_kernel;
+  uint32_t gpu_wg_size[3];
   char *init_data;
   Relocation *rel;
   // Internal section binding name for -fdata-sections (e.g. "__wcc_d_42").
@@ -324,6 +328,8 @@ typedef enum {
   ND_FLOAT_CMP,       // __builtin_isunordered, islessgreater
   ND_OVERFLOW,        // __builtin_add_overflow, sub_overflow, mul_overflow
   ND_TLS,             // __builtin_wasm_tls_base, _size, _align
+  ND_GPU_BUILTIN,     // __builtin_njvm_{global,local,group,num_groups,subgroup}_*
+  ND_GPU_BARRIER,     // __builtin_njvm_{workgroup,subgroup,memory}_barrier
 } NodeKind;
 
 // Which of the three thread-local-storage intrinsics a ND_TLS node is.
@@ -620,6 +626,7 @@ typedef enum {
   TGT_IOS_ARM64,
   TGT_WINDOWS_X86_64,
   TGT_WINDOWS_ARM64,
+  TGT_GPU64,
 } TargetKind;
 
 typedef struct {

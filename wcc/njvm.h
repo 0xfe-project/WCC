@@ -31,6 +31,7 @@
 #define NIR_SEC_DATA_META      5u
 #define NIR_SEC_FUNC_INDEX     6u
 #define NIR_SEC_FUNC_BODIES    7u
+#define NIR_SEC_GPU_META       8u
 
 #define NIR_IMPORT_FUNCTION    0u
 #define NIR_IMPORT_TABLE       1u
@@ -80,6 +81,8 @@
 #define NIR_EXPR_FUNC_ADDR          0x0011u
 #define NIR_EXPR_CALL_C             0x0012u
 #define NIR_EXPR_CALL_C_INDIRECT    0x0013u
+#define NIR_EXPR_GPU_BUILTIN        0x0030u
+#define NIR_EXPR_GPU_SHARED_ADDR    0x0031u
 
 // Op opcodes (0x0100..0x01FF)
 #define NIR_OP_NOP             0x0100u
@@ -107,6 +110,14 @@
 #define NIR_OP_MEMORY_GROW     0x0120u
 #define NIR_OP_ATOMIC          0x0121u
 #define NIR_OP_DROP            0x0124u
+#define NIR_OP_GPU_BARRIER     0x0130u
+
+// GPU barrier kind & scope discriminants (mirrors NJVM/njvm-io/src/wire.rs)
+#define NIR_GPU_BARRIER_CONTROL 0u
+#define NIR_GPU_BARRIER_MEMORY  1u
+#define NIR_GPU_SCOPE_WORKGROUP 0u
+#define NIR_GPU_SCOPE_SUBGROUP  1u
+#define NIR_GPU_SCOPE_DEVICE    2u
 
 // ───────────────────────── word buffer & string table (njvm_bin.c) ─────────────────────────
 
@@ -188,6 +199,8 @@ typedef enum {
   E_MEMGROW,    // MemoryGrow { delta: a }
   E_EXTERN_GLOBAL_ADDR, // ExternGlobalAddr(idx) -> Ptr
   E_FUNC_ADDR,          // FuncAddr(idx) -> Ptr
+  E_GPU_BUILTIN,        // GpuBuiltin(idx) -> U32
+  E_GPU_SHARED_ADDR,    // GpuSharedAddr(idx) -> Ptr
 } EKind;
 
 struct E {
@@ -220,6 +233,8 @@ E *e_ptr_i32(int32_t v);
 E *e_ptr_i64(int64_t v);
 E *e_extern_global_addr(uint32_t idx);
 E *e_func_addr(uint32_t idx);
+E *e_gpu_builtin(uint32_t id);
+E *e_gpu_shared_addr(uint32_t idx);
 E *e_memsize(void);
 E *e_memgrow(E *delta);
 void e_free(E *e);
@@ -257,6 +272,7 @@ void nj_op_localset_callindirect(NirFuncBuf *fb, uint32_t idx, uint32_t type_idx
                                  const E *callee, E *const *args, size_t nargs);
 void nj_op_unreachable(NirFuncBuf *fb);
 void nj_op_nop(NirFuncBuf *fb);
+void nj_op_gpu_barrier(NirFuncBuf *fb, uint32_t kind, uint32_t scope);
 void nj_op_callc(NirFuncBuf *fb, uint32_t func_idx, int32_t sig_override, E *const *args, size_t nargs,
                  const E *sret_dst, int32_t ret_local);
 void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs,
