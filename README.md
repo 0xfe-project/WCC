@@ -122,14 +122,15 @@ njvm-spirv kernel.nir kernel.spv        # Vulkan 1.2+ SPIR-V 1.5
 njvm --target metal kernel.nir kernel.metal  # Native macOS Metal MSL 3.x
 ```
 
-### CPU vs GPU Benchmark (`f32` GEMM, `njvm-gpu-lower` Pipeline)
+### GPU Benchmark (1024 × 1024 `f32` GEMM, `njvm-gpu-lower` Pipeline)
 
-Naive `O(N^3)` `f32` matrix multiplication through the shared NJVM GPU backend (`0` mismatch vs `clang -O3` reference):
+Measured on **NVIDIA RTX 3080** (Vulkan 1.4.303, warmup=2, iters=5, median; `max_err=0.000006` vs CPU reference; CPU `clang -O3` 1T baseline: i5-12600KF **3,662.20 ms**, Apple M4 CPU **806.31 ms**):
 
-| Matrix Size | Intel i5-12600KF (`clang -O3`, 1T) | Apple M4 CPU (`clang -O3`, 1T) | Apple M4 GPU (Native Metal, pure kernel) | NVIDIA RTX 3080 (Vulkan SPIR-V, pure kernel) | Speedup (RTX 3080 vs i5 / M4 CPU) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **512 × 512** (268M FLOPs) | 149.25 ms | 90.25 ms | **27.80 ms** (3.25× vs M4 CPU) | **2.12 ms** | **70.5×** / **42.6×** |
-| **1024 × 1024** (2.15G FLOPs) | 3,662.20 ms | 806.31 ms | **219.22 ms** (3.68× vs M4 CPU) | **14.80 ms** | **247.4×** / **54.5×** |
+| Kernel / Frontend | Compile (`.c` → `.nir` → `.spv`) | RTX 3080 Pure Kernel | vs Native SPIR-V (5.22 ms) | Speedup vs i5 / M4 CPU |
+| :--- | ---: | ---: | ---: | ---: |
+| **WCC C11 `gemm_naive`** (structured CFG) | **5.2 ms** (3.0 ms + 2.1 ms) | **5.66 ms** (min 4.76–5.40 ms) | **1.08×** | **647×** / **142×** |
+| **WCC C11 `gemm_tiled`** (16×16 `njvm_shared`) | **13.7 ms** (7.8 ms + 5.9 ms) | **10.85 ms** (min 10.09 ms) | 2.14× (switch fallback) | **337×** / **74×** |
+| **`cg_njvm` Rust `gemm_naive` / `gemm_tiled`** | ~27 ms | **5.44 ms** / **4.84 ms** | **1.04×** / **0.95×** | **673×–757×** / **148×–167×** |
 
 ### Toolchain Footprint & Setup Comparison
 
