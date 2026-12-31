@@ -39,6 +39,12 @@ done
 for refused in 'int f(int n, ...) { return n; }' \
                'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
                'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
+               'int g(int); long f(int n) { __attribute__((musttail)) return g(n); }' \
+               'int g(int); int f(int n) { __attribute__((musttail)) return g(n) + 1; }' \
+               'int g(int, ...); int f(int n) { __attribute__((musttail)) return g(n, n); }' \
+               'int g(int); int f(int n) { __attribute__((musttail)) g(n); return 0; }' \
+               'int g(int) __attribute__((musttail));' \
+               'typedef struct { long f[3]; } S; int g(S); int f(S s) { __attribute__((musttail)) return g(s); }' \
                '__attribute__((constructor)) void f(void) {}'; do
   echo "$refused" >"$work/refused.c"
   if "$wcc" --target=native -c "$work/refused.c" -o "$work/refused.o" 2>/dev/null; then

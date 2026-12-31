@@ -489,6 +489,33 @@ void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *
     free(p);
 }
 
+static void push_tail_call(NirFuncBuf *fb, uint32_t op, const uint32_t *callee, size_t callee_words,
+                           E *const *args, size_t nargs) {
+  size_t total = callee_words + 1 + nargs;
+  uint32_t *p = malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  memcpy(p, callee, callee_words * sizeof(uint32_t));
+  p[callee_words] = (uint32_t)nargs;
+  for (size_t i = 0; i < nargs; i++)
+    p[callee_words + 1 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, op, p, total);
+  free(p);
+}
+
+void nj_op_return_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs) {
+  push_tail_call(fb, NIR_OP_RETURN_CALL, &func, 1, args, nargs);
+}
+
+void nj_op_return_callc(NirFuncBuf *fb, uint32_t func_idx, E *const *args, size_t nargs) {
+  push_tail_call(fb, NIR_OP_RETURN_CALL_C, &func_idx, 1, args, nargs);
+}
+
+void nj_op_return_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs) {
+  uint32_t target[2] = { sig_idx, nj_emit_expr(fb, callee) };
+  push_tail_call(fb, NIR_OP_RETURN_CALL_C_INDIRECT, target, 2, args, nargs);
+}
+
 void nj_op_return(NirFuncBuf *fb, const E *val) {
   if (val) {
     uint32_t p[2] = { 1, nj_emit_expr(fb, val) };

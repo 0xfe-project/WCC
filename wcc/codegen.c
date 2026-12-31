@@ -2459,7 +2459,12 @@ static E *gen_call_c(Node *node, Obj *fn) {
   int32_t sig_override = (call_sig == base_sig) ? -1 : (int32_t)call_sig;
 
   E *result;
-  if (rb) {
+  if (node->is_tail_call) {
+    if (sig_override >= 0)
+      unsupported(node->tok, "a tail call with arguments its callee does not declare");
+    OP(nj_op_return_callc(out, ef_idx, args, (size_t)i));
+    result = NULL;
+  } else if (rb) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc(out, ef_idx, sig_override, args, (size_t)i, dst, -1));
     e_free(dst);
@@ -2540,7 +2545,10 @@ static E *gen_call_c_indirect(Node *node) {
   uint32_t call_sig = intern_call_c_sig(arg_abis, i, ret_abi, fixed_args);
 
   E *result;
-  if (rb) {
+  if (node->is_tail_call) {
+    OP(nj_op_return_callc_indirect(out, call_sig, callee_e, args, (size_t)i));
+    result = NULL;
+  } else if (rb) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, dst, -1));
     e_free(dst);
@@ -2677,7 +2685,10 @@ static E *gen_call(Node *node) {
   E *callee_e = direct ? NULL : to_temp(gen_expr(callee));
 
   E *result;
-  if (rb) {
+  if (node->is_tail_call) {
+    OP(nj_op_return_call(out, idx, args, narg));
+    result = NULL;
+  } else if (rb) {
     // The callee wrote into the buffer and returned nothing; the value of the
     // call is that buffer's address.
     if (direct)
@@ -3353,6 +3364,12 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_RETURN: {
+    if (node->lhs && node->lhs->is_tail_call) {
+      if (!native_link)
+        unsupported(node->tok, "musttail outside native targets");
+      gen_expr(node->lhs);
+      return;
+    }
     E *v = node->lhs ? gen_expr(node->lhs) : NULL;
     // The value of an aggregate expression is its address, so returning one
     // is a copy through the hidden buffer pointer — local 0 — and the copy

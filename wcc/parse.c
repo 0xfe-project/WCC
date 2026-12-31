@@ -57,6 +57,7 @@ typedef struct {
   bool is_weak;
   bool is_noinline;
   bool is_musttail;
+  bool is_statement;
   bool is_gpu_kernel;
   uint32_t gpu_wg_size[3];
   bool is_gpu_shared;
@@ -1862,6 +1863,27 @@ static Node *asm_stmt(Token **rest, Token *tok) {
 }
 
 
+static Node *tail_return(Token **rest, Token *tok) {
+  if (!equal(tok, "return"))
+    error_tok(tok, "musttail is allowed only before return");
+  Node *node = new_node(ND_RETURN, tok);
+  Node *call = expr(&tok, tok->next);
+  *rest = skip(tok, ";");
+
+  add_type(call);
+  if (call->kind != ND_FUNCALL)
+    error_tok(call->tok, "musttail needs a call");
+  if (call->lhs->kind == ND_VAR && call->lhs->var->is_alloca_builtin)
+    error_tok(call->tok, "alloca is not a tail call");
+  if (call->func_ty->is_variadic || current_fn->ty->is_variadic)
+    error_tok(call->tok, "a tail call to or from a variadic function is unsupported");
+  if (!is_compatible(call->func_ty->return_ty, current_fn->ty->return_ty))
+    error_tok(call->tok, "a tail call must return the type its caller returns");
+  call->is_tail_call = true;
+  node->lhs = call;
+  return node;
+}
+
 // stmt = "return" expr? ";"
 //      | "if" "(" expr ")" stmt ("else" stmt)?
 //      | "switch" "(" expr ")" stmt
@@ -2046,11 +2068,9 @@ static Node *stmt(Token **rest, Token *tok) {
     return asm_stmt(rest, tok);
 
   if (equal(tok, "__attribute__")) {
-    VarAttr attr = {};
+    VarAttr attr = {.is_statement = true};
     tok = attribute_list(tok, NULL, &attr);
-    if (attr.is_musttail)
-      error_tok(tok, "musttail is unsupported");
-    return stmt(rest, tok);
+    return attr.is_musttail ? tail_return(rest, tok) : stmt(rest, tok);
   }
 
   if (equal(tok, "goto")) {
@@ -3231,7 +3251,7 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       }
 
       if (attr_is(tok, "musttail")) {
-        if (!attr)
+        if (!attr || !attr->is_statement)
           error_tok(tok, "musttail is not allowed here");
         attr->is_musttail = true;
         tok = tok->next;

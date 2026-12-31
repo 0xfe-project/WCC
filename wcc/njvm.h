@@ -110,6 +110,9 @@
 #define NIR_OP_MEMORY_GROW     0x0120u
 #define NIR_OP_ATOMIC          0x0121u
 #define NIR_OP_DROP            0x0124u
+#define NIR_OP_RETURN_CALL     0x0125u
+#define NIR_OP_RETURN_CALL_C   0x0126u
+#define NIR_OP_RETURN_CALL_C_INDIRECT 0x0127u
 #define NIR_OP_GPU_BARRIER     0x0130u
 
 // GPU barrier kind & scope discriminants (mirrors NJVM/njvm-io/src/wire.rs)
@@ -263,6 +266,9 @@ void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offse
 void nj_op_setjmp(NirFuncBuf *fb, const E *buf, uint32_t dest);
 void nj_op_longjmp(NirFuncBuf *fb, const E *buf, const E *val);
 void nj_op_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);
+void nj_op_return_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);
+void nj_op_return_callc(NirFuncBuf *fb, uint32_t func_idx, E *const *args, size_t nargs);
+void nj_op_return_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs);
 void nj_op_return(NirFuncBuf *fb, const E *val);
 void nj_op_return_void(NirFuncBuf *fb);
 void nj_op_drop(NirFuncBuf *fb, const E *val);
