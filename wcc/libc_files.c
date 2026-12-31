@@ -7427,6 +7427,19 @@ static const char libc_files_text_411[] = "#ifndef _WCC_DARWIN_STRING_H\n#define
     "en);\n\nchar *strerror(int errnum);\nint strerror_r(int errnum, char *buf, size_t buflen);\nchar *strsignal(int sig);\n\nchar *strdup(const char *s);\nchar *strndup(const char *s, size_t n);\nsize_t s"
     "trlcpy(char *restrict dst, const char *restrict src, size_t size);\nsize_t strlcat(char *restrict dst, const char *restrict src, size_t size);\n\n#endif\n";
 
+// own/sys/darwin-arm64/stdlib.h
+static const char libc_files_text_412[] = "#ifndef _WCC_DARWIN_STDLIB_H\n#define _WCC_DARWIN_STDLIB_H\n\n#include <stddef.h>\n#include <stdint.h>\n\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n#define RAND_MAX 0x7fffffff\n#define MB_CUR_MA"
+    "X ((size_t)___mb_cur_max())\n\ntypedef struct { int quot, rem; } div_t;\ntypedef struct { long quot, rem; } ldiv_t;\ntypedef struct { long long quot, rem; } lldiv_t;\n\nint ___mb_cur_max(void);\n\nvoi"
+    "d *malloc(size_t size);\nvoid *calloc(size_t count, size_t size);\nvoid *realloc(void *ptr, size_t size);\nvoid *aligned_alloc(size_t alignment, size_t size);\nint posix_memalign(void **memptr, size_t"
+    " alignment, size_t size);\nvoid free(void *ptr);\n\n_Noreturn void abort(void);\n_Noreturn void exit(int status);\n_Noreturn void quick_exit(int status);\n_Noreturn void _Exit(int status);\nint atexit"
+    "(void (*function)(void));\nint at_quick_exit(void (*function)(void));\n\nint atoi(const char *s);\nlong atol(const char *s);\nlong long atoll(const char *s);\ndouble atof(const char *s);\nlong strtol("
+    "const char *restrict s, char **restrict end, int base);\nlong long strtoll(const char *restrict s, char **restrict end, int base);\nunsigned long strtoul(const char *restrict s, char **restrict end, i"
+    "nt base);\nunsigned long long strtoull(const char *restrict s, char **restrict end, int base);\nfloat strtof(const char *restrict s, char **restrict end);\ndouble strtod(const char *restrict s, char *"
+    "*restrict end);\n\nint abs(int n);\nlong labs(long n);\nlong long llabs(long long n);\ndiv_t div(int numer, int denom);\nldiv_t ldiv(long numer, long denom);\nlldiv_t lldiv(long long numer, long long "
+    "denom);\n\nvoid qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *));\nvoid *bsearch(const void *key, const void *base, size_t count, size_t size,\n              in"
+    "t (*compare)(const void *, const void *));\n\nint rand(void);\nvoid srand(unsigned seed);\nuint32_t arc4random(void);\nvoid arc4random_buf(void *buf, size_t size);\nuint32_t arc4random_uniform(uint32_"
+    "t bound);\n\nchar *getenv(const char *name);\nint setenv(const char *name, const char *value, int overwrite);\nint unsetenv(const char *name);\nint system(const char *command);\n\n#endif\n";
+
 const EmbedFile libc_files[] = {
     {"include/_/cdefs.h", libc_files_text_0},
     {"include/__errno_values.h", libc_files_text_1},
@@ -7773,6 +7786,7 @@ const EmbedFile libc_files[] = {
     {"own/sys/darwin-arm64/limits.h", libc_files_text_408},
     {"own/sys/darwin-arm64/math.h", libc_files_text_409},
     {"own/sys/darwin-arm64/stdint.h", libc_files_text_410},
+    {"own/sys/darwin-arm64/stdlib.h", libc_files_text_412},
     {"own/sys/darwin-arm64/string.h", libc_files_text_411},
     {"own/sys/linux-arm64/bits/arch.h", libc_files_text_341},
     {"own/sys/linux-arm64/bits/fcntl.h", libc_files_text_342},
