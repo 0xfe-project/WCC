@@ -110,6 +110,10 @@
 #define NIR_OP_MEMORY_GROW     0x0120u
 #define NIR_OP_ATOMIC          0x0121u
 #define NIR_OP_DROP            0x0124u
+#define NIR_OP_RETURN_CALL     0x0125u
+#define NIR_OP_RETURN_CALL_C   0x0126u
+#define NIR_OP_RETURN_CALL_C_INDIRECT 0x0127u
+#define NIR_OP_OVERFLOW_ARITH  0x0128u
 #define NIR_OP_GPU_BARRIER     0x0130u
 
 // GPU barrier kind & scope discriminants (mirrors NJVM/njvm-io/src/wire.rs)
@@ -183,8 +187,8 @@ uint32_t nir_atomic_op_id(const char *name);
 typedef struct E E;
 
 typedef enum {
-  E_LOCAL,      // LocalGet(idx)
-  E_GLOBAL,     // GlobalGet(idx)
+  E_LOCAL,
+  E_GLOBAL,
   E_CONST_I32,  // Const { ty, ConstVal::I32(v) }
   E_CONST_I64,
   E_CONST_F32,
@@ -192,6 +196,7 @@ typedef enum {
   E_BINARY,     // Binary { op, lhs, rhs, ty }
   E_UNARY,      // Unary { op, val, ty }
   E_CONVERT,    // Convert { from, to, val }
+  E_BITCAST,    // Bitcast { from, to, val }
   E_LOAD,       // Load { ty, ptr, offset, align }
   E_SELECT,     // Select { cond, then_val, else_val }
   E_LABELADDR,  // LabelAddr(idx): pre-lowering `&&label` marker
@@ -228,6 +233,7 @@ E *e_f64(uint64_t bits);
 E *e_binary(const char *op, const char *ty, E *a, E *b);
 E *e_unary(const char *op, const char *ty, E *a);
 E *e_convert(const char *from, const char *to, E *a);
+E *e_bitcast(const char *from, const char *to, E *a);
 E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align);
 E *e_ptr_i32(int32_t v);
 E *e_ptr_i64(int64_t v);
@@ -258,9 +264,14 @@ void nj_op_memorygrow(NirFuncBuf *fb, const E *delta);
 void nj_op_memorysize(NirFuncBuf *fb);
 void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
                   const E *val, const E *replacement, int32_t dest);
+void nj_op_overflow_arith(NirFuncBuf *fb, uint32_t operation, const char *ty, const E *lhs, const E *rhs,
+                          uint32_t value, uint32_t overflowed);
 void nj_op_setjmp(NirFuncBuf *fb, const E *buf, uint32_t dest);
 void nj_op_longjmp(NirFuncBuf *fb, const E *buf, const E *val);
 void nj_op_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);
+void nj_op_return_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);
+void nj_op_return_callc(NirFuncBuf *fb, uint32_t func_idx, E *const *args, size_t nargs);
+void nj_op_return_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs);
 void nj_op_return(NirFuncBuf *fb, const E *val);
 void nj_op_return_void(NirFuncBuf *fb);
 void nj_op_drop(NirFuncBuf *fb, const E *val);
@@ -282,7 +293,6 @@ void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *
 
 typedef struct Obj Obj;
 
-// Translate a parsed translation unit into a complete .nir v1 module.
 void njvm_emit_module(Obj *prog, NirMod *m);
 
 #endif

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -uo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+host_cc=${CC:-cc}
+wcc=${WCC:-./wcc}
+fail=0
+flags=(-w -g0 -I test/objects/include -DSCALE=3)
+
+"$host_cc" -std=gnu11 "${flags[@]}" -O1 test/objects/main.c test/objects/library.c -o "$work/host" || exit 2
+"$work/host" >"$work/expected"
+
+compile() {
+  local compiler=$1 level=$2 unit=$3
+  if [ "$compiler" = wcc ]; then
+    "$wcc" --target=native -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+  else
+    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+  fi
+}
+
+for level in 0 1 2; do
+  for pairing in "wcc wcc" "wcc host" "host wcc"; do
+    read -r main_by library_by <<<"$pairing"
+    rm -f "$work/program"
+    if compile "$main_by" $level main && compile "$library_by" $level library &&
+       "$host_cc" "$work/main.o" "$work/library.o" -o "$work/program" &&
+       "$work/program" >"$work/out" && diff "$work/expected" "$work/out"; then
+      echo "[PASS] main by $main_by, library by $library_by, -O$level"
+    else
+      echo "[FAIL] main by $main_by, library by $library_by, -O$level"
+      fail=1
+    fi
+  done
+done
+
+"$wcc" --target=native -c test/objects/unused.c -o "$work/unused.o"
+"$host_cc" "$work/unused.o" -o "$work/unused"
+if "$work/unused" && ! grep -aq dead "$work/unused.o" && grep -aq 'live table entry' "$work/unused.o" &&
+   grep -aq 'used string' "$work/unused.o" && (($(wc -c <"$work/unused.o") < 4096)); then
+  echo "[PASS] data no live function names is left out"
+else
+  echo "[FAIL] data no live function names is left out"
+  fail=1
+fi
+
+strip_dead=-Wl,--gc-sections
+[ "$(uname)" = Darwin ] && strip_dead=-Wl,-dead_strip
+"$wcc" --target=native -c test/objects/stripped.c -o "$work/stripped.o"
+if "$host_cc" "$strip_dead" "$work/stripped.o" -o "$work/stripped" && "$work/stripped"; then
+  echo "[PASS] a linker that drops dead symbols keeps the data in use"
+else
+  echo "[FAIL] a linker that drops dead symbols keeps the data in use"
+  fail=1
+fi
+
+if "$wcc" --target=native test/objects/zeros.c -o "$work/zeros" && "$work/zeros"; then
+  echo "[PASS] only zero data"
+else
+  echo "[FAIL] only zero data"
+  fail=1
+fi
+
+echo 'int add(int a, int b) { return a + b; } int main(void) { return add(20, 22); }' >"$work/module.c"
+if "$wcc" --target=native --emit-njvm "$work/module.c" -o "$work/module.nir" &&
+   "$(dirname "$wcc")/wcc-aot" -c "$work/module.o" <"$work/module.nir"; then
+  echo "[PASS] an object of a module written out"
+else
+  echo "[FAIL] an object of a module written out"
+  fail=1
+fi
+
+for refused in 'int f(int n, ...) { return n; }' \
+               'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
+               'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
+               'int g(int); long f(int n) { __attribute__((musttail)) return g(n); }' \
+               'int g(int); int f(int n) { __attribute__((musttail)) return g(n) + 1; }' \
+               'int g(int, ...); int f(int n) { __attribute__((musttail)) return g(n, n); }' \
+               'int g(int); int f(int n) { __attribute__((musttail)) g(n); return 0; }' \
+               'int g(int) __attribute__((musttail));' \
+               'typedef struct { long f[3]; } S; int g(S); int f(S s) { __attribute__((musttail)) return g(s); }' \
+               '__attribute__((constructor)) void f(void) {}'; do
+  echo "$refused" >"$work/refused.c"
+  if "$wcc" --target=native -c "$work/refused.c" -o "$work/refused.o" 2>/dev/null; then
+    echo "[FAIL] accepted: $refused"
+    fail=1
+  else
+    echo "[PASS] refused: $refused"
+  fi
+done
+exit $fail

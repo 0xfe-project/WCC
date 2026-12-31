@@ -1,18 +1,13 @@
 #include "wcc.h"
 
-// Input file
 static File *current_file;
 
-// A list of all input files.
 static File **input_files;
 
-// True if the current position is at the beginning of a line
 static bool at_bol;
 
-// True if the current position follows a space character
 static bool has_space;
 
-// Reports an error and exit.
 void error(char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -27,7 +22,6 @@ void error(char *fmt, ...) {
 //               ^ <error message here>
 static void verror_at(char *filename, char *input, int line_no,
                       char *loc, char *fmt, va_list ap) {
-  // Find a line containing `loc`.
   char *line = loc;
   while (input < line && line[-1] != '\n')
     line--;
@@ -36,14 +30,12 @@ static void verror_at(char *filename, char *input, int line_no,
   while (*end && *end != '\n')
     end++;
 
-  // Print out the line.
   int indent = fprintf(stderr, "%s:%d: ", filename, line_no);
   fprintf(stderr, "%.*s\n", (int)(end - line), line);
 
-  // Show the error message.
   int pos = display_width(line, loc - line) + indent;
 
-  fprintf(stderr, "%*s", pos, ""); // print pos spaces.
+  fprintf(stderr, "%*s", pos, "");
   fprintf(stderr, "^ ");
   vfprintf(stderr, fmt, ap);
   fprintf(stderr, "\n");
@@ -69,18 +61,30 @@ void error_tok(Token *tok, char *fmt, ...) {
 }
 
 void warn_tok(Token *tok, char *fmt, ...) {
+  if (opt_no_warnings)
+    return;
   va_list ap;
   va_start(ap, fmt);
   verror_at(tok->file->name, tok->file->contents, tok->line_no, tok->loc, fmt, ap);
   va_end(ap);
 }
 
-// Consumes the current token if it matches `op`.
-bool equal(Token *tok, char *op) {
-  return memcmp(tok->loc, op, tok->len) == 0 && op[tok->len] == '\0';
+void *zeroed(size_t size) {
+  enum { BLOCK = 1 << 20 };
+  static char *next, *end;
+  size = (size + 15) & ~(size_t)15;
+  if ((size_t)(end - next) < size) {
+    size_t block = size > BLOCK ? size : BLOCK;
+    next = calloc(1, block);
+    if (!next)
+      error("out of memory");
+    end = next + block;
+  }
+  void *p = next;
+  next += size;
+  return p;
 }
 
-// Ensure that the current token is `op`.
 Token *skip(Token *tok, char *op) {
   if (!equal(tok, op))
     error_tok(tok, "expected '%s'", op);
@@ -96,9 +100,8 @@ bool consume(Token **rest, Token *tok, char *str) {
   return false;
 }
 
-// Create a new token.
 static Token *new_token(TokenKind kind, char *start, char *end) {
-  Token *tok = calloc(1, sizeof(Token));
+  Token *tok = zeroed(sizeof(Token));
   tok->kind = kind;
   tok->loc = start;
   tok->len = end - start;
@@ -112,18 +115,31 @@ static Token *new_token(TokenKind kind, char *start, char *end) {
 }
 
 static bool startswith(char *p, char *q) {
-  return strncmp(p, q, strlen(q)) == 0;
+  for (; *q; p++, q++)
+    if (*p != *q)
+      return false;
+  return true;
+}
+
+static bool is_ascii_ident(char c) {
+  return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_';
 }
 
 // Read an identifier and returns the length of it.
 // If p does not point to a valid identifier, 0 is returned.
 static int read_ident(char *start) {
   char *p = start;
-  uint32_t c = decode_utf8(&p, p);
-  if (!is_ident1(c))
+  if (!(*p & 0x80) && *p != '$' && (!is_ascii_ident(*p) || isdigit((unsigned char)*p)))
+    return 0;
+  uint32_t c;
+  if (!is_ascii_ident(*p) && !is_ident1(decode_utf8(&p, p)))
     return 0;
 
   for (;;) {
+    while (is_ascii_ident(*p))
+      p++;
+    if (!(*p & 0x80) && *p != '$')
+      return p - start;
     char *q;
     c = decode_utf8(&q, p);
     if (!is_ident2(c))
@@ -140,7 +156,6 @@ static int from_hex(char c) {
   return c - 'A' + 10;
 }
 
-// Read a punctuator token from p and returns its length.
 static int read_punct(char *p) {
   static char *kw[] = {
     "<<=", ">>=", "...", "==", "!=", "<=", ">=", "->", "+=",
@@ -148,14 +163,20 @@ static int read_punct(char *p) {
     "||", "<<", ">>", "##",
   };
 
+  if (!ispunct(*p))
+    return 0;
+  if (!ispunct(p[1]))
+    return 1;
   for (int i = 0; i < (int)(sizeof(kw) / sizeof(*kw)); i++)
     if (startswith(p, kw[i]))
       return strlen(kw[i]);
-
-  return ispunct(*p) ? 1 : 0;
+  return 1;
 }
 
 static bool is_keyword(Token *tok) {
+  if (tok->kind != TK_IDENT)
+    return false;
+
   static HashMap map;
 
   if (map.capacity == 0) {
@@ -179,7 +200,6 @@ static bool is_keyword(Token *tok) {
 
 static int read_escaped_char(char **new_pos, char *p) {
   if ('0' <= *p && *p <= '7') {
-    // Read an octal number.
     int c = *p++ - '0';
     if ('0' <= *p && *p <= '7') {
       c = (c << 3) + (*p++ - '0');
@@ -191,7 +211,6 @@ static int read_escaped_char(char **new_pos, char *p) {
   }
 
   if (*p == 'x') {
-    // Read a hexadecimal number.
     p++;
     if (!isxdigit(*p))
       error_at(p, "invalid hex escape sequence");
@@ -230,7 +249,6 @@ static int read_escaped_char(char **new_pos, char *p) {
   }
 }
 
-// Find a closing double-quote.
 static char *string_literal_end(char *p) {
   char *start = p;
   for (; *p != '"'; p++) {
@@ -280,10 +298,8 @@ static Token *read_utf16_string_literal(char *start, char *quote) {
 
     uint32_t c = decode_utf8(&p, p);
     if (c < 0x10000) {
-      // Encode a code point in 2 bytes.
       buf[len++] = c;
     } else {
-      // Encode a code point in 4 bytes.
       c -= 0x10000;
       buf[len++] = 0xd800 + ((c >> 10) & 0x3ff);
       buf[len++] = 0xdc00 + (c & 0x3ff);
@@ -342,7 +358,6 @@ static Token *read_char_literal(char *start, char *quote, Type *ty) {
 static bool convert_pp_int(Token *tok) {
   char *p = tok->loc;
 
-  // Read a binary, octal, decimal or hexadecimal number.
   int base = 10;
   if (!strncasecmp(p, "0x", 2) && isxdigit(p[2])) {
     p += 2;
@@ -356,7 +371,6 @@ static bool convert_pp_int(Token *tok) {
 
   int64_t val = strtoul(p, &p, base);
 
-  // Read U, L or LL suffixes.
   bool l = false;
   bool ll = false;
   bool u = false;
@@ -384,7 +398,6 @@ static bool convert_pp_int(Token *tok) {
   if (p != tok->loc + tok->len)
     return false;
 
-  // Infer a type.
   Type *ty;
   uint64_t uval = (uint64_t)val;
   if (base == 10) {
@@ -505,7 +518,6 @@ Token *tokenize_string_literal(Token *tok, Type *basety) {
   return t;
 }
 
-// Tokenize a given string and returns new tokens.
 Token *tokenize(File *file) {
   current_file = file;
 
@@ -536,7 +548,6 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Skip newline.
     if (*p == '\n') {
       p++;
       at_bol = true;
@@ -544,7 +555,6 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Skip whitespace characters.
     if (isspace(*p)) {
       p++;
       has_space = true;
@@ -581,7 +591,6 @@ Token *tokenize(File *file) {
       }
     }
 
-    // Numeric literal
     if (isdigit(*p) || (*p == '.' && isdigit(p[1]))) {
       char *q = p++;
       for (;;) {
@@ -596,14 +605,12 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // String literal
     if (*p == '"') {
       cur = cur->next = read_string_literal(p, p);
       p += cur->len;
       continue;
     }
 
-    // UTF-8 string literal
     if (startswith(p, "u8\"")) {
       cur = cur->next = read_string_literal(p, p + 2);
       p += cur->len;
@@ -631,7 +638,6 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Character literal
     if (*p == '\'') {
       cur = cur->next = read_char_literal(p, p, ty_int);
       cur->val = (char)cur->val;
@@ -661,7 +667,6 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Identifier or keyword
     int ident_len = read_ident(p);
     if (ident_len) {
       cur = cur->next = new_token(TK_IDENT, p, p + ident_len);
@@ -669,7 +674,6 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Punctuators
     int punct_len = read_punct(p);
     if (punct_len) {
       cur = cur->next = new_token(TK_PUNCT, p, p + punct_len);
@@ -685,7 +689,6 @@ Token *tokenize(File *file) {
   return head.next;
 }
 
-// Returns the contents of a given file.
 static char *read_file(char *path) {
   FILE *fp;
 
@@ -704,7 +707,6 @@ static char *read_file(char *path) {
   if (!buf)
     error("out of memory");
 
-  // Read the entire file.
   for (;;) {
     if (buflen + 4096 + 2 > cap) {
       cap = (cap * 2 > buflen + 4096 + 2) ? cap * 2 : buflen + 4096 + 2;

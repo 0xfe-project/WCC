@@ -67,7 +67,6 @@ char *format(char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // tokenize.c
 //
 
-// Token
 typedef enum {
   TK_IDENT,   // Identifiers
   TK_PUNCT,   // Punctuators
@@ -88,24 +87,23 @@ typedef struct {
   int line_delta;
 } File;
 
-// Token type
 typedef struct Token Token;
 struct Token {
-  TokenKind kind;   // Token kind
-  Token *next;      // Next token
+  TokenKind kind;
+  Token *next;
   int64_t val;      // If kind is TK_NUM, its value
   long double fval; // If kind is TK_NUM, its value
-  char *loc;        // Token location
-  int len;          // Token length
+  char *loc;
+  int len;
   Type *ty;         // Used if TK_NUM or TK_STR
   char *str;        // String literal contents including terminating '\0'
 
-  File *file;       // Source location
-  char *filename;   // Filename
-  int line_no;      // Line number
-  int line_delta;   // Line number
-  bool at_bol;      // True if this token is at beginning of line
-  bool has_space;   // True if this token follows a space character
+  File *file;
+  char *filename;
+  int line_no;
+  int line_delta;
+  bool at_bol;
+  bool has_space;
   Hideset *hideset; // For macro expansion
   Token *origin;    // If this is expanded from a macro, the original token
 };
@@ -114,7 +112,10 @@ noreturn void error(char *fmt, ...) __attribute__((format(printf, 1, 2)));
 noreturn void error_at(char *loc, char *fmt, ...) __attribute__((format(printf, 2, 3)));
 noreturn void error_tok(Token *tok, char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void warn_tok(Token *tok, char *fmt, ...) __attribute__((format(printf, 2, 3)));
-bool equal(Token *tok, char *op);
+void *zeroed(size_t size);
+static inline bool equal(Token *tok, const char *op) {
+  return tok->loc[0] == op[0] && !strncmp(tok->loc, op, tok->len) && op[tok->len] == '\0';
+}
 Token *skip(Token *tok, char *op);
 bool consume(Token **rest, Token *tok, char *str);
 void convert_pp_tokens(Token *tok);
@@ -147,18 +148,28 @@ Token *preprocess(Token *tok);
 // parse.c
 //
 
-// Variable or function
 typedef struct Obj Obj;
+// The locals of a block. Blocks beside each other never hold their variables
+// at the same time, so they take the same bytes of the frame.
+typedef struct FrameRegion FrameRegion;
+struct FrameRegion {
+  FrameRegion *next;
+  FrameRegion *parent;
+  bool joins_parent;
+  int size;
+  int top;
+};
+
 struct Obj {
   Obj *next;
-  char *name;    // Variable name
-  Type *ty;      // Type
+  char *name;
+  Type *ty;
   Token *tok;    // representative token
-  bool is_local; // local or global/function
-  int align;     // alignment
+  bool is_local;
+  int align;
 
-  // Local variable
   int offset;
+  FrameRegion *region;
   // Set when this variable has to keep a place in the frame instead of living in
   // a wasm local -- which is a register. Three reasons put it there: its address
   // is taken anywhere in the function (whatever took it keeps pointing at that
@@ -176,7 +187,6 @@ struct Obj {
   // register; the alternative is a stack pointer that never comes back.
   bool uses_alloca;
 
-  // Global variable or function
   bool is_function;
   bool is_definition;
 
@@ -210,7 +220,6 @@ struct Obj {
   bool is_alloca_builtin;
   bool is_static;
 
-  // Global variable
   bool is_tentative;
   bool is_tls;
   bool is_gpu_shared;
@@ -222,11 +231,14 @@ struct Obj {
   // Internal section binding name for -fdata-sections (e.g. "__wcc_d_42").
   char *data_bind_name;
 
-  // Function
   bool is_inline;
+  bool is_noinline;
+  bool is_externally_defined;
+  bool has_internal_linkage;
   Obj *params;
   Node *body;
   Obj *locals;
+  FrameRegion *regions;
   Obj *va_area;
   // Where a variadic function keeps the argument buffer pointer the caller
   // passed as its last parameter. See include/stdarg.h.
@@ -237,7 +249,9 @@ struct Obj {
   // Static inline function
   bool is_live;
   bool is_root;
+  bool is_used;
   StringArray refs;
+  Obj *same_name;
 };
 
 // Global variable can be initialized either by a constant expression
@@ -257,7 +271,6 @@ struct Relocation {
   Obj *owner;
 };
 
-// AST node
 typedef enum {
   ND_NULL_EXPR, // Do nothing
   ND_ADD,       // +
@@ -316,7 +329,7 @@ typedef enum {
   ND_MEMSET,    // __builtin_memset
   ND_ATOMIC_CAS,      // __sync_val_compare_and_swap: yields the old value
   ND_ATOMIC_CAS_BOOL, // __sync_bool_compare_and_swap: yields 0 or 1
-  ND_ATOMIC_RMW,      // __sync_fetch_and_*, __sync_lock_release
+  ND_ATOMIC_RMW,      // __atomic_fetch_*, __atomic_*_fetch, __atomic_exchange_n
   ND_ATOMIC_WAIT,     // __builtin_wasm_memory_atomic_wait32/64
   ND_ATOMIC_NOTIFY,   // __builtin_wasm_memory_atomic_notify
   ND_ATOMIC_FENCE,    // __sync_synchronize
@@ -330,6 +343,9 @@ typedef enum {
   ND_TLS,             // __builtin_wasm_tls_base, _size, _align
   ND_GPU_BUILTIN,     // __builtin_njvm_{global,local,group,num_groups,subgroup}_*
   ND_GPU_BARRIER,     // __builtin_njvm_{workgroup,subgroup,memory}_barrier
+  ND_ATOMIC_LOAD,     // __atomic_load_n
+  ND_ATOMIC_STORE,    // __atomic_store_n
+  ND_BSWAP,           // __builtin_bswap16, bswap32, bswap64
 } NodeKind;
 
 // Which of the three thread-local-storage intrinsics a ND_TLS node is.
@@ -358,80 +374,69 @@ enum {
 // Which operation a ND_OVERFLOW node performs. It writes its result through a
 // pointer and yields 1 when the mathematical result did not fit.
 enum {
-  OVF_ADD = 1,
+  OVF_ADD,
   OVF_SUB,
   OVF_MUL,
 };
 
-// AST node type
 struct Node {
-  NodeKind kind; // Node kind
-  Node *next;    // Next node
+  NodeKind kind;
+  Node *next;
   Type *ty;      // Type, e.g. int or pointer to int
   Token *tok;    // Representative token
 
-  Node *lhs;     // Left-hand side
-  Node *rhs;     // Right-hand side
+  Node *lhs;
+  Node *rhs;
 
-  // "if" or "for" statement
   Node *cond;
   Node *then;
   Node *els;
   Node *init;
   Node *inc;
 
-  // "break" and "continue" labels
   char *brk_label;
   char *cont_label;
 
-  // Block or statement expression
   Node *body;
 
-  // Struct member access
   Member *member;
 
-  // Function call
   Type *func_ty;
   Node *args;
   bool pass_by_stack;
   Obj *ret_buffer;
+  bool is_tail_call;
   // A variadic call marshals its "..." arguments into this local buffer and
   // passes its address as one more argument. NULL when the call passes nothing
   // through "...". See parse.c:funcall and codegen.c:gen_call.
   Obj *va_buf;
 
-  // Goto or labeled statement, or labels-as-values
   char *label;
   char *unique_label;
   Node *goto_next;
 
-  // Switch
   Node *case_next;
   Node *default_case;
 
-  // Case
-  long begin;
-  long end;
+  int64_t begin;
+  int64_t end;
 
-  // "asm" string literal
   char *asm_str;
 
   // Atomic compare-and-swap
   // ND_ATOMIC_RMW: which read-modify-write ("Add", "Sub", "And", "Or", "Xor",
-  // "Xchg", "Store"). The GNU builtins differ only in this name.
+  // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
+  bool yields_new;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;
 
-  // Atomic op= operators
   Obj *atomic_addr;
   Node *atomic_expr;
 
-  // Variable
   Obj *var;
 
-  // Numeric literal
   int64_t val;
   long double fval;
 
@@ -477,9 +482,9 @@ typedef enum {
 struct Type {
   TypeKind kind;
   int size;           // sizeof() value
-  int align;          // alignment
-  bool is_unsigned;   // unsigned or signed
-  bool is_atomic;     // true if _Atomic
+  int align;
+  bool is_unsigned;
+  bool is_atomic;
   Type *origin;       // for type compatibility check
 
   // Pointer-to or array-of type. We intentionally use the same member
@@ -492,30 +497,24 @@ struct Type {
   // the C spec.
   Type *base;
 
-  // Declaration
   Token *name;
   Token *name_pos;
 
-  // Array
   int array_len;
 
-  // Variable-length array
-  Node *vla_len; // # of elements
+  Node *vla_len;
   Obj *vla_size; // sizeof() value
 
-  // Struct
   Member *members;
   bool is_flexible;
   bool is_packed;
 
-  // Function type
   Type *return_ty;
   Type *params;
   bool is_variadic;
   Type *next;
 };
 
-// Struct member
 struct Member {
   Member *next;
   Type *ty;
@@ -525,7 +524,6 @@ struct Member {
   int align;
   int offset;
 
-  // Bitfield
   bool is_bitfield;
   int bit_offset;
   int bit_width;
@@ -565,6 +563,7 @@ Type *array_of(Type *base, int size);
 Type *vla_of(Type *base, Node *expr);
 Type *enum_type(void);
 Type *struct_type(void);
+Node *promote_integer(Node *node);
 void add_type(Node *node);
 
 //
@@ -607,6 +606,8 @@ typedef struct {
 
 void *hashmap_get(HashMap *map, char *key);
 void *hashmap_get2(HashMap *map, char *key, int keylen);
+void *hashmap_get_hashed(HashMap *map, char *key, int keylen, uint64_t hash);
+uint64_t hashmap_hash(char *key, int keylen);
 void hashmap_put(HashMap *map, char *key, void *val);
 void hashmap_put2(HashMap *map, char *key, int keylen, void *val);
 void hashmap_delete(HashMap *map, char *key);
@@ -666,6 +667,7 @@ extern StringArray deps;
 extern StringArray unit_deps;
 void dep_begin_unit(void);
 void record_dep(char *path);
+extern bool opt_no_warnings;
 extern bool opt_fpic;
 extern bool opt_data_sections;
 extern bool opt_fcommon;

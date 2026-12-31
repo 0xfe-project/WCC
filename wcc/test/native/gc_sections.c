@@ -12,6 +12,8 @@ int live_helper_fn(int x) {
   return x + live_data;
 }
 
+int (*volatile live)(int) = live_helper_fn;
+
 int main(void) {
-  return live_helper_fn(0) == 42 ? 0 : 1;
+  return live(0) == 42 ? 0 : 1;
 }

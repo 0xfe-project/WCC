@@ -18,8 +18,6 @@
 
 #include "wcc.h"
 
-// Scope for local variables, global variables, typedefs
-// or enum constants
 typedef struct {
   Obj *var;
   Type *type_def;
@@ -27,7 +25,6 @@ typedef struct {
   int enum_val;
 } VarScope;
 
-// Represents a block scope.
 typedef struct Scope Scope;
 struct Scope {
   Scope *next;
@@ -38,7 +35,6 @@ struct Scope {
   HashMap tags;
 };
 
-// Variable attributes such as typedef or extern.
 typedef struct {
   bool is_typedef;
   bool is_static;
@@ -54,6 +50,10 @@ typedef struct {
   // The name this declaration is another name for (GCC's alias attribute).
   char *alias_target;
   bool is_used;
+  bool is_weak;
+  bool is_noinline;
+  bool is_musttail;
+  bool is_statement;
   bool is_gpu_kernel;
   uint32_t gpu_wg_size[3];
   bool is_gpu_shared;
@@ -90,7 +90,6 @@ struct Initializer {
   bool has_list;
 };
 
-// For local variable initializer.
 typedef struct InitDesg InitDesg;
 struct InitDesg {
   InitDesg *next;
@@ -99,11 +98,8 @@ struct InitDesg {
   Obj *var;
 };
 
-// All local variable instances created during parsing are
-// accumulated to this list.
 static Obj *locals;
 
-// Likewise, global variables are accumulated to this list.
 static Obj *globals;
 
 static Scope *scope = &(Scope){};
@@ -111,7 +107,6 @@ static Scope *scope = &(Scope){};
 // The translation unit being parsed, and the number the next Obj gets.
 static int cur_tu;
 
-// Points to the function object the parser is currently parsing.
 static Obj *current_fn;
 
 // Set by eval2 when the constant it evaluated names a computed-goto label:
@@ -119,16 +114,12 @@ static Obj *current_fn;
 // only the lowering pass can say which number (see DataLabelFixup).
 static bool eval_gave_label;
 
-// Lists of all goto statements and labels in the curent function.
 static Node *gotos;
 static Node *labels;
 
-// Current "goto" and "continue" jump targets.
 static char *brk_label;
 static char *cont_label;
 
-// Points to a node representing a switch if we are parsing
-// a switch statement. Otherwise, NULL.
 static Node *current_switch;
 
 static Obj *builtin_alloca;
@@ -158,6 +149,7 @@ static Node *expr_stmt(Token **rest, Token *tok);
 static Node *expr(Token **rest, Token *tok);
 static int64_t eval(Node *node);
 static int64_t eval2(Node *node, char ***label);
+static int64_t wrap_to_type(uint64_t val, Type *ty);
 static int64_t eval_rval(Node *node, char ***label);
 static bool is_const_expr(Node *node);
 static Node *assign(Token **rest, Token *tok);
@@ -192,8 +184,49 @@ static int align_down(int n, int align) {
   return align_to(n - align + 1, align);
 }
 
+static FrameRegion outside_functions;
+static FrameRegion *region = &outside_functions;
+static FrameRegion **next_region = &outside_functions.next;
+
+static void enter_region(void) {
+  if (!native_link)
+    return;
+  FrameRegion *r = zeroed(sizeof(FrameRegion));
+  r->parent = region;
+  *next_region = r;
+  next_region = &r->next;
+  region = r;
+}
+
+static void leave_region(bool joins_parent) {
+  if (!native_link)
+    return;
+  region->joins_parent = joins_parent;
+  region = region->parent;
+}
+
+// The value of a statement expression is read after its block has ended, so one
+// that is a place keeps its block's variables with the block around it.
+static bool value_is_a_place(Node *body) {
+  while (body && body->next)
+    body = body->next;
+  if (!body || body->kind != ND_EXPR_STMT)
+    return false;
+  add_type(body->lhs);
+  switch (body->lhs->ty->kind) {
+  case TY_STRUCT:
+  case TY_UNION:
+  case TY_ARRAY:
+  case TY_VLA:
+  case TY_INT128:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static void enter_scope(void) {
-  Scope *sc = calloc(1, sizeof(Scope));
+  Scope *sc = zeroed(sizeof(Scope));
   sc->next = scope;
   scope = sc;
 }
@@ -202,10 +235,10 @@ static void leave_scope(void) {
   scope = scope->next;
 }
 
-// Find a variable by name.
 static VarScope *find_var(Token *tok) {
+  uint64_t hash = hashmap_hash(tok->loc, tok->len);
   for (Scope *sc = scope; sc; sc = sc->next) {
-    VarScope *sc2 = hashmap_get2(&sc->vars, tok->loc, tok->len);
+    VarScope *sc2 = hashmap_get_hashed(&sc->vars, tok->loc, tok->len, hash);
     if (sc2)
       return sc2;
   }
@@ -222,7 +255,7 @@ static Type *find_tag(Token *tok) {
 }
 
 static Node *new_node(NodeKind kind, Token *tok) {
-  Node *node = calloc(1, sizeof(Node));
+  Node *node = zeroed(sizeof(Node));
   node->kind = kind;
   node->tok = tok;
   return node;
@@ -257,6 +290,8 @@ static Node *new_ulong(long val, Token *tok) {
 static Node *new_var_node(Obj *var, Token *tok) {
   Node *node = new_node(ND_VAR, tok);
   node->var = var;
+  if (current_fn && !var->is_local)
+    strarray_push(&current_fn->refs, var->name);
   return node;
 }
 
@@ -269,7 +304,7 @@ static Node *new_vla_ptr(Obj *var, Token *tok) {
 Node *new_cast(Node *expr, Type *ty) {
   add_type(expr);
 
-  Node *node = calloc(1, sizeof(Node));
+  Node *node = zeroed(sizeof(Node));
   node->kind = ND_CAST;
   node->tok = expr->tok;
   node->lhs = expr;
@@ -278,7 +313,7 @@ Node *new_cast(Node *expr, Type *ty) {
 }
 
 static VarScope *push_scope(char *name) {
-  VarScope *sc = calloc(1, sizeof(VarScope));
+  VarScope *sc = zeroed(sizeof(VarScope));
   hashmap_put(&scope->vars, name, sc);
   return sc;
 }
@@ -300,7 +335,6 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
   }
 
   if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
-    // Count the number of struct members.
     int len = 0;
     for (Member *mem = ty->members; mem; mem = mem->next)
       len++;
@@ -324,7 +358,7 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
 }
 
 static Obj *new_var(char *name, Type *ty) {
-  Obj *var = calloc(1, sizeof(Obj));
+  Obj *var = zeroed(sizeof(Obj));
   var->name = name;
   var->ty = ty;
   var->align = ty->align;
@@ -336,6 +370,7 @@ static Obj *new_var(char *name, Type *ty) {
 static Obj *new_lvar(char *name, Type *ty) {
   Obj *var = new_var(name, ty);
   var->is_local = true;
+  var->region = region;
   var->next = locals;
   locals = var;
   return var;
@@ -433,7 +468,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   // as in "extern hidden FILE *volatile ..." where hidden is
   // __attribute__((__visibility__("hidden"))).
   while (is_typename(tok) || equal(tok, "__attribute__")) {
-    // Handle storage class specifiers.
     if (equal(tok, "typedef") || equal(tok, "static") || equal(tok, "extern") ||
         equal(tok, "inline") || equal(tok, "_Thread_local") || equal(tok, "__thread")) {
       if (!attr)
@@ -506,7 +540,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    // Handle user-defined types.
     Type *ty2 = find_typedef(tok);
     if (equal(tok, "struct") || equal(tok, "union") || equal(tok, "enum") ||
         is_typeof_kw(tok) || ty2) {
@@ -530,7 +563,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    // Handle built-in types.
     if (equal(tok, "void"))
       counter += VOID;
     else if (equal(tok, "_Bool"))
@@ -815,7 +847,6 @@ static bool consume_end(Token **rest, Token *tok) {
 static Type *enum_specifier(Token **rest, Token *tok) {
   Type *ty = enum_type();
 
-  // Read a struct tag.
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
@@ -834,7 +865,6 @@ static Type *enum_specifier(Token **rest, Token *tok) {
 
   tok = skip(tok, "{");
 
-  // Read an enum-list.
   int i = 0;
   int val = 0;
   while (!consume_end(rest, tok)) {
@@ -1074,7 +1104,6 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
     error_tok(tok, "expected a field designator");
 
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    // Anonymous struct member
     if (mem->ty->kind == TY_STRUCT && !mem->name) {
       if (get_struct_member(mem->ty, tok)) {
         *rest = start;
@@ -1083,7 +1112,6 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
       continue;
     }
 
-    // Regular struct member
     if (mem->name->len == tok->len && !strncmp(mem->name->loc, tok->loc, tok->len)) {
       *rest = tok->next;
       return mem;
@@ -1400,7 +1428,7 @@ static Type *copy_struct_type(Type *ty) {
   Member head = {};
   Member *cur = &head;
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    Member *m = calloc(1, sizeof(Member));
+    Member *m = zeroed(sizeof(Member));
     *m = *mem;
     cur = cur->next = m;
   }
@@ -1585,12 +1613,12 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
       if (mem->is_bitfield) {
         Node *expr = init->children[mem->idx]->expr;
         if (!expr)
-          break;
+          continue;
 
         char *loc = buf + offset + mem->offset;
         uint64_t oldval = read_buf(loc, mem->ty->size);
-        uint64_t newval = eval(expr);
-        uint64_t mask = (1L << mem->bit_width) - 1;
+        uint64_t newval = eval(new_cast(expr, mem->ty));
+        uint64_t mask = mem->bit_width == 64 ? ~0ull : (1ull << mem->bit_width) - 1;
         uint64_t combined = oldval | ((newval & mask) << mem->bit_offset);
         write_buf(loc, combined, mem->ty->size);
       } else {
@@ -1616,19 +1644,23 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
     return cur;
   }
 
-  if (ty->kind == TY_DOUBLE) {
+  if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
     *(double *)(buf + offset) = eval_double(init->expr);
     return cur;
   }
 
   char **label = NULL;
   eval_gave_label = false;
-  uint64_t val = eval2(init->expr, &label);
+  Node *expr = is_integer(ty) ? new_cast(init->expr, ty) : init->expr;
+  uint64_t val = eval2(expr, &label);
 
   if (!label) {
     write_buf(buf + offset, val, ty->size);
     return cur;
   }
+
+  if (ty->size != target.ptr_size)
+    error_tok(expr->tok, "an address does not fit in an initializer of %d bytes", ty->size);
 
   Relocation *rel = calloc(1, sizeof(Relocation));
   rel->offset = offset;
@@ -1658,7 +1690,7 @@ static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
 // __builtin_va_list's members are named by the compiler rather than by any source
 // file, so they need tokens that point at a string nobody can free.
 static Token *synth_ident(char *name) {
-  Token *tok = calloc(1, sizeof(Token));
+  Token *tok = zeroed(sizeof(Token));
   tok->kind = TK_IDENT;
   tok->loc = name;
   tok->len = strlen(name);
@@ -1716,7 +1748,7 @@ static Type *builtin_va_list_type(void) {
   Member *cur = &head;
 
   for (int i = 0; i < nfields; i++) {
-    Member *mem = calloc(1, sizeof(Member));
+    Member *mem = zeroed(sizeof(Member));
     if (!mem)
       error("out of memory");
     mem->name = synth_ident(fields[i].name);
@@ -1742,6 +1774,9 @@ static Type *builtin_va_list_type(void) {
 }
 
 static bool is_typename(Token *tok) {
+  if (tok->kind != TK_IDENT && tok->kind != TK_KEYWORD)
+    return false;
+
   static HashMap map;
 
   if (map.capacity == 0) {
@@ -1762,19 +1797,112 @@ static bool is_typename(Token *tok) {
   return hashmap_get2(&map, tok->loc, tok->len) || find_typedef(tok);
 }
 
-// asm-stmt = "asm" ("volatile" | "inline")* "(" string-literal ")"
+static bool is_asm(Token *tok) {
+  return equal(tok, "asm") || equal(tok, "__asm__") || equal(tok, "__asm");
+}
+
+static Token *asm_string(char **text, Token *tok) {
+  if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
+    error_tok(tok, "expected string literal");
+  *text = tok->str;
+  return tok->next;
+}
+
+static Node *opaque_operand(char *constraint, Node *operand, Token *tok) {
+  bool is_output = *constraint == '+';
+  if (*constraint == '=' || isdigit((unsigned char)*constraint))
+    error_tok(tok, "unsupported constraint for an empty asm: \"%s\"", constraint);
+
+  add_type(operand);
+  if ((!is_numeric(operand->ty) && operand->ty->kind != TY_PTR) || operand->ty->size > 8)
+    error_tok(tok, "unsupported operand type for an empty asm");
+
+  Obj *slot = new_lvar("", operand->ty);
+  Node *hide = new_unary(ND_ATOMIC_STORE, new_unary(ND_ADDR, new_var_node(slot, tok), tok), tok);
+  hide->rhs = operand;
+  if (!is_output)
+    return hide;
+
+  Node *reveal = new_unary(ND_ATOMIC_LOAD, new_unary(ND_ADDR, new_var_node(slot, tok), tok), tok);
+  return new_binary(ND_COMMA, hide, new_binary(ND_ASSIGN, operand, reveal, tok), tok);
+}
+
+static Node *asm_operands(Token **rest, Token *tok, Node *barrier) {
+  while (equal(tok, "[") || tok->kind == TK_STR) {
+    if (consume(&tok, tok, "["))
+      tok = skip(tok->next, "]");
+    char *constraint;
+    Token *start = tok;
+    tok = asm_string(&constraint, tok);
+    tok = skip(tok, "(");
+    Node *operand = expr(&tok, tok);
+    tok = skip(tok, ")");
+    if (barrier)
+      barrier = new_binary(ND_COMMA, barrier, opaque_operand(constraint, operand, start), start);
+    if (!consume(&tok, tok, ","))
+      break;
+  }
+  *rest = tok;
+  return barrier;
+}
+
+// asm-stmt = ("asm" | "__asm__" | "__asm") qualifier* "(" string (":" operands (":" operands (":" clobbers)?)?)? ")"
 static Node *asm_stmt(Token **rest, Token *tok) {
-  Node *node = new_node(ND_ASM, tok);
+  Token *start = tok;
   tok = tok->next;
 
-  while (equal(tok, "volatile") || equal(tok, "inline"))
+  while (equal(tok, "volatile") || equal(tok, "__volatile__") || equal(tok, "inline"))
     tok = tok->next;
 
   tok = skip(tok, "(");
-  if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
-    error_tok(tok, "expected string literal");
-  node->asm_str = tok->str;
-  *rest = skip(tok->next, ")");
+  char *template;
+  tok = asm_string(&template, tok);
+
+  Node *unhidden = *template ? NULL : new_node(ND_NULL_EXPR, start);
+  Node *barrier = unhidden;
+  if (consume(&tok, tok, ":"))
+    barrier = asm_operands(&tok, tok, barrier);
+  if (consume(&tok, tok, ":"))
+    barrier = asm_operands(&tok, tok, barrier);
+  if (consume(&tok, tok, ":")) {
+    char *clobber;
+    do
+      tok = asm_string(&clobber, tok);
+    while (consume(&tok, tok, ","));
+  }
+  *rest = skip(tok, ")");
+
+  if (barrier) {
+    if (barrier == unhidden)
+      barrier = new_node(ND_ATOMIC_FENCE, start);
+    Node *node = new_unary(ND_EXPR_STMT, barrier, start);
+    *rest = skip(*rest, ";");
+    return node;
+  }
+  Node *node = new_node(ND_ASM, start);
+  node->asm_str = template;
+  return node;
+}
+
+
+static Node *tail_return(Token **rest, Token *tok) {
+  if (!equal(tok, "return"))
+    error_tok(tok, "musttail is allowed only before return");
+  Node *node = new_node(ND_RETURN, tok);
+  Node *call = expr(&tok, tok->next);
+  *rest = skip(tok, ";");
+
+  add_type(call);
+  if (call->kind != ND_FUNCALL)
+    error_tok(call->tok, "musttail needs a call");
+  if (call->lhs->kind == ND_VAR && call->lhs->var->is_alloca_builtin)
+    error_tok(call->tok, "alloca is not a tail call");
+  if (call->func_ty->is_variadic || current_fn->ty->is_variadic)
+    error_tok(call->tok, "a tail call to or from a variadic function is unsupported");
+  if (!is_compatible(call->func_ty->return_ty, current_fn->ty->return_ty))
+    error_tok(call->tok, "a tail call must return the type its caller returns");
+  call->is_tail_call = true;
+  node->lhs = call;
   return node;
 }
 
@@ -1827,6 +1955,9 @@ static Node *stmt(Token **rest, Token *tok) {
     Node *node = new_node(ND_SWITCH, tok);
     tok = skip(tok->next, "(");
     node->cond = expr(&tok, tok);
+    add_type(node->cond);
+    if (is_integer(node->cond->ty))
+      node->cond = promote_integer(node->cond);
     tok = skip(tok, ")");
 
     Node *sw = current_switch;
@@ -1847,13 +1978,14 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray case");
 
     Node *node = new_node(ND_CASE, tok);
-    int begin = const_expr(&tok, tok->next);
-    int end;
+    Type *controlling = current_switch->cond->ty;
+    int64_t begin = wrap_to_type(const_expr(&tok, tok->next), controlling);
+    int64_t end;
 
     if (equal(tok, "...")) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      end = const_expr(&tok, tok->next);
-      if (end < begin)
+      end = wrap_to_type(const_expr(&tok, tok->next), controlling);
+      if (controlling->is_unsigned ? (uint64_t)end < (uint64_t)begin : end < begin)
         error_tok(tok, "empty case range specified");
     } else {
       end = begin;
@@ -1954,8 +2086,14 @@ static Node *stmt(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "asm"))
+  if (is_asm(tok))
     return asm_stmt(rest, tok);
+
+  if (equal(tok, "__attribute__")) {
+    VarAttr attr = {.is_statement = true};
+    tok = attribute_list(tok, NULL, &attr);
+    return attr.is_musttail ? tail_return(rest, tok) : stmt(rest, tok);
+  }
 
   if (equal(tok, "goto")) {
     if (equal(tok->next, "*")) {
@@ -2002,8 +2140,12 @@ static Node *stmt(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "{"))
-    return compound_stmt(rest, tok->next);
+  if (equal(tok, "{")) {
+    enter_region();
+    Node *node = compound_stmt(rest, tok->next);
+    leave_region(false);
+    return node;
+  }
 
   return expr_stmt(rest, tok);
 }
@@ -2099,29 +2241,101 @@ static int64_t eval(Node *node) {
 // is a pointer to a global variable and n is a postiive/negative
 // number. The latter form is accepted only as an initialization
 // expression for a global variable.
+static int64_t wrap_to_type(uint64_t val, Type *ty) {
+  if (ty->kind == TY_BOOL)
+    return val != 0;
+  switch (ty->size) {
+  case 1: return ty->is_unsigned ? (int64_t)(uint8_t)val : (int64_t)(int8_t)val;
+  case 2: return ty->is_unsigned ? (int64_t)(uint16_t)val : (int64_t)(int16_t)val;
+  case 4: return ty->is_unsigned ? (int64_t)(uint32_t)val : (int64_t)(int32_t)val;
+  }
+  return (int64_t)val;
+}
+
+static bool eval_truth(Node *node) {
+  add_type(node);
+  return is_flonum(node->ty) ? eval_double(node) != 0 : eval(node) != 0;
+}
+
+static bool eval_comparison(Node *node) {
+  if (is_flonum(node->lhs->ty)) {
+    double lhs = eval_double(node->lhs);
+    double rhs = eval_double(node->rhs);
+    switch (node->kind) {
+    case ND_EQ: return lhs == rhs;
+    case ND_NE: return lhs != rhs;
+    case ND_LT: return lhs < rhs;
+    default: return lhs <= rhs;
+    }
+  }
+  int64_t lhs = eval(node->lhs);
+  int64_t rhs = eval(node->rhs);
+  bool is_unsigned = node->lhs->ty->is_unsigned;
+  switch (node->kind) {
+  case ND_EQ: return lhs == rhs;
+  case ND_NE: return lhs != rhs;
+  case ND_LT: return is_unsigned ? (uint64_t)lhs < (uint64_t)rhs : lhs < rhs;
+  default: return is_unsigned ? (uint64_t)lhs <= (uint64_t)rhs : lhs <= rhs;
+  }
+}
+
+static int64_t eval_division(Node *node) {
+  int64_t lhs = eval(node->lhs);
+  int64_t rhs = eval(node->rhs);
+  if (rhs == 0)
+    error_tok(node->tok, "division by zero in a constant expression");
+  if (node->ty->is_unsigned)
+    return node->kind == ND_DIV ? (int64_t)((uint64_t)lhs / (uint64_t)rhs)
+                                : (int64_t)((uint64_t)lhs % (uint64_t)rhs);
+  if (rhs == -1)
+    return node->kind == ND_DIV ? wrap_to_type(-(uint64_t)lhs, node->ty) : 0;
+  return node->kind == ND_DIV ? lhs / rhs : lhs % rhs;
+}
+
+static int64_t eval_shift(Node *node) {
+  int64_t lhs = eval(node->lhs);
+  int64_t count = eval(node->rhs);
+  if (count < 0 || count >= node->ty->size * 8)
+    error_tok(node->tok, "a constant shift past the width of its type");
+  if (node->kind == ND_SHL)
+    return wrap_to_type((uint64_t)lhs << count, node->ty);
+  return node->ty->is_unsigned ? (int64_t)((uint64_t)lhs >> count) : lhs >> count;
+}
+
+static int64_t eval_cast(Node *node, char ***label) {
+  if (is_flonum(node->lhs->ty)) {
+    double val = eval_double(node->lhs);
+    if (node->ty->kind == TY_BOOL)
+      return val != 0;
+    if (node->ty->is_unsigned && node->ty->size == 8 && val >= 9223372036854775808.0)
+      return (int64_t)(uint64_t)val;
+    return wrap_to_type((uint64_t)(int64_t)val, node->ty);
+  }
+  int64_t val = eval2(node->lhs, label);
+  return is_integer(node->ty) ? wrap_to_type((uint64_t)val, node->ty) : val;
+}
+
 static int64_t eval2(Node *node, char ***label) {
   add_type(node);
 
   if (is_flonum(node->ty))
     return eval_double(node);
 
+  if (node->ty->kind == TY_INT128 && node->kind != ND_CAST && node->kind != ND_NUM)
+    error_tok(node->tok, "constant arithmetic on 128-bit integers is not supported");
+
   switch (node->kind) {
   case ND_ADD:
-    return eval2(node->lhs, label) + eval(node->rhs);
+    return wrap_to_type((uint64_t)eval2(node->lhs, label) + (uint64_t)eval(node->rhs), node->ty);
   case ND_SUB:
-    return eval2(node->lhs, label) - eval(node->rhs);
+    return wrap_to_type((uint64_t)eval2(node->lhs, label) - (uint64_t)eval(node->rhs), node->ty);
   case ND_MUL:
-    return eval(node->lhs) * eval(node->rhs);
+    return wrap_to_type((uint64_t)eval(node->lhs) * (uint64_t)eval(node->rhs), node->ty);
   case ND_DIV:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) / eval(node->rhs);
-    return eval(node->lhs) / eval(node->rhs);
-  case ND_NEG:
-    return -eval(node->lhs);
   case ND_MOD:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) % eval(node->rhs);
-    return eval(node->lhs) % eval(node->rhs);
+    return eval_division(node);
+  case ND_NEG:
+    return wrap_to_type(-(uint64_t)eval(node->lhs), node->ty);
   case ND_BITAND:
     return eval(node->lhs) & eval(node->rhs);
   case ND_BITOR:
@@ -2129,46 +2343,27 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_BITXOR:
     return eval(node->lhs) ^ eval(node->rhs);
   case ND_SHL:
-    return eval(node->lhs) << eval(node->rhs);
   case ND_SHR:
-    if (node->ty->is_unsigned && node->ty->size == 8)
-      return (uint64_t)eval(node->lhs) >> eval(node->rhs);
-    return eval(node->lhs) >> eval(node->rhs);
+    return eval_shift(node);
   case ND_EQ:
-    return eval(node->lhs) == eval(node->rhs);
   case ND_NE:
-    return eval(node->lhs) != eval(node->rhs);
   case ND_LT:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) < eval(node->rhs);
-    return eval(node->lhs) < eval(node->rhs);
   case ND_LE:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) <= eval(node->rhs);
-    return eval(node->lhs) <= eval(node->rhs);
+    return eval_comparison(node);
   case ND_COND:
-    return eval(node->cond) ? eval2(node->then, label) : eval2(node->els, label);
+    return eval_truth(node->cond) ? eval2(node->then, label) : eval2(node->els, label);
   case ND_COMMA:
     return eval2(node->rhs, label);
   case ND_NOT:
-    return !eval(node->lhs);
+    return !eval_truth(node->lhs);
   case ND_BITNOT:
-    return ~eval(node->lhs);
+    return wrap_to_type(~(uint64_t)eval(node->lhs), node->ty);
   case ND_LOGAND:
-    return eval(node->lhs) && eval(node->rhs);
+    return eval_truth(node->lhs) && eval_truth(node->rhs);
   case ND_LOGOR:
-    return eval(node->lhs) || eval(node->rhs);
-  case ND_CAST: {
-    int64_t val = eval2(node->lhs, label);
-    if (is_integer(node->ty)) {
-      switch (node->ty->size) {
-      case 1: return node->ty->is_unsigned ? (uint8_t)val : (int8_t)val;
-      case 2: return node->ty->is_unsigned ? (uint16_t)val : (int16_t)val;
-      case 4: return node->ty->is_unsigned ? (uint32_t)val : (int32_t)val;
-      }
-    }
-    return val;
-  }
+    return eval_truth(node->lhs) || eval_truth(node->rhs);
+  case ND_CAST:
+    return eval_cast(node, label);
   case ND_ADDR:
     return eval_rval(node->lhs, label);
   case ND_LABEL_VAL:
@@ -2219,6 +2414,7 @@ static bool is_const_expr(Node *node) {
   case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+  case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
@@ -2234,7 +2430,7 @@ static bool is_const_expr(Node *node) {
   case ND_COND:
     if (!is_const_expr(node->cond))
       return false;
-    return is_const_expr(eval(node->cond) ? node->then : node->els);
+    return is_const_expr(eval_truth(node->cond) ? node->then : node->els);
   case ND_COMMA:
     return is_const_expr(node->rhs);
   case ND_NEG:
@@ -2254,15 +2450,7 @@ int64_t const_expr(Token **rest, Token *tok) {
   return eval(node);
 }
 
-static double eval_double(Node *node) {
-  add_type(node);
-
-  if (is_integer(node->ty)) {
-    if (node->ty->is_unsigned)
-      return (unsigned long)eval(node);
-    return eval(node);
-  }
-
+static double eval_double_operation(Node *node) {
   switch (node->kind) {
   case ND_ADD:
     return eval_double(node->lhs) + eval_double(node->rhs);
@@ -2275,18 +2463,29 @@ static double eval_double(Node *node) {
   case ND_NEG:
     return -eval_double(node->lhs);
   case ND_COND:
-    return eval_double(node->cond) ? eval_double(node->then) : eval_double(node->els);
+    return eval_truth(node->cond) ? eval_double(node->then) : eval_double(node->els);
   case ND_COMMA:
     return eval_double(node->rhs);
   case ND_CAST:
-    if (is_flonum(node->lhs->ty))
-      return eval_double(node->lhs);
-    return eval(node->lhs);
+    return eval_double(node->lhs);
   case ND_NUM:
     return node->fval;
   }
 
   error_tok(node->tok, "not a compile-time constant");
+}
+
+static double eval_double(Node *node) {
+  add_type(node);
+
+  if (is_integer(node->ty)) {
+    if (node->ty->is_unsigned)
+      return (uint64_t)eval(node);
+    return eval(node);
+  }
+
+  double val = eval_double_operation(node);
+  return node->ty->kind == TY_FLOAT ? (float)val : val;
 }
 
 // Convert op= operators to expressions containing an assignment.
@@ -2631,21 +2830,18 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
 
-  // num + num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_ADD, lhs, rhs, tok);
 
   if (lhs->ty->base && rhs->ty->base)
     error_tok(tok, "invalid operands");
 
-  // Canonicalize `num + ptr` to `ptr + num`.
   if (!lhs->ty->base && rhs->ty->base) {
     Node *tmp = lhs;
     lhs = rhs;
     rhs = tmp;
   }
 
-  // VLA + num
   if (lhs->ty->base->kind == TY_VLA) {
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     return new_binary(ND_ADD, lhs, rhs, tok);
@@ -2666,11 +2862,9 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
 
-  // num - num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_SUB, lhs, rhs, tok);
 
-  // VLA + num
   if (lhs->ty->base->kind == TY_VLA) {
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     add_type(rhs);
@@ -2679,7 +2873,6 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
     return node;
   }
 
-  // ptr - num
   if (lhs->ty->base && is_integer(rhs->ty)) {
     rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
     add_type(rhs);
@@ -2688,7 +2881,6 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
     return node;
   }
 
-  // ptr - ptr, which returns how many elements are between the two.
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = ty_long;
@@ -2754,11 +2946,9 @@ static Node *cast(Token **rest, Token *tok) {
     Type *ty = typename(&tok, tok->next);
     tok = skip(tok, ")");
 
-    // compound literal
     if (equal(tok, "{"))
       return unary(rest, start);
 
-    // type cast
     Node *node = new_cast(cast(rest, tok), ty);
     node->tok = start;
     return node;
@@ -2772,8 +2962,11 @@ static Node *cast(Token **rest, Token *tok) {
 //       | "&&" ident
 //       | postfix
 static Node *unary(Token **rest, Token *tok) {
-  if (equal(tok, "+"))
-    return cast(rest, tok->next);
+  if (equal(tok, "+")) {
+    Node *operand = cast(rest, tok->next);
+    add_type(operand);
+    return is_integer(operand->ty) ? promote_integer(operand) : operand;
+  }
 
   if (equal(tok, "-"))
     return new_unary(ND_NEG, cast(rest, tok->next), tok);
@@ -2804,11 +2997,9 @@ static Node *unary(Token **rest, Token *tok) {
   if (equal(tok, "~"))
     return new_unary(ND_BITNOT, cast(rest, tok->next), tok);
 
-  // Read ++i as i+=1
   if (equal(tok, "++"))
     return to_assign(new_add(unary(rest, tok->next), new_num(1, tok), tok));
 
-  // Read --i as i-=1
   if (equal(tok, "--"))
     return to_assign(new_sub(unary(rest, tok->next), new_num(1, tok), tok));
 
@@ -2836,10 +3027,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     Type *basety = declspec(&tok, tok, &attr);
     bool first = true;
 
-    // Anonymous struct member
     if ((basety->kind == TY_STRUCT || basety->kind == TY_UNION) &&
         consume(&tok, tok, ";")) {
-      Member *mem = calloc(1, sizeof(Member));
+      Member *mem = zeroed(sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
@@ -2847,13 +3037,12 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       continue;
     }
 
-    // Regular struct members
     while (!consume(&tok, tok, ";")) {
       if (!first)
         tok = skip(tok, ",");
       first = false;
 
-      Member *mem = calloc(1, sizeof(Member));
+      Member *mem = zeroed(sizeof(Member));
       mem->ty = declarator(&tok, tok, basety);
       mem->name = mem->ty->name;
       mem->idx = idx++;
@@ -2880,35 +3069,36 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
   ty->members = head.next;
 }
 
-// The annotation vocabulary of GCC, which is the language every C library in
-// the world is actually written in.
-//
-// chibicc recognised packed and aligned and rejected every other word, which is
-// enough for its own test files and useless against a real library:
-// wasi-libc writes __attribute__((__nothrow__ __leaf__)) on declarations whose
-// bodies are ordinary C, and refusing that word means refusing the file. None of
-// these names changes the code this frontend generates — the module it builds is
-// one file, so no symbol is weak against anything, every call has a body we can
-// read, and there is no optimiser here to be told a function is pure. So they are
-// read past. The list is written out rather than inferred, because accepting an
-// unknown word silently is how an attribute that *does* matter turns into a
-// wrong program far from its cause.
-static char *ignored_attrs[] = {
-  "const", "__const__", "used", "noinline", "always_inline",
-  "__always_inline__", "nodebug", "__nothrow__", "__leaf__", "__noreturn__",
-  "__pure__", "__warn_unused_result__", "__malloc__", "__cold__", "__weak__",
-  "__may_alias__", "__deprecated__", "__nonnull__", "__format__", "visibility",
-  "__visibility__",
-};
+static bool attr_is(Token *tok, char *name) {
+  int len = strlen(name);
+  if (equal(tok, name))
+    return true;
+  return tok->len == len + 4 && !strncmp(tok->loc, "__", 2) &&
+         !strncmp(tok->loc + 2, name, len) && !strncmp(tok->loc + 2 + len, "__", 2);
+}
 
-static bool is_ignored_attr(Token *tok) {
-  // No kind check: "const" is a keyword token and "__nothrow__" is an identifier,
-  // and inside an attribute list both are just names.
-  for (int i = 0; i < sizeof(ignored_attrs) / sizeof(*ignored_attrs); i++)
-    if (equal(tok, ignored_attrs[i]))
+static bool attr_among(Token *tok, char **names, int count) {
+  for (int i = 0; i < count; i++)
+    if (attr_is(tok, names[i]))
       return true;
   return false;
 }
+
+static char *annotation_attrs[] = {
+  "always_inline", "artificial", "assume_aligned", "alloc_align", "alloc_size", "cold",
+  "const", "deprecated", "fallthrough", "flatten", "format", "format_arg", "hot", "leaf",
+  "malloc", "may_alias", "maybe_unused", "nodebug", "nonnull", "nonstring", "noreturn",
+  "nothrow", "pure", "returns_nonnull", "returns_twice", "sentinel", "tls_model", "unused",
+  "visibility", "warn_unused_result",
+};
+
+static char *unsupported_attrs[] = {
+  "cleanup", "common", "constructor", "destructor", "ext_vector_type", "gnu_inline", "ifunc",
+  "interrupt", "mode", "ms_struct", "naked", "scalar_storage_order", "section",
+  "transparent_union", "vector_size", "weakref",
+};
+
+#define ATTR_AMONG(tok, names) attr_among(tok, names, sizeof(names) / sizeof(*names))
 
 // Skip a parenthesised group, whatever is inside it. An ignored attribute's
 // arguments are still tokens, and a string with a comma in it must not be read as
@@ -2940,19 +3130,27 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       // and wasi-libc's headers use both.
       consume(&tok, tok, ",");
 
-      if (consume(&tok, tok, "packed")) {
+      if (attr_is(tok, "packed")) {
         if (!ty)
           error_tok(tok, "packed is not allowed here");
         ty->is_packed = true;
+        tok = tok->next;
         continue;
       }
 
-      if (consume(&tok, tok, "aligned")) {
-        if (!ty)
+      if (attr_is(tok, "aligned")) {
+        if (!ty && !attr)
           error_tok(tok, "aligned is not allowed here");
-        tok = skip(tok, "(");
-        ty->align = const_expr(&tok, tok);
-        tok = skip(tok, ")");
+        int align = 16;
+        tok = tok->next;
+        if (consume(&tok, tok, "(")) {
+          align = const_expr(&tok, tok);
+          tok = skip(tok, ")");
+        }
+        if (attr)
+          attr->align = align;
+        else
+          ty->align = align;
         continue;
       }
 
@@ -3016,7 +3214,8 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       // even though nothing refers to it", which matters here because the encoder
       // exports the definitions that are reachable and nothing else. wasi-libc's
       // crt uses it to name symbols a linker would otherwise drop.
-      if (consume(&tok, tok, "used")) {
+      if (attr_is(tok, "used")) {
+        tok = tok->next;
         if (attr)
           attr->is_used = true;
         continue;
@@ -3049,14 +3248,38 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
         continue;
       }
 
-      if (is_ignored_attr(tok)) {
+      if (attr_is(tok, "noinline")) {
+        if (attr)
+          attr->is_noinline = true;
         tok = tok->next;
-        if (equal(tok, "("))
-          tok = skip_parens(tok);
         continue;
       }
 
-      error_tok(tok, "unknown attribute");
+      if (attr_is(tok, "weak")) {
+        if (!attr)
+          error_tok(tok, "weak is not allowed here");
+        attr->is_weak = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (attr_is(tok, "musttail")) {
+        if (!attr || !attr->is_statement)
+          error_tok(tok, "musttail is not allowed here");
+        attr->is_musttail = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (ATTR_AMONG(tok, unsupported_attrs))
+        error_tok(tok, "unsupported attribute");
+
+      if (!ATTR_AMONG(tok, annotation_attrs))
+        warn_tok(tok, "unknown attribute ignored");
+
+      tok = tok->next;
+      if (equal(tok, "("))
+        tok = skip_parens(tok);
     }
 
     tok = skip(tok, ")");
@@ -3111,7 +3334,6 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
   Type *ty = struct_type();
   tok = attribute_list(tok, ty, NULL);
 
-  // Read a tag.
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
@@ -3132,13 +3354,10 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
 
   tok = skip(tok, "{");
 
-  // Construct a struct object.
   struct_members(&tok, tok, ty);
   *rest = attribute_list(tok, ty, NULL);
 
   if (tag) {
-    // If this is a redefinition, overwrite a previous type.
-    // Otherwise, register the struct type.
     Type *ty2 = hashmap_get2(&scope->tags, tag->loc, tag->len);
     if (ty2) {
       *ty2 = *ty;
@@ -3214,10 +3433,8 @@ static Type *union_decl(Token **rest, Token *tok) {
   return ty;
 }
 
-// Find a struct member by name.
 static Member *get_struct_member(Type *ty, Token *tok) {
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    // Anonymous struct member
     if ((mem->ty->kind == TY_STRUCT || mem->ty->kind == TY_UNION) &&
         !mem->name) {
       if (get_struct_member(mem->ty, tok))
@@ -3225,7 +3442,6 @@ static Member *get_struct_member(Type *ty, Token *tok) {
       continue;
     }
 
-    // Regular struct member
     if (mem->name->len == tok->len &&
         !strncmp(mem->name->loc, tok->loc, tok->len))
       return mem;
@@ -3486,73 +3702,297 @@ static Node *generic_selection(Token **rest, Token *tok) {
   return ret;
 }
 
-// primary = "(" "{" stmt+ "}" ")"
-//         | "(" expr ")"
-//         | "sizeof" "(" type-name ")"
-//         | "sizeof" unary
-//         | "_Alignof" "(" type-name ")"
-//         | "_Alignof" unary
-//         | "_Generic" generic-selection
-//         | "__builtin_types_compatible_p" "(" type-name, type-name, ")"
-//         | "__builtin_reg_class" "(" type-name ")"
-//         | ident
-//         | str
-//         | num
-static Node *primary(Token **rest, Token *tok) {
+static Node *atomic_order(Token **rest, Token *tok, Node *operation) {
+  Node *order = assign(&tok, tok);
+  *rest = tok;
+  if (is_const_expr(order))
+    return operation;
+  return new_binary(ND_COMMA, order, operation, order->tok);
+}
+
+static Node *deref(Node *ptr) {
+  return new_unary(ND_DEREF, ptr, ptr->tok);
+}
+
+static Node *atomic_operation(NodeKind kind, Node *object, Node *operand, Token *tok) {
+  Node *node = new_binary(kind, object, operand, tok);
+  add_type(object);
+  if (object->ty->kind != TY_PTR)
+    error_tok(object->tok, "pointer expected");
+  return node;
+}
+
+static Node *atomic_compare_exchange(Node *object, Node *expected, Node *desired, Token *tok) {
+  Node *node = new_node(ND_CAS, tok);
+  node->cas_addr = object;
+  node->cas_old = expected;
+  node->cas_new = desired;
+  return node;
+}
+
+#define ATOMIC_RMW_SPELLINGS(word, op)                                         \
+  {"__sync_fetch_and_" word, op, false, false, false},                         \
+  {"__sync_" word "_and_fetch", op, true, false, false},                       \
+  {"__atomic_fetch_" word, op, false, false, true},                            \
+  {"__atomic_" word "_fetch", op, true, false, true},                          \
+  {"__c11_atomic_fetch_" word, op, false, true, true}
+
+static Node *atomic_builtin(Token **rest, Token *tok) {
+  static const struct {
+    char *name;
+    char *op;
+    bool yields_new;
+    bool scales_pointer;
+    bool has_order;
+  } rmw[] = {
+    ATOMIC_RMW_SPELLINGS("add", "Add"),
+    ATOMIC_RMW_SPELLINGS("sub", "Sub"),
+    ATOMIC_RMW_SPELLINGS("and", "And"),
+    ATOMIC_RMW_SPELLINGS("or", "Or"),
+    ATOMIC_RMW_SPELLINGS("xor", "Xor"),
+    {"__sync_lock_test_and_set", "Xchg", false, false, false},
+    {"__atomic_exchange_n", "Xchg", false, false, true},
+    {"__c11_atomic_exchange", "Xchg", false, false, true},
+  };
+
   Token *start = tok;
-
-  if (equal(tok, "(") && equal(tok->next, "{")) {
-    // This is a GNU statement expresssion.
-    Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = compound_stmt(&tok, tok->next->next)->body;
+  for (int i = 0; i < sizeof(rmw) / sizeof(*rmw); i++) {
+    if (!equal(tok, rmw[i].name))
+      continue;
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *operand = assign(&tok, skip(tok, ","));
+    Node *node = atomic_operation(ND_ATOMIC_RMW, object, operand, start);
+    node->atomic_op = rmw[i].op;
+    node->yields_new = rmw[i].yields_new;
+    Type *value = object->ty->base;
+    if (rmw[i].scales_pointer && value->kind == TY_PTR)
+      node->rhs = new_binary(ND_MUL, new_cast(operand, ty_llong),
+                             new_num(value->base->size, start), start);
+    if (rmw[i].has_order)
+      node = atomic_order(&tok, skip(tok, ","), node);
     *rest = skip(tok, ")");
     return node;
   }
 
-  if (equal(tok, "(")) {
-    Node *node = expr(&tok, tok->next);
+  if (equal(tok, "__builtin_atomic_exchange")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_EXCH, object, value, start);
+  }
+
+  if (equal(tok, "__atomic_load_n") || equal(tok, "__c11_atomic_load")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *node = atomic_order(&tok, skip(tok, ","),
+                              atomic_operation(ND_ATOMIC_LOAD, object, NULL, start));
     *rest = skip(tok, ")");
     return node;
   }
 
-  if (equal(tok, "sizeof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
-    Type *ty = typename(&tok, tok->next->next);
+  if (equal(tok, "__atomic_load")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *result = assign(&tok, skip(tok, ","));
+    Node *load = atomic_order(&tok, skip(tok, ","),
+                              atomic_operation(ND_ATOMIC_LOAD, object, NULL, start));
     *rest = skip(tok, ")");
+    return new_cast(new_binary(ND_ASSIGN, deref(result), load, start), ty_void);
+  }
 
-    if (ty->kind == TY_VLA) {
-      if (ty->vla_size)
-        return new_var_node(ty->vla_size, tok);
+  if (equal(tok, "__atomic_store_n") || equal(tok, "__c11_atomic_store") ||
+      equal(tok, "__atomic_store")) {
+    bool by_address = equal(tok, "__atomic_store");
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    Node *store = atomic_operation(ND_ATOMIC_STORE, object,
+                                   by_address ? deref(value) : value, start);
+    Node *node = atomic_order(&tok, skip(tok, ","), store);
+    *rest = skip(tok, ")");
+    return node;
+  }
 
-      Node *lhs = compute_vla_size(ty, tok);
-      Node *rhs = new_var_node(ty->vla_size, tok);
-      return new_binary(ND_COMMA, lhs, rhs, tok);
+  if (equal(tok, "__c11_atomic_init")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_ATOMIC_STORE, object, value, start);
+  }
+
+  if (equal(tok, "__atomic_exchange")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    Node *result = assign(&tok, skip(tok, ","));
+    Node *exchange = atomic_operation(ND_ATOMIC_RMW, object, deref(value), start);
+    exchange->atomic_op = "Xchg";
+    Node *node = atomic_order(&tok, skip(tok, ","), exchange);
+    *rest = skip(tok, ")");
+    return new_cast(new_binary(ND_ASSIGN, deref(result), node, start), ty_void);
+  }
+
+  if (equal(tok, "__builtin_compare_and_swap")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *expected = assign(&tok, skip(tok, ","));
+    Node *desired = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_compare_exchange(object, expected, desired, start);
+  }
+
+  if (equal(tok, "__c11_atomic_compare_exchange_strong") ||
+      equal(tok, "__c11_atomic_compare_exchange_weak") ||
+      equal(tok, "__atomic_compare_exchange_n") ||
+      equal(tok, "__atomic_compare_exchange")) {
+    bool by_address = equal(tok, "__atomic_compare_exchange");
+    bool has_weak_argument = by_address || equal(tok, "__atomic_compare_exchange_n");
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *expected = assign(&tok, skip(tok, ","));
+    Node *desired = assign(&tok, skip(tok, ","));
+    Node *node = atomic_compare_exchange(object, expected,
+                                         by_address ? deref(desired) : desired, start);
+    if (has_weak_argument)
+      node = atomic_order(&tok, skip(tok, ","), node);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_val_compare_and_swap") ||
+      equal(tok, "__sync_bool_compare_and_swap")) {
+    bool want_bool = equal(tok, "__sync_bool_compare_and_swap");
+    Node *node = new_node(want_bool ? ND_ATOMIC_CAS_BOOL : ND_ATOMIC_CAS, start);
+    node->lhs = assign(&tok, skip(tok->next, "("));
+    node->rhs = assign(&tok, skip(tok, ","));
+    node->cond = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_lock_release")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_ATOMIC_STORE, object, new_num(0, start), start);
+  }
+
+  if (equal(tok, "__atomic_test_and_set")) {
+    Node *object = new_cast(assign(&tok, skip(tok->next, "(")), pointer_to(ty_uchar));
+    Node *node = atomic_operation(ND_ATOMIC_RMW, object, new_num(1, start), start);
+    node->atomic_op = "Xchg";
+    node = atomic_order(&tok, skip(tok, ","), new_cast(node, ty_bool));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__atomic_clear")) {
+    Node *object = new_cast(assign(&tok, skip(tok->next, "(")), pointer_to(ty_uchar));
+    Node *node = atomic_operation(ND_ATOMIC_STORE, object, new_num(0, start), start);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_synchronize")) {
+    *rest = skip(skip(tok->next, "("), ")");
+    return new_node(ND_ATOMIC_FENCE, start);
+  }
+
+  if (equal(tok, "__atomic_thread_fence") || equal(tok, "__atomic_signal_fence") ||
+      equal(tok, "__c11_atomic_thread_fence") || equal(tok, "__c11_atomic_signal_fence")) {
+    Node *node = atomic_order(&tok, skip(tok->next, "("), new_node(ND_ATOMIC_FENCE, start));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__atomic_always_lock_free") || equal(tok, "__atomic_is_lock_free")) {
+    int64_t size = const_expr(&tok, skip(tok->next, "("));
+    assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+  }
+
+  if (equal(tok, "__c11_atomic_is_lock_free")) {
+    int64_t size = const_expr(&tok, skip(tok->next, "("));
+    *rest = skip(tok, ")");
+    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+  }
+
+  return NULL;
+}
+
+static bool holds_all_of(Type *wide, Type *narrow) {
+  if (wide->is_unsigned == narrow->is_unsigned)
+    return wide->size >= narrow->size;
+  return narrow->is_unsigned && wide->size > narrow->size;
+}
+
+static Node *widened_overflow(int operation, Node *lhs, Node *rhs, Node *result, Token *tok) {
+  NodeKind kind = operation == OVF_ADD ? ND_ADD : operation == OVF_SUB ? ND_SUB : ND_MUL;
+  Type *narrow = result->ty->base;
+  Obj *where = new_lvar("", result->ty);
+  Obj *exact = new_lvar("", ty_int128);
+  Node *point = new_binary(ND_ASSIGN, new_var_node(where, tok), result, tok);
+  Node *compute = new_binary(ND_ASSIGN, new_var_node(exact, tok),
+                             new_binary(kind, new_cast(lhs, ty_int128), new_cast(rhs, ty_int128), tok), tok);
+  Node *store = new_binary(ND_ASSIGN, new_unary(ND_DEREF, new_var_node(where, tok), tok),
+                           new_cast(new_var_node(exact, tok), narrow), tok);
+  Node *differs = new_binary(ND_NE, new_cast(new_cast(new_var_node(exact, tok), narrow), ty_int128),
+                             new_var_node(exact, tok), tok);
+  return new_binary(ND_COMMA, point,
+                    new_binary(ND_COMMA, compute, new_binary(ND_COMMA, store, differs, tok), tok), tok);
+}
+
+static Node *overflow_builtin(Token **rest, Token *tok) {
+  static const struct { const char *name; int operation; } operations[] = {
+    {"add", OVF_ADD}, {"sub", OVF_SUB}, {"mul", OVF_MUL},
+  };
+  Type *named[] = {NULL, ty_int, ty_long, ty_llong, ty_uint, ty_ulong, ty_ullong};
+  static const char *spellings[][2] = {{"", ""}, {"s", ""}, {"s", "l"}, {"s", "ll"},
+                                       {"u", ""}, {"u", "l"}, {"u", "ll"}};
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 7; j++) {
+      char name[40];
+      snprintf(name, sizeof(name), "__builtin_%s%s%s_overflow", spellings[j][0],
+               operations[i].name, spellings[j][1]);
+      if (!equal(tok, name))
+        continue;
+
+      Token *start = tok;
+      tok = skip(tok->next, "(");
+      Node *lhs = assign(&tok, tok);
+      tok = skip(tok, ",");
+      Node *rhs = assign(&tok, tok);
+      tok = skip(tok, ",");
+      Node *result = assign(&tok, tok);
+      *rest = skip(tok, ")");
+
+      add_type(lhs);
+      add_type(rhs);
+      add_type(result);
+      if (named[j]) {
+        lhs = new_cast(lhs, named[j]);
+        rhs = new_cast(rhs, named[j]);
+      }
+      if (!is_integer(lhs->ty) || !is_integer(rhs->ty))
+        error_tok(start, "integer operands are required");
+      if (result->ty->kind != TY_PTR || !is_integer(result->ty->base))
+        error_tok(start, "a pointer to an integer is required");
+      Type *ty = result->ty->base;
+      if (lhs->ty->size > 8 || rhs->ty->size > 8 || ty->size > 8)
+        error_tok(start, "overflow checks wider than 64 bits are unsupported");
+
+      if (ty->size < 4 || !holds_all_of(ty, lhs->ty) || !holds_all_of(ty, rhs->ty))
+        return widened_overflow(operations[i].operation, lhs, rhs, result, start);
+      Node *node = new_node(ND_OVERFLOW, start);
+      node->fclass = operations[i].operation;
+      node->lhs = new_cast(lhs, ty);
+      node->rhs = new_cast(rhs, ty);
+      node->cas_addr = result;
+      return node;
     }
-
-    return new_ulong(ty->size, start);
   }
+  return NULL;
+}
 
-  if (equal(tok, "sizeof")) {
-    Node *node = unary(rest, tok->next);
-    add_type(node);
-    if (node->ty->kind == TY_VLA)
-      return new_var_node(node->ty->vla_size, tok);
-    return new_ulong(node->ty->size, tok);
-  }
-
-  if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
-    Type *ty = typename(&tok, tok->next->next);
-    *rest = skip(tok, ")");
-    return new_ulong(ty->align, tok);
-  }
-
-  if (equal(tok, "_Alignof")) {
-    Node *node = unary(rest, tok->next);
-    add_type(node);
-    return new_ulong(node->ty->align, tok);
-  }
-
-  if (equal(tok, "_Generic"))
-    return generic_selection(rest, tok->next);
+static Node *builtin_call(Token **rest, Token *tok) {
+  Token *start = tok;
 
   if (equal(tok, "__builtin_types_compatible_p")) {
     tok = skip(tok->next, "(");
@@ -3584,7 +4024,7 @@ static Node *primary(Token **rest, Token *tok) {
 
   if (equal(tok, "__builtin_expect")) {
     tok = skip(tok->next, "(");
-    Node *v = assign(&tok, tok);
+    Node *v = new_cast(assign(&tok, tok), ty_long);
     tok = skip(tok, ",");
     // The expected value is a hint for a branch predictor there is none of here,
     // so it is parsed and dropped.
@@ -3700,14 +4140,36 @@ static Node *primary(Token **rest, Token *tok) {
     struct {
       char *name;
       NodeKind kind;
+      Type *operand;
+    } bits[] = {
+      {"__builtin_clz", ND_CLZ, ty_uint},
+      {"__builtin_clzl", ND_CLZ, ty_ulong},
+      {"__builtin_clzll", ND_CLZ, ty_ullong},
+      {"__builtin_ctz", ND_CTZ, ty_uint},
+      {"__builtin_ctzl", ND_CTZ, ty_ulong},
+      {"__builtin_ctzll", ND_CTZ, ty_ullong},
+      {"__builtin_popcount", ND_POPCOUNT, ty_uint},
+      {"__builtin_popcountl", ND_POPCOUNT, ty_ulong},
+      {"__builtin_popcountll", ND_POPCOUNT, ty_ullong},
+      {"__builtin_bswap16", ND_BSWAP, ty_ushort},
+      {"__builtin_bswap32", ND_BSWAP, ty_uint},
+      {"__builtin_bswap64", ND_BSWAP, ty_ullong},
+    };
+    for (int i = 0; i < sizeof(bits) / sizeof(*bits); i++) {
+      if (!equal(tok, bits[i].name))
+        continue;
+      Node *arg = assign(&tok, skip(tok->next, "("));
+      *rest = skip(tok, ")");
+      return new_unary(bits[i].kind, new_cast(arg, bits[i].operand), start);
+    }
+  }
+
+  {
+    struct {
+      char *name;
+      NodeKind kind;
       int fclass;
     } unary[] = {
-      {"__builtin_clz", ND_CLZ, 0},
-      {"__builtin_clzll", ND_CLZ, 0},
-      {"__builtin_ctz", ND_CTZ, 0},
-      {"__builtin_ctzll", ND_CTZ, 0},
-      {"__builtin_popcount", ND_POPCOUNT, 0},
-      {"__builtin_popcountll", ND_POPCOUNT, 0},
       {"__builtin_isnan", ND_ISNAN, 0},
       {"__builtin_isinf", ND_FLOAT_TEST, FC_ISINF},
       {"__builtin_isfinite", ND_FLOAT_TEST, FC_ISFINITE},
@@ -3759,22 +4221,9 @@ static Node *primary(Token **rest, Token *tok) {
   // __builtin_{add,sub,mul}_overflow(a, b, &result): the result is written
   // through the pointer and the value is 1 when the arithmetic wrapped. The
   // pointer is the same field the atomic builtins use for their object.
-  if (equal(tok, "__builtin_add_overflow") ||
-      equal(tok, "__builtin_sub_overflow") ||
-      equal(tok, "__builtin_mul_overflow")) {
-    Node *node = new_node(ND_OVERFLOW, start);
-    node->fclass = equal(tok, "__builtin_add_overflow") ? OVF_ADD
-                   : equal(tok, "__builtin_sub_overflow") ? OVF_SUB
-                                                          : OVF_MUL;
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_addr = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
+  Node *overflow = overflow_builtin(rest, tok);
+  if (overflow)
+    return overflow;
 
   if (equal(tok, "__builtin_memcpy") || equal(tok, "__builtin_memmove") ||
       equal(tok, "__builtin_memset")) {
@@ -3790,66 +4239,9 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "__builtin_compare_and_swap")) {
-    Node *node = new_node(ND_CAS, tok);
-    tok = skip(tok->next, "(");
-    node->cas_addr = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_old = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_new = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
-
-  // The GNU __sync builtins, which is what musl's atomic_arch.h uses. They are
-  // spelled as calls but are operations: each one becomes an NJVM-IR atomic, and
-  // the memory is the only place the value lives, so there is no fallback.
-  {
-    struct {
-      char *name;
-      char *op;
-    } rmw[] = {
-      {"__sync_fetch_and_add", "Add"}, {"__sync_fetch_and_sub", "Sub"},
-      {"__sync_fetch_and_and", "And"}, {"__sync_fetch_and_or", "Or"},
-      {"__sync_fetch_and_xor", "Xor"}, {"__sync_lock_test_and_set", "Xchg"},
-      {"__sync_lock_release", "Store"},
-    };
-    for (int i = 0; i < sizeof(rmw) / sizeof(*rmw); i++) {
-      if (!equal(tok, rmw[i].name))
-        continue;
-      Node *node = new_node(ND_ATOMIC_RMW, start);
-      node->atomic_op = rmw[i].op;
-      tok = skip(tok->next, "(");
-      node->lhs = assign(&tok, tok);
-      // __sync_lock_release(p) takes only the address; it stores zero.
-      if (strcmp(rmw[i].op, "Store")) {
-        tok = skip(tok, ",");
-        node->rhs = assign(&tok, tok);
-      }
-      *rest = skip(tok, ")");
-      return node;
-    }
-  }
-
-  if (equal(tok, "__sync_val_compare_and_swap") ||
-      equal(tok, "__sync_bool_compare_and_swap")) {
-    bool want_bool = equal(tok, "__sync_bool_compare_and_swap");
-    Node *node = new_node(want_bool ? ND_ATOMIC_CAS_BOOL : ND_ATOMIC_CAS, start);
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cond = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
-
-  if (equal(tok, "__sync_synchronize")) {
-    *rest = skip(skip(tok->next, "("), ")");
-    return new_node(ND_ATOMIC_FENCE, start);
-  }
+  Node *atomic = atomic_builtin(rest, tok);
+  if (atomic)
+    return atomic;
 
   if (equal(tok, "__builtin_wasm_memory_size")) {
     Node *node = new_node(ND_MEMORY_SIZE, start);
@@ -3915,28 +4307,87 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "__builtin_atomic_exchange")) {
-    Node *node = new_node(ND_EXCH, tok);
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
+  return NULL;
+}
+
+// primary = "(" "{" stmt+ "}" ")"
+//         | "(" expr ")"
+//         | "sizeof" "(" type-name ")"
+//         | "sizeof" unary
+//         | "_Alignof" "(" type-name ")"
+//         | "_Alignof" unary
+//         | "_Generic" generic-selection
+//         | "__builtin_types_compatible_p" "(" type-name, type-name, ")"
+//         | "__builtin_reg_class" "(" type-name ")"
+//         | ident
+//         | str
+//         | num
+static Node *primary(Token **rest, Token *tok) {
+  Token *start = tok;
+
+  if (equal(tok, "(") && equal(tok->next, "{")) {
+    Node *node = new_node(ND_STMT_EXPR, tok);
+    enter_region();
+    node->body = compound_stmt(&tok, tok->next->next)->body;
+    leave_region(value_is_a_place(node->body));
     *rest = skip(tok, ")");
     return node;
   }
 
+  if (equal(tok, "(")) {
+    Node *node = expr(&tok, tok->next);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "sizeof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+    Type *ty = typename(&tok, tok->next->next);
+    *rest = skip(tok, ")");
+
+    if (ty->kind == TY_VLA) {
+      if (ty->vla_size)
+        return new_var_node(ty->vla_size, tok);
+
+      Node *lhs = compute_vla_size(ty, tok);
+      Node *rhs = new_var_node(ty->vla_size, tok);
+      return new_binary(ND_COMMA, lhs, rhs, tok);
+    }
+
+    return new_ulong(ty->size, start);
+  }
+
+  if (equal(tok, "sizeof")) {
+    Node *node = unary(rest, tok->next);
+    add_type(node);
+    if (node->ty->kind == TY_VLA)
+      return new_var_node(node->ty->vla_size, tok);
+    return new_ulong(node->ty->size, tok);
+  }
+
+  if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+    Type *ty = typename(&tok, tok->next->next);
+    *rest = skip(tok, ")");
+    return new_ulong(ty->align, tok);
+  }
+
+  if (equal(tok, "_Alignof")) {
+    Node *node = unary(rest, tok->next);
+    add_type(node);
+    return new_ulong(node->ty->align, tok);
+  }
+
+  if (equal(tok, "_Generic"))
+    return generic_selection(rest, tok->next);
+
+  if (tok->kind == TK_IDENT && tok->len > 2 && !strncmp(tok->loc, "__", 2)) {
+    Node *node = builtin_call(rest, tok);
+    if (node)
+      return node;
+  }
+
   if (tok->kind == TK_IDENT) {
-    // Variable or enum constant
     VarScope *sc = find_var(tok);
     *rest = tok->next;
-
-    // For "static inline" function
-    if (sc && sc->var && sc->var->is_function) {
-      if (current_fn)
-        strarray_push(&current_fn->refs, sc->var->name);
-      else
-        sc->var->is_root = true;
-    }
 
     if (sc) {
       if (sc->var)
@@ -4030,15 +4481,57 @@ static Obj *find_func(char *name) {
   return NULL;
 }
 
-static void mark_live(Obj *var) {
-  if (!var->is_function || var->is_live)
-    return;
-  var->is_live = true;
+static void settle_inline_definitions(void) {
+  for (Obj *fn = globals; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_inline || fn->has_internal_linkage)
+      continue;
+    if (fn->is_externally_defined) {
+      fn->is_static = false;
+      fn->is_root = fn->is_definition;
+    } else if (fn->is_noinline) {
+      fn->is_static = false;
+      fn->is_definition = false;
+      fn->is_root = false;
+    }
+  }
+}
 
-  for (int i = 0; i < var->refs.len; i++) {
-    Obj *fn = find_func(var->refs.data[i]);
-    if (fn)
-      mark_live(fn);
+static void mark_live(HashMap *by_name, char *name) {
+  Obj *first = hashmap_get(by_name, name);
+  if (!first || first->is_live)
+    return;
+  for (Obj *var = first; var; var = var->same_name)
+    var->is_live = true;
+
+  for (Obj *var = first; var; var = var->same_name) {
+    for (int i = 0; i < var->refs.len; i++)
+      mark_live(by_name, var->refs.data[i]);
+    for (Relocation *rel = var->rel; rel; rel = rel->next)
+      if (!rel->owner)
+        mark_live(by_name, *rel->label);
+  }
+}
+
+static bool is_live_root(Obj *var) {
+  return var->is_root || (!var->is_function && (!native_link || !var->is_static));
+}
+
+static void drop_dead_globals(void) {
+  HashMap by_name = {};
+  for (Obj *var = globals; var; var = var->next) {
+    var->same_name = hashmap_get(&by_name, var->name);
+    hashmap_put(&by_name, var->name, var);
+  }
+  for (Obj *var = globals; var; var = var->next)
+    if (is_live_root(var))
+      mark_live(&by_name, var->name);
+  if (!native_link)
+    return;
+  for (Obj **link = &globals; *link;) {
+    if ((*link)->is_live)
+      link = &(*link)->next;
+    else
+      *link = (*link)->next;
   }
 }
 
@@ -4051,7 +4544,6 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   Obj *fn = find_func(name_str);
   if (fn) {
-    // Redeclaration
     if (!fn->is_function)
       error_tok(tok, "redeclared as a different kind of symbol");
     if (fn->is_definition && equal(tok, "{"))
@@ -4064,6 +4556,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->is_function = true;
     fn->is_definition = equal(tok, "{");
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
+    fn->has_internal_linkage = attr->is_static;
     fn->is_inline = attr->is_inline;
   }
 
@@ -4110,6 +4603,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     if (equal(tok, "{"))
       error_tok(tok, "%s is an alias and cannot have a body", name_str);
     fn->alias_target = attr->alias_target;
+    strarray_push(&fn->refs, attr->alias_target);
     fn->is_alias = true;
   }
 
@@ -4122,13 +4616,18 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->gpu_wg_size[0] = attr->gpu_wg_size[0];
     fn->gpu_wg_size[1] = attr->gpu_wg_size[1];
     fn->gpu_wg_size[2] = attr->gpu_wg_size[2];
-    fn->is_live = true;
   }
 
   if (attr->is_used)
-    fn->is_live = true;
+    fn->is_used = true;
+  if (attr->is_weak)
+    record_weak_symbol(name_str);
+  if (attr->is_noinline)
+    fn->is_noinline = true;
+  if (!attr->is_inline || attr->is_extern)
+    fn->is_externally_defined = true;
 
-  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel;
+  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel || fn->is_used;
 
   // One declaration can hold several function declarators:
   //   int __overflow(FILE *, int), __uflow(FILE *);
@@ -4142,6 +4641,8 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   current_fn = fn;
   locals = NULL;
+  region = fn->regions = zeroed(sizeof(FrameRegion));
+  next_region = &region->next;
   enter_scope();
   create_param_lvars(ty->params);
 
@@ -4179,6 +4680,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   leave_scope();
   resolve_goto_labels();
   mark_escapes(fn);
+  current_fn = NULL;
   return tok;
 }
 
@@ -4340,7 +4842,9 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
     var->is_gpu_shared = attr->is_gpu_shared;
     var->gpu_shared_idx = -1;
     if (attr->is_used)
-      var->is_live = true;
+      var->is_root = true;
+    if (attr->is_weak)
+      record_weak_symbol(var->name);
     if (attr->align)
       var->align = attr->align;
 
@@ -4352,8 +4856,6 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
   return tok;
 }
 
-// Lookahead tokens and returns true if a given token is a start
-// of a function definition or declaration.
 static bool is_function(Token *tok, Type *basety) {
   if (equal(tok, ";"))
     return false;
@@ -4382,7 +4884,6 @@ static bool is_function(Token *tok, Type *basety) {
   return ty->kind == TY_FUNC;
 }
 
-// Remove redundant tentative definitions.
 static void scan_globals(void) {
   Obj head;
   Obj *cur = &head;
@@ -4393,7 +4894,6 @@ static void scan_globals(void) {
       continue;
     }
 
-    // Find another definition of the same identifier.
     Obj *var2 = globals;
     for (; var2; var2 = var2->next)
       if (var != var2 && var2->is_definition && !strcmp(var->name, var2->name))
@@ -4464,40 +4964,24 @@ Obj *parse(Token *tok, int tu) {
       break;
     Type *basety = declspec(&tok, tok, &attr);
 
-    // Typedef
     if (attr.is_typedef) {
       tok = parse_typedef(tok, basety);
       continue;
     }
 
-    // Function
     if (is_function(tok, basety)) {
       tok = function(tok, basety, &attr);
       continue;
     }
 
-    // Global variable
     tok = global_variable(tok, basety, &attr);
   }
 
-  for (Obj *var = globals; var; var = var->next) {
-    if (!var->is_function && var->is_definition && var->rel) {
-      for (Relocation *rel = var->rel; rel; rel = rel->next) {
-        if (rel->owner)
-          continue;
-        for (Obj *f = globals; f; f = f->next) {
-          if (f->is_function && f->is_definition && !strcmp(f->name, *rel->label))
-            f->is_root = true;
-        }
-      }
-    }
-  }
+  if (native_link)
+    settle_inline_definitions();
 
-  for (Obj *var = globals; var; var = var->next)
-    if (var->is_root)
-      mark_live(var);
+  drop_dead_globals();
 
-  // Remove redundant tentative definitions.
   scan_globals();
   return globals;
 }

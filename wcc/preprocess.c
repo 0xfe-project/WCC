@@ -102,7 +102,7 @@ typedef Token *macro_handler_fn(Token *);
 typedef struct Macro Macro;
 struct Macro {
   char *name;
-  bool is_objlike; // Object-like or function-like
+  bool is_objlike;
   MacroParam *params;
   char *va_args_name;
   Token *body;
@@ -152,7 +152,7 @@ static Token *skip_line(Token *tok) {
 }
 
 static Token *copy_token(Token *tok) {
-  Token *t = calloc(1, sizeof(Token));
+  Token *t = zeroed(sizeof(Token));
   *t = *tok;
   t->next = NULL;
   return t;
@@ -166,7 +166,7 @@ static Token *new_eof(Token *tok) {
 }
 
 static Hideset *new_hideset(char *name) {
-  Hideset *hs = calloc(1, sizeof(Hideset));
+  Hideset *hs = zeroed(sizeof(Hideset));
   hs->name = name;
   return hs;
 }
@@ -210,7 +210,6 @@ static Token *add_hideset(Token *tok, Hideset *hs) {
   return head.next;
 }
 
-// Append tok2 to the end of tok1.
 static Token *append(Token *tok1, Token *tok2) {
   if (tok1->kind == TK_EOF)
     return tok2;
@@ -259,7 +258,6 @@ static Token *skip_cond_incl(Token *tok) {
   return tok;
 }
 
-// Double-quote a given string and returns it.
 static char *quote_string(char *str) {
   int bufsize = 3;
   for (int i = 0; str[i]; i++) {
@@ -339,7 +337,6 @@ static Token *read_const_expr(Token **rest, Token *tok) {
   return head.next;
 }
 
-// Read and evaluate a constant expression.
 static long eval_const_expr(Token **rest, Token *tok) {
   Token *start = tok;
   Token *expr = read_const_expr(rest, tok->next);
@@ -371,7 +368,7 @@ static long eval_const_expr(Token **rest, Token *tok) {
 }
 
 static CondIncl *push_cond_incl(Token *tok, bool included) {
-  CondIncl *ci = calloc(1, sizeof(CondIncl));
+  CondIncl *ci = zeroed(sizeof(CondIncl));
   ci->next = cond_incl;
   ci->ctx = IN_THEN;
   ci->tok = tok;
@@ -387,7 +384,7 @@ static Macro *find_macro(Token *tok) {
 }
 
 static Macro *add_macro(char *name, bool is_objlike, Token *body) {
-  Macro *m = calloc(1, sizeof(Macro));
+  Macro *m = zeroed(sizeof(Macro));
   m->name = name;
   m->is_objlike = is_objlike;
   m->body = body;
@@ -435,7 +432,6 @@ static void read_macro_definition(Token **rest, Token *tok) {
   tok = tok->next;
 
   if (!tok->has_space && equal(tok, "(")) {
-    // Function-like macro
     char *va_args_name = NULL;
     MacroParam *params = read_macro_params(&tok, tok->next, &va_args_name);
 
@@ -443,7 +439,6 @@ static void read_macro_definition(Token **rest, Token *tok) {
     m->params = params;
     m->va_args_name = va_args_name;
   } else {
-    // Object-like macro
     add_macro(name, true, copy_line(rest, tok));
   }
 }
@@ -537,7 +532,7 @@ static MacroArg *read_macro_arg_one(Token **rest, Token *tok, bool read_rest) {
 
   cur->next = new_eof(tok);
 
-  MacroArg *arg = calloc(1, sizeof(MacroArg));
+  MacroArg *arg = zeroed(sizeof(MacroArg));
   arg->tok = head.next;
   *rest = tok;
   return arg;
@@ -562,7 +557,7 @@ read_macro_args(Token **rest, Token *tok, MacroParam *params, char *va_args_name
   if (va_args_name) {
     MacroArg *arg;
     if (equal(tok, ")")) {
-      arg = calloc(1, sizeof(MacroArg));
+      arg = zeroed(sizeof(MacroArg));
       arg->tok = new_eof(tok);
     } else {
       if (pp != params)
@@ -588,9 +583,7 @@ static MacroArg *find_arg(MacroArg *args, Token *tok) {
   return NULL;
 }
 
-// Concatenates all tokens in `tok` and returns a new string.
 static char *join_tokens(Token *tok, Token *end) {
-  // Compute the length of the resulting token.
   int len = 1;
   for (Token *t = tok; t != end && t->kind != TK_EOF; t = t->next) {
     if (t != tok && t->has_space)
@@ -600,7 +593,6 @@ static char *join_tokens(Token *tok, Token *end) {
 
   char *buf = calloc(1, len);
 
-  // Copy token texts.
   int pos = 0;
   for (Token *t = tok; t != end && t->kind != TK_EOF; t = t->next) {
     if (t != tok && t->has_space)
@@ -622,12 +614,9 @@ static Token *stringize(Token *hash, Token *arg) {
   return new_str_token(s, hash);
 }
 
-// Concatenate two tokens to create a new token.
 static Token *paste(Token *lhs, Token *rhs) {
-  // Paste the two tokens.
   char *buf = format("%.*s%.*s", lhs->len, lhs->loc, rhs->len, rhs->loc);
 
-  // Tokenize the resulting string.
   Token *tok = tokenize(new_file(lhs->file->name, lhs->file->file_no, buf));
   if (tok->next->kind != TK_EOF)
     error_tok(lhs, "pasting forms '%s', an invalid token", buf);
@@ -742,7 +731,6 @@ static Token *subst(Token *tok, MacroArg *args) {
       continue;
     }
 
-    // Handle a non-macro token.
     cur = cur->next = copy_token(tok);
     tok = tok->next;
     continue;
@@ -769,7 +757,6 @@ static bool expand_macro(Token **rest, Token *tok) {
     return true;
   }
 
-  // Object-like macro application
   if (m->is_objlike) {
     Hideset *hs = hideset_union(tok->hideset, new_hideset(m->name));
     Token *body = add_hideset(m->body, hs);
@@ -786,7 +773,6 @@ static bool expand_macro(Token **rest, Token *tok) {
   if (!equal(tok->next, "("))
     return false;
 
-  // Function-like macro application
   Token *macro_token = tok;
   MacroArg *args = read_macro_args(&tok, tok, m->params, m->va_args_name);
   Token *rparen = tok;
@@ -836,7 +822,6 @@ char *search_include_paths(char *filename) {
   if (cached)
     return cached;
 
-  // Search a file from the include paths.
   for (int i = 0; i < include_paths.len; i++) {
     char *path = format("%s/%s", include_paths.data[i], filename);
     if (!source_exists(path))
@@ -857,7 +842,6 @@ static char *search_include_next(char *filename) {
   return NULL;
 }
 
-// Read an #include argument.
 static char *read_include_filename(Token **rest, Token *tok, bool *is_dquote) {
   // Pattern 1: #include "foo.h"
   if (tok->kind == TK_STR) {
@@ -877,7 +861,6 @@ static char *read_include_filename(Token **rest, Token *tok, bool *is_dquote) {
     // "<" and ">".
     Token *start = tok;
 
-    // Find closing ">".
     for (; !equal(tok, ">"); tok = tok->next)
       if (tok->at_bol || tok->kind == TK_EOF)
         error_tok(tok, "expected '>'");
@@ -982,7 +965,6 @@ void record_dep(char *path) {
 static Token *include_file(Token *tok, char *path, Token *filename_tok) {
   record_dep(path);
 
-  // Check for "#pragma once"
   if (hashmap_get(&pragma_once, path))
     return tok;
 
@@ -1005,7 +987,6 @@ static Token *include_file(Token *tok, char *path, Token *filename_tok) {
   return append(tok2, tok);
 }
 
-// Read #line arguments
 static void read_line_marker(Token **rest, Token *tok) {
   Token *start = tok;
   tok = preprocess(copy_line(rest, tok));
@@ -1030,11 +1011,9 @@ static Token *preprocess2(Token *tok) {
   Token *cur = &head;
 
   while (tok->kind != TK_EOF) {
-    // If it is a macro, expand it.
     if (expand_macro(&tok, tok))
       continue;
 
-    // Pass through if it is not a "#".
     if (!is_hash(tok)) {
       tok->line_delta = tok->file->line_delta;
       tok->filename = tok->file->display_name;
@@ -1356,6 +1335,12 @@ void init_macros(void) {
 
   // Data model macros and width-dependent limits
   define_macro("__CHAR_BIT__", "8");
+  define_macro("__ATOMIC_RELAXED", "0");
+  define_macro("__ATOMIC_CONSUME", "1");
+  define_macro("__ATOMIC_ACQUIRE", "2");
+  define_macro("__ATOMIC_RELEASE", "3");
+  define_macro("__ATOMIC_ACQ_REL", "4");
+  define_macro("__ATOMIC_SEQ_CST", "5");
   define_macro("__SCHAR_MAX__", "127");
   define_macro("__SHRT_MAX__", "32767");
   define_macro("__INT_MAX__", "2147483647");
@@ -1586,7 +1571,6 @@ Token *preprocess_to_join(Token *tok) {
   return tok;
 }
 
-// Entry point function of the preprocessor.
 Token *preprocess(Token *tok) {
   tok = preprocess_to_join(tok);
   join_adjacent_string_literals(tok);

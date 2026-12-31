@@ -85,6 +85,13 @@ E *e_convert(const char *from, const char *to, E *a) {
   return e;
 }
 
+E *e_bitcast(const char *from, const char *to, E *a) {
+  E *e = e_alloc(E_BITCAST, to);
+  e->op = from;
+  e->a = a;
+  return e;
+}
+
 E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align) {
   E *e = e_alloc(E_LOAD, memty);
   e->memty = memty;
@@ -209,6 +216,11 @@ uint32_t nj_emit_expr(NirFuncBuf *fb, const E *e) {
     uint32_t v = nj_emit_expr(fb, e->a);
     uint32_t p[3] = { nir_type_id(e->op), nir_type_id(e->ty), v };
     return push_expr_rec(fb, NIR_EXPR_CONVERT, p, 3);
+  }
+  case E_BITCAST: {
+    uint32_t v = nj_emit_expr(fb, e->a);
+    uint32_t p[3] = { nir_type_id(e->op), nir_type_id(e->ty), v };
+    return push_expr_rec(fb, NIR_EXPR_BITCAST, p, 3);
   }
   case E_LOAD: {
     uint32_t ptr_id = nj_emit_expr(fb, e->a);
@@ -340,6 +352,14 @@ void nj_op_memorygrow(NirFuncBuf *fb, const E *delta) {
 
 void nj_op_memorysize(NirFuncBuf *fb) {
   nir_push_record(&fb->ops, NIR_OP_MEMORY_SIZE, NULL, 0);
+}
+
+void nj_op_overflow_arith(NirFuncBuf *fb, uint32_t operation, const char *ty, const E *lhs, const E *rhs,
+                          uint32_t value, uint32_t overflowed) {
+  uint32_t lhs_id = nj_emit_expr(fb, lhs);
+  uint32_t rhs_id = nj_emit_expr(fb, rhs);
+  uint32_t p[6] = { operation, nir_type_id(ty), lhs_id, rhs_id, value, overflowed };
+  nir_push_record(&fb->ops, NIR_OP_OVERFLOW_ARITH, p, 6);
 }
 
 void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
@@ -475,6 +495,33 @@ void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *
   nir_push_record(&fb->ops, NIR_OP_CALL_C_INDIRECT, p, total);
   if (p != stack_buf)
     free(p);
+}
+
+static void push_tail_call(NirFuncBuf *fb, uint32_t op, const uint32_t *callee, size_t callee_words,
+                           E *const *args, size_t nargs) {
+  size_t total = callee_words + 1 + nargs;
+  uint32_t *p = malloc(total * sizeof(uint32_t));
+  if (!p)
+    error("out of memory");
+  memcpy(p, callee, callee_words * sizeof(uint32_t));
+  p[callee_words] = (uint32_t)nargs;
+  for (size_t i = 0; i < nargs; i++)
+    p[callee_words + 1 + i] = nj_emit_expr(fb, args[i]);
+  nir_push_record(&fb->ops, op, p, total);
+  free(p);
+}
+
+void nj_op_return_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs) {
+  push_tail_call(fb, NIR_OP_RETURN_CALL, &func, 1, args, nargs);
+}
+
+void nj_op_return_callc(NirFuncBuf *fb, uint32_t func_idx, E *const *args, size_t nargs) {
+  push_tail_call(fb, NIR_OP_RETURN_CALL_C, &func_idx, 1, args, nargs);
+}
+
+void nj_op_return_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *const *args, size_t nargs) {
+  uint32_t target[2] = { sig_idx, nj_emit_expr(fb, callee) };
+  push_tail_call(fb, NIR_OP_RETURN_CALL_C_INDIRECT, target, 2, args, nargs);
 }
 
 void nj_op_return(NirFuncBuf *fb, const E *val) {
