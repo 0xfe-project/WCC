@@ -46,6 +46,16 @@ else
   fail=1
 fi
 
+strip_dead=-Wl,--gc-sections
+[ "$(uname)" = Darwin ] && strip_dead=-Wl,-dead_strip
+"$wcc" --target=native -c test/objects/stripped.c -o "$work/stripped.o"
+if "$host_cc" "$strip_dead" "$work/stripped.o" -o "$work/stripped" && "$work/stripped"; then
+  echo "[PASS] a linker that drops dead symbols keeps the data in use"
+else
+  echo "[FAIL] a linker that drops dead symbols keeps the data in use"
+  fail=1
+fi
+
 if "$wcc" --target=native test/objects/zeros.c -o "$work/zeros" && "$work/zeros"; then
   echo "[PASS] only zero data"
 else
