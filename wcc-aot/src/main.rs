@@ -262,7 +262,9 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
                 Ok(TargetSpec::windows_arm64_aot())
             }
         }
-        TargetKind::Wasm32 => Err("wcc-aot requires a Native64 target layout".into()),
+        TargetKind::Wasm32 | TargetKind::Gpu64 => {
+            Err("wcc-aot requires a Native64 target layout".into())
+        }
     }
 }
 
