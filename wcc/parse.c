@@ -263,6 +263,8 @@ static Node *new_ulong(long val, Token *tok) {
 static Node *new_var_node(Obj *var, Token *tok) {
   Node *node = new_node(ND_VAR, tok);
   node->var = var;
+  if (current_fn && !var->is_local)
+    strarray_push(&current_fn->refs, var->name);
   return node;
 }
 
@@ -4383,14 +4385,6 @@ static Node *primary(Token **rest, Token *tok) {
     VarScope *sc = find_var(tok);
     *rest = tok->next;
 
-    // For "static inline" function
-    if (sc && sc->var && sc->var->is_function) {
-      if (current_fn)
-        strarray_push(&current_fn->refs, sc->var->name);
-      else
-        sc->var->is_root = true;
-    }
-
     if (sc) {
       if (sc->var)
         return new_var_node(sc->var, tok);
@@ -4498,15 +4492,42 @@ static void settle_inline_definitions(void) {
   }
 }
 
-static void mark_live(Obj *var) {
-  if (!var->is_function || var->is_live)
+static void mark_live(HashMap *by_name, char *name) {
+  Obj *first = hashmap_get(by_name, name);
+  if (!first || first->is_live)
     return;
-  var->is_live = true;
+  for (Obj *var = first; var; var = var->same_name)
+    var->is_live = true;
 
-  for (int i = 0; i < var->refs.len; i++) {
-    Obj *fn = find_func(var->refs.data[i]);
-    if (fn)
-      mark_live(fn);
+  for (Obj *var = first; var; var = var->same_name) {
+    for (int i = 0; i < var->refs.len; i++)
+      mark_live(by_name, var->refs.data[i]);
+    for (Relocation *rel = var->rel; rel; rel = rel->next)
+      if (!rel->owner)
+        mark_live(by_name, *rel->label);
+  }
+}
+
+static bool is_live_root(Obj *var) {
+  return var->is_root || (!var->is_function && (!native_link || !var->is_static));
+}
+
+static void drop_dead_globals(void) {
+  HashMap by_name = {};
+  for (Obj *var = globals; var; var = var->next) {
+    var->same_name = hashmap_get(&by_name, var->name);
+    hashmap_put(&by_name, var->name, var);
+  }
+  for (Obj *var = globals; var; var = var->next)
+    if (is_live_root(var))
+      mark_live(&by_name, var->name);
+  if (!native_link)
+    return;
+  for (Obj **link = &globals; *link;) {
+    if ((*link)->is_live)
+      link = &(*link)->next;
+    else
+      *link = (*link)->next;
   }
 }
 
@@ -4579,6 +4600,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     if (equal(tok, "{"))
       error_tok(tok, "%s is an alias and cannot have a body", name_str);
     fn->alias_target = attr->alias_target;
+    strarray_push(&fn->refs, attr->alias_target);
     fn->is_alias = true;
   }
 
@@ -4591,11 +4613,10 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->gpu_wg_size[0] = attr->gpu_wg_size[0];
     fn->gpu_wg_size[1] = attr->gpu_wg_size[1];
     fn->gpu_wg_size[2] = attr->gpu_wg_size[2];
-    fn->is_live = true;
   }
 
   if (attr->is_used)
-    fn->is_live = true;
+    fn->is_used = true;
   if (attr->is_weak)
     record_weak_symbol(name_str);
   if (attr->is_noinline)
@@ -4603,7 +4624,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   if (!attr->is_inline || attr->is_extern)
     fn->is_externally_defined = true;
 
-  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel;
+  fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel || fn->is_used;
 
   // One declaration can hold several function declarators:
   //   int __overflow(FILE *, int), __uflow(FILE *);
@@ -4654,6 +4675,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   leave_scope();
   resolve_goto_labels();
   mark_escapes(fn);
+  current_fn = NULL;
   return tok;
 }
 
@@ -4815,7 +4837,7 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
     var->is_gpu_shared = attr->is_gpu_shared;
     var->gpu_shared_idx = -1;
     if (attr->is_used)
-      var->is_live = true;
+      var->is_root = true;
     if (attr->is_weak)
       record_weak_symbol(var->name);
     if (attr->align)
@@ -4960,22 +4982,7 @@ Obj *parse(Token *tok, int tu) {
   if (native_link)
     settle_inline_definitions();
 
-  for (Obj *var = globals; var; var = var->next) {
-    if (!var->is_function && var->is_definition && var->rel) {
-      for (Relocation *rel = var->rel; rel; rel = rel->next) {
-        if (rel->owner)
-          continue;
-        for (Obj *f = globals; f; f = f->next) {
-          if (f->is_function && f->is_definition && !strcmp(f->name, *rel->label))
-            f->is_root = true;
-        }
-      }
-    }
-  }
-
-  for (Obj *var = globals; var; var = var->next)
-    if (var->is_root)
-      mark_live(var);
+  drop_dead_globals();
 
   // Remove redundant tentative definitions.
   scan_globals();

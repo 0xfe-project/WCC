@@ -44,7 +44,7 @@ fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
         return Err("invalid data size".into());
     }
     let bss_base = match extra.map(|b| b.init) {
-        Some(InitExpr::Const(ConstVal::I64(b))) if b > 0 && b <= size => b as usize,
+        Some(InitExpr::Const(ConstVal::I64(b))) if (0..=size).contains(&b) => b as usize,
         _ => size as usize,
     };
     let bss_size = (size as usize - bss_base) as u64;

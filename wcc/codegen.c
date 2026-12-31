@@ -1333,7 +1333,7 @@ static E *gen_addr(Node *node) {
         Obj sym = {.name = def->data_bind_name, .align = def->align < 1 ? 1 : def->align};
         return e_extern_global_addr(intern_extern_global(&sym));
       }
-      if (!def->init_data && bss_base > 0 && def->offset >= bss_base) {
+      if (!def->init_data && def->offset >= bss_base) {
         Obj bss = {.name = "__wcc_bss", .align = 16};
         return e_addr(e_extern_global_addr(intern_extern_global(&bss)), def->offset - (int)bss_base);
       }
@@ -3613,7 +3613,7 @@ static void assign_global_offsets(Obj *prog) {
       tls_align = align;
   }
 
-  int top = align_to(GLOBAL_BASE, tls_align);
+  int top = native_link ? 0 : align_to(GLOBAL_BASE, tls_align);
   tls_base = top;
   native_tdata_size = 0;
   native_tbss_size = 0;
@@ -3722,7 +3722,7 @@ static void resolve_relocations(Obj *prog) {
                                   ? sym->name
                                   : sym->data_bind_name;
           push_data_reloc(patch_off, DREL_EXTERN_SYMBOL, 0, tname, rel->addend);
-        } else if (!sym->is_tls && !sym->init_data && bss_base > 0 && sym->offset >= bss_base) {
+        } else if (!sym->is_tls && !sym->init_data && sym->offset >= bss_base) {
           push_data_reloc(patch_off, DREL_BSS_OFFSET, (uint64_t)(sym->offset - bss_base),
                           NULL, rel->addend);
         } else {
@@ -4030,25 +4030,6 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
 }
 
 void njvm_emit_module(Obj *prog, NirMod *m) {
-  if (native_link) {
-    // Also mark any static function referenced from a static initializer as live.
-    for (Obj *v = prog; v; v = v->next) {
-      if (v->is_function || !v->is_definition || !v->rel)
-        continue;
-      for (Relocation *rel = v->rel; rel; rel = rel->next) {
-        if (rel->owner)
-          continue;
-        for (Obj *f = prog; f; f = f->next) {
-          if (f->is_function && f->is_definition && !strcmp(f->name, *rel->label))
-            f->is_live = true;
-        }
-      }
-    }
-    for (Obj *v = prog; v; v = v->next) {
-      if (v->is_function && v->is_static && !v->is_live && !v->export_name)
-        v->is_definition = false;
-    }
-  }
   out = NULL;
   nsigs = 0;
   indirect_used = false;
@@ -4482,7 +4463,7 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
         continue;
       bool in_bss = var->is_tls
                         ? !var->init_data
-                        : (!var->init_data && bss_base > 0 && var->offset >= bss_base);
+                        : (!var->init_data && var->offset >= bss_base);
       uint64_t off = var->is_tls
                          ? (uint64_t)var->offset
                          : (in_bss ? (uint64_t)(var->offset - bss_base) : (uint64_t)var->offset);

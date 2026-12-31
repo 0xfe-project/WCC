@@ -243,7 +243,9 @@ struct Obj {
   // Static inline function
   bool is_live;
   bool is_root;
+  bool is_used;
   StringArray refs;
+  Obj *same_name;
 };
 
 // Global variable can be initialized either by a constant expression

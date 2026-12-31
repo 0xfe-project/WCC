@@ -36,6 +36,23 @@ for level in 0 1 2; do
   done
 done
 
+"$wcc" --target=native -c test/objects/unused.c -o "$work/unused.o"
+"$host_cc" "$work/unused.o" -o "$work/unused"
+if "$work/unused" && ! grep -aq dead "$work/unused.o" && grep -aq 'live table entry' "$work/unused.o" &&
+   grep -aq 'used string' "$work/unused.o" && (($(wc -c <"$work/unused.o") < 4096)); then
+  echo "[PASS] data no live function names is left out"
+else
+  echo "[FAIL] data no live function names is left out"
+  fail=1
+fi
+
+if "$wcc" --target=native test/objects/zeros.c -o "$work/zeros" && "$work/zeros"; then
+  echo "[PASS] only zero data"
+else
+  echo "[FAIL] only zero data"
+  fail=1
+fi
+
 for refused in 'int f(int n, ...) { return n; }' \
                'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
                'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
