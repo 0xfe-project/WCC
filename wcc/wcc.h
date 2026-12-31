@@ -114,7 +114,10 @@ noreturn void error(char *fmt, ...) __attribute__((format(printf, 1, 2)));
 noreturn void error_at(char *loc, char *fmt, ...) __attribute__((format(printf, 2, 3)));
 noreturn void error_tok(Token *tok, char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void warn_tok(Token *tok, char *fmt, ...) __attribute__((format(printf, 2, 3)));
-bool equal(Token *tok, char *op);
+void *zeroed(size_t size);
+static inline bool equal(Token *tok, const char *op) {
+  return tok->loc[0] == op[0] && !strncmp(tok->loc, op, tok->len) && op[tok->len] == '\0';
+}
 Token *skip(Token *tok, char *op);
 bool consume(Token **rest, Token *tok, char *str);
 void convert_pp_tokens(Token *tok);
@@ -615,6 +618,8 @@ typedef struct {
 
 void *hashmap_get(HashMap *map, char *key);
 void *hashmap_get2(HashMap *map, char *key, int keylen);
+void *hashmap_get_hashed(HashMap *map, char *key, int keylen, uint64_t hash);
+uint64_t hashmap_hash(char *key, int keylen);
 void hashmap_put(HashMap *map, char *key, void *val);
 void hashmap_put2(HashMap *map, char *key, int keylen, void *val);
 void hashmap_delete(HashMap *map, char *key);

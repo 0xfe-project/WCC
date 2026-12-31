@@ -14,7 +14,7 @@
 // Represents a deleted hash entry
 #define TOMBSTONE ((void *)-1)
 
-static uint64_t fnv_hash(char *s, int len) {
+uint64_t hashmap_hash(char *s, int len) {
   uint64_t hash = 0xcbf29ce484222325;
   for (int i = 0; i < len; i++) {
     hash *= 0x100000001b3;
@@ -57,14 +57,12 @@ static bool match(HashEntry *ent, char *key, int keylen) {
          ent->keylen == keylen && memcmp(ent->key, key, keylen) == 0;
 }
 
-static HashEntry *get_entry(HashMap *map, char *key, int keylen) {
+static HashEntry *get_entry(HashMap *map, char *key, int keylen, uint64_t hash) {
   if (!map->buckets)
     return NULL;
 
-  uint64_t hash = fnv_hash(key, keylen);
-
   for (int i = 0; i < map->capacity; i++) {
-    HashEntry *ent = &map->buckets[(hash + i) % map->capacity];
+    HashEntry *ent = &map->buckets[(hash + i) & (map->capacity - 1)];
     if (match(ent, key, keylen))
       return ent;
     if (ent->key == NULL)
@@ -81,10 +79,10 @@ static HashEntry *get_or_insert_entry(HashMap *map, char *key, int keylen) {
     rehash(map);
   }
 
-  uint64_t hash = fnv_hash(key, keylen);
+  uint64_t hash = hashmap_hash(key, keylen);
 
   for (int i = 0; i < map->capacity; i++) {
-    HashEntry *ent = &map->buckets[(hash + i) % map->capacity];
+    HashEntry *ent = &map->buckets[(hash + i) & (map->capacity - 1)];
 
     if (match(ent, key, keylen))
       return ent;
@@ -110,7 +108,11 @@ void *hashmap_get(HashMap *map, char *key) {
 }
 
 void *hashmap_get2(HashMap *map, char *key, int keylen) {
-  HashEntry *ent = get_entry(map, key, keylen);
+  return hashmap_get_hashed(map, key, keylen, hashmap_hash(key, keylen));
+}
+
+void *hashmap_get_hashed(HashMap *map, char *key, int keylen, uint64_t hash) {
+  HashEntry *ent = get_entry(map, key, keylen, hash);
   return ent ? ent->val : NULL;
 }
 
@@ -128,7 +130,7 @@ void hashmap_delete(HashMap *map, char *key) {
 }
 
 void hashmap_delete2(HashMap *map, char *key, int keylen) {
-  HashEntry *ent = get_entry(map, key, keylen);
+  HashEntry *ent = get_entry(map, key, keylen, hashmap_hash(key, keylen));
   if (ent)
     ent->key = TOMBSTONE;
 }

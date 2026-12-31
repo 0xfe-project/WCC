@@ -31,7 +31,7 @@ void init_types(void) {
 }
 
 static Type *new_type(TypeKind kind, int size, int align) {
-  Type *ty = calloc(1, sizeof(Type));
+  Type *ty = zeroed(sizeof(Type));
   ty->kind = kind;
   ty->size = size;
   ty->align = align;
@@ -103,7 +103,7 @@ bool is_compatible(Type *t1, Type *t2) {
 }
 
 Type *copy_type(Type *ty) {
-  Type *ret = calloc(1, sizeof(Type));
+  Type *ret = zeroed(sizeof(Type));
   *ret = *ty;
   ret->origin = ty;
   return ret;

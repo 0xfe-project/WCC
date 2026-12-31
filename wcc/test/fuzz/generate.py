@@ -122,7 +122,7 @@ class Program:
             other = r.choice(list(INTS))
             count_mask = (INTS[other][1] if INTS[other][1] >= 32 else 32) - 1
             if r.random() < 0.5:
-                return f"({ty})(({sub(other)}) >> (({sub(r.choice(list(INTS)))}) & {count_mask}))"
+                return f"({ty})(({other})({sub(other)}) >> (({sub(r.choice(list(INTS)))}) & {count_mask}))"
             wide = "u64" if INTS[other][1] == 64 else "u32"
             return f"({ty})(({wide})({sub(other)}) << (({sub(r.choice(list(INTS)))}) & {count_mask}))"
         if kind < 10:
@@ -273,9 +273,9 @@ class Program:
             seen, text = set(), f"{pad}switch ({self.expr(scope, t, 2)}) {{\n"
             for label in labels:
                 value = eval(label.replace(f"({t})", "").replace("ull", "").replace("ll", "").replace("u", ""))
-                if value in seen:
+                if value % 2**32 in seen:
                     continue
-                seen.add(value)
+                seen.add(value % 2**32)
                 text += f"  case {label}:\n{self.block(scope, 0, 2, ret)}"
                 if r.random() < 0.7:
                     text += "    break;\n"

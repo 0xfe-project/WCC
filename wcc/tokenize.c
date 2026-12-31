@@ -77,9 +77,20 @@ void warn_tok(Token *tok, char *fmt, ...) {
   va_end(ap);
 }
 
-// Consumes the current token if it matches `op`.
-bool equal(Token *tok, char *op) {
-  return memcmp(tok->loc, op, tok->len) == 0 && op[tok->len] == '\0';
+void *zeroed(size_t size) {
+  enum { BLOCK = 1 << 20 };
+  static char *next, *end;
+  size = (size + 15) & ~(size_t)15;
+  if ((size_t)(end - next) < size) {
+    size_t block = size > BLOCK ? size : BLOCK;
+    next = calloc(1, block);
+    if (!next)
+      error("out of memory");
+    end = next + block;
+  }
+  void *p = next;
+  next += size;
+  return p;
 }
 
 // Ensure that the current token is `op`.
@@ -100,7 +111,7 @@ bool consume(Token **rest, Token *tok, char *str) {
 
 // Create a new token.
 static Token *new_token(TokenKind kind, char *start, char *end) {
-  Token *tok = calloc(1, sizeof(Token));
+  Token *tok = zeroed(sizeof(Token));
   tok->kind = kind;
   tok->loc = start;
   tok->len = end - start;
@@ -114,18 +125,31 @@ static Token *new_token(TokenKind kind, char *start, char *end) {
 }
 
 static bool startswith(char *p, char *q) {
-  return strncmp(p, q, strlen(q)) == 0;
+  for (; *q; p++, q++)
+    if (*p != *q)
+      return false;
+  return true;
+}
+
+static bool is_ascii_ident(char c) {
+  return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_';
 }
 
 // Read an identifier and returns the length of it.
 // If p does not point to a valid identifier, 0 is returned.
 static int read_ident(char *start) {
   char *p = start;
-  uint32_t c = decode_utf8(&p, p);
-  if (!is_ident1(c))
+  if (!(*p & 0x80) && *p != '$' && (!is_ascii_ident(*p) || isdigit((unsigned char)*p)))
+    return 0;
+  uint32_t c;
+  if (!is_ascii_ident(*p) && !is_ident1(decode_utf8(&p, p)))
     return 0;
 
   for (;;) {
+    while (is_ascii_ident(*p))
+      p++;
+    if (!(*p & 0x80) && *p != '$')
+      return p - start;
     char *q;
     c = decode_utf8(&q, p);
     if (!is_ident2(c))
@@ -150,14 +174,20 @@ static int read_punct(char *p) {
     "||", "<<", ">>", "##",
   };
 
+  if (!ispunct(*p))
+    return 0;
+  if (!ispunct(p[1]))
+    return 1;
   for (int i = 0; i < (int)(sizeof(kw) / sizeof(*kw)); i++)
     if (startswith(p, kw[i]))
       return strlen(kw[i]);
-
-  return ispunct(*p) ? 1 : 0;
+  return 1;
 }
 
 static bool is_keyword(Token *tok) {
+  if (tok->kind != TK_IDENT)
+    return false;
+
   static HashMap map;
 
   if (map.capacity == 0) {

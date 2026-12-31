@@ -197,7 +197,7 @@ static int align_down(int n, int align) {
 }
 
 static void enter_scope(void) {
-  Scope *sc = calloc(1, sizeof(Scope));
+  Scope *sc = zeroed(sizeof(Scope));
   sc->next = scope;
   scope = sc;
 }
@@ -208,8 +208,9 @@ static void leave_scope(void) {
 
 // Find a variable by name.
 static VarScope *find_var(Token *tok) {
+  uint64_t hash = hashmap_hash(tok->loc, tok->len);
   for (Scope *sc = scope; sc; sc = sc->next) {
-    VarScope *sc2 = hashmap_get2(&sc->vars, tok->loc, tok->len);
+    VarScope *sc2 = hashmap_get_hashed(&sc->vars, tok->loc, tok->len, hash);
     if (sc2)
       return sc2;
   }
@@ -226,7 +227,7 @@ static Type *find_tag(Token *tok) {
 }
 
 static Node *new_node(NodeKind kind, Token *tok) {
-  Node *node = calloc(1, sizeof(Node));
+  Node *node = zeroed(sizeof(Node));
   node->kind = kind;
   node->tok = tok;
   return node;
@@ -273,7 +274,7 @@ static Node *new_vla_ptr(Obj *var, Token *tok) {
 Node *new_cast(Node *expr, Type *ty) {
   add_type(expr);
 
-  Node *node = calloc(1, sizeof(Node));
+  Node *node = zeroed(sizeof(Node));
   node->kind = ND_CAST;
   node->tok = expr->tok;
   node->lhs = expr;
@@ -282,7 +283,7 @@ Node *new_cast(Node *expr, Type *ty) {
 }
 
 static VarScope *push_scope(char *name) {
-  VarScope *sc = calloc(1, sizeof(VarScope));
+  VarScope *sc = zeroed(sizeof(VarScope));
   hashmap_put(&scope->vars, name, sc);
   return sc;
 }
@@ -328,7 +329,7 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
 }
 
 static Obj *new_var(char *name, Type *ty) {
-  Obj *var = calloc(1, sizeof(Obj));
+  Obj *var = zeroed(sizeof(Obj));
   var->name = name;
   var->ty = ty;
   var->align = ty->align;
@@ -1404,7 +1405,7 @@ static Type *copy_struct_type(Type *ty) {
   Member head = {};
   Member *cur = &head;
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    Member *m = calloc(1, sizeof(Member));
+    Member *m = zeroed(sizeof(Member));
     *m = *mem;
     cur = cur->next = m;
   }
@@ -1666,7 +1667,7 @@ static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
 // __builtin_va_list's members are named by the compiler rather than by any source
 // file, so they need tokens that point at a string nobody can free.
 static Token *synth_ident(char *name) {
-  Token *tok = calloc(1, sizeof(Token));
+  Token *tok = zeroed(sizeof(Token));
   tok->kind = TK_IDENT;
   tok->loc = name;
   tok->len = strlen(name);
@@ -1724,7 +1725,7 @@ static Type *builtin_va_list_type(void) {
   Member *cur = &head;
 
   for (int i = 0; i < nfields; i++) {
-    Member *mem = calloc(1, sizeof(Member));
+    Member *mem = zeroed(sizeof(Member));
     if (!mem)
       error("out of memory");
     mem->name = synth_ident(fields[i].name);
@@ -1750,6 +1751,9 @@ static Type *builtin_va_list_type(void) {
 }
 
 static bool is_typename(Token *tok) {
+  if (tok->kind != TK_IDENT && tok->kind != TK_KEYWORD)
+    return false;
+
   static HashMap map;
 
   if (map.capacity == 0) {
@@ -2991,7 +2995,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     // Anonymous struct member
     if ((basety->kind == TY_STRUCT || basety->kind == TY_UNION) &&
         consume(&tok, tok, ";")) {
-      Member *mem = calloc(1, sizeof(Member));
+      Member *mem = zeroed(sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
@@ -3005,7 +3009,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
         tok = skip(tok, ",");
       first = false;
 
-      Member *mem = calloc(1, sizeof(Member));
+      Member *mem = zeroed(sizeof(Member));
       mem->ty = declarator(&tok, tok, basety);
       mem->name = mem->ty->name;
       mem->idx = idx++;
