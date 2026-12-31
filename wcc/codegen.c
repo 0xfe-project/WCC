@@ -769,6 +769,23 @@ static void collect_abi_fields(Type *ty, uint32_t base_offset, AbiFieldEnt **fie
   push_abi_field(fields, n, cap, base_offset, c_type_to_abi(ty));
 }
 
+static void collect_bitfield_bytes(Member *m, AbiFieldEnt **fields, int *n, int *cap) {
+  AbiTypeVal byte = {ABI_U8, 0};
+  int first_bit = m->offset * 8 + m->bit_offset;
+  for (int at = first_bit / 8; at * 8 < first_bit + m->bit_width; at++)
+    push_abi_field(fields, n, cap, (uint32_t)at, byte);
+}
+
+static void sort_by_offset(AbiFieldEnt *fields, int n) {
+  for (int i = 1; i < n; i++) {
+    AbiFieldEnt moved = fields[i];
+    int j = i;
+    for (; j > 0 && fields[j - 1].offset > moved.offset; j--)
+      fields[j] = fields[j - 1];
+    fields[j] = moved;
+  }
+}
+
 static uint32_t intern_abi_struct(Type *ty) {
   uint32_t size = ty->size > 0 ? (uint32_t)ty->size : 0;
   uint32_t align = ty->align > 0 ? (uint32_t)ty->align : 1;
@@ -780,25 +797,13 @@ static uint32_t intern_abi_struct(Type *ty) {
   }
   AbiFieldEnt *fields = NULL;
   int nfields = 0, cap = 0;
-  bool has_last_bf = false;
-  uint32_t last_bf_off = 0;
   for (Member *m = ty->members; m; m = m->next) {
-    if (m->ty->kind == TY_VOID)
-      continue;
-    if (m->is_bitfield) {
-      if (m->bit_width == 0)
-        continue;
-      if (has_last_bf && (uint32_t)m->offset == last_bf_off)
-        continue;
-      has_last_bf = true;
-      last_bf_off = (uint32_t)m->offset;
-    } else {
-      has_last_bf = false;
-    }
-    if ((uint32_t)m->offset >= size)
-      continue;
-    collect_abi_fields(m->ty, (uint32_t)m->offset, &fields, &nfields, &cap);
+    if (m->is_bitfield)
+      collect_bitfield_bytes(m, &fields, &nfields, &cap);
+    else if (m->ty->kind != TY_VOID && (uint32_t)m->offset < size)
+      collect_abi_fields(m->ty, (uint32_t)m->offset, &fields, &nfields, &cap);
   }
+  sort_by_offset(fields, nfields);
 
   for (int i = 0; i < nabi_structs; i++) {
     AbiStructEnt *s = &abi_structs[i];
@@ -1380,13 +1385,17 @@ static E *gen_load(Node *node, Type *ty, E *addr) {
 // offset. The load brings the field to the top of a 64-bit word and shifts it
 // back down, which is right for every width and both signednesses -- the same
 // two shifts chibicc emits (codegen.c:760).
+static E *extract_bits(E *unit, Type *ty, int bit_offset, int bit_width) {
+  const char *word = ty->is_unsigned || ty->kind == TY_BOOL ? "U64" : "I64";
+  E *v = as_type(unit, word);
+  v = e_binary("Shl", word, v, as_type(e_i64(64 - bit_width - bit_offset), word));
+  v = e_binary("Shr", word, v, as_type(e_i64(64 - bit_width), word));
+  return as_type(v, ir_ty(ty));
+}
+
 static E *load_bitfield(Node *node, E *addr) {
   Member *mem = node->member;
-  Type *ty = node->ty;
-  E *v = as_type(gen_load(node, ty, addr), "I64");
-  v = e_binary("Shl", "I64", v, e_i64(64 - mem->bit_width - mem->bit_offset));
-  v = e_binary("Shr", ty->is_unsigned ? "U64" : "I64", v, e_i64(64 - mem->bit_width));
-  return as_type(v, ir_ty(ty));
+  return extract_bits(gen_load(node, node->ty, addr), node->ty, mem->bit_offset, mem->bit_width);
 }
 
 // A constant of the given IR type, from a 64-bit pattern.

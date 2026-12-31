@@ -311,6 +311,8 @@ void add_type(Node *node) {
     return;
   case ND_LABEL_VAL:
     node->ty = pointer_to(ty_void);
+    } else if (node->then->ty->kind == TY_STRUCT || node->then->ty->kind == TY_UNION) {
+      node->ty = node->then->ty;
     return;
   case ND_CAS:
     add_type(node->cas_addr);
