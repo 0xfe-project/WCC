@@ -1631,14 +1631,95 @@ static E *i128_is_zero(E *ptr_expr) {
 static E *float_to_int(E *v, bool wide);
 static E *cast_value(E *v, Type *ty);
 
+static E *f_const(const char *fty, double d);
+static E *i128_neg_pair(int lo, int hi);
+
+static void i128_negate_if(int negative, int lo, int hi) {
+  uint32_t l_done = fresh_label();
+  OP(nj_op_jmpif(out, falsy(e_local((uint32_t)negative, "I32")), l_done));
+  int nlo, nhi;
+  i128_load_pair(i128_neg_pair(lo, hi), &nlo, &nhi);
+  set_local((uint32_t)lo, e_local((uint32_t)nlo, "U64"));
+  set_local((uint32_t)hi, e_local((uint32_t)nhi, "U64"));
+  OP(nj_op_label(out, l_done));
+}
+
+static E *i128_from_double(E *val) {
+  const double word = 18446744073709551616.0;
+  int magnitude = new_temp("F64"), negative = new_temp("I32");
+  set_local((uint32_t)magnitude, as_type(val, "F64"));
+  set_local((uint32_t)negative,
+            cmp_("Lt", "F64", e_local((uint32_t)magnitude, "F64"), f_const("F64", 0)));
+  uint32_t l_positive = fresh_label();
+  OP(nj_op_jmpif(out, falsy(e_local((uint32_t)negative, "I32")), l_positive));
+  set_local((uint32_t)magnitude, e_unary("Neg", "F64", e_local((uint32_t)magnitude, "F64")));
+  OP(nj_op_label(out, l_positive));
+
+  int lo = new_temp("U64"), hi = new_temp("U64");
+  set_local((uint32_t)hi,
+            e_convert("F64", "U64",
+                      e_binary("Div", "F64", e_local((uint32_t)magnitude, "F64"), f_const("F64", word))));
+  set_local((uint32_t)lo,
+            e_convert("F64", "U64",
+                      e_binary("Sub", "F64", e_local((uint32_t)magnitude, "F64"),
+                               e_binary("Mul", "F64",
+                                        e_convert("U64", "F64", e_local((uint32_t)hi, "U64")),
+                                        f_const("F64", word)))));
+  i128_negate_if(negative, lo, hi);
+  return i128_store_pair(e_local((uint32_t)lo, "U64"), e_local((uint32_t)hi, "U64"));
+}
+
+static E *i128_to_float(int lo, int hi, Type *src_ty, const char *fty) {
+#define LO e_local((uint32_t)lo, "U64")
+#define HI e_local((uint32_t)hi, "U64")
+#define COUNT e_local((uint32_t)count, "U64")
+#define U64_(n) as_type(e_i64(n), "U64")
+  int negative = new_temp("I32");
+  set_local((uint32_t)negative,
+            src_ty->is_unsigned ? e_i32(0) : cmp_("Lt", "I64", as_type(HI, "I64"), e_i64(0)));
+  i128_negate_if(negative, lo, hi);
+
+  int result = new_temp("F64"), narrow = new_temp(fty);
+  uint32_t l_wide = fresh_label(), l_end = fresh_label();
+  OP(nj_op_jmpif(out, cmp_("Ne", "U64", HI, U64_(0)), l_wide));
+  set_local((uint32_t)narrow, e_convert("U64", fty, LO));
+  OP(nj_op_jmp(out, l_end));
+
+  OP(nj_op_label(out, l_wide));
+  int count = new_temp("U64"), top = new_temp("U64");
+  set_local((uint32_t)count, e_binary("Sub", "U64", U64_(64), e_unary("Clz", "U64", HI)));
+  uint32_t l_full = fresh_label(), l_scale = fresh_label();
+  OP(nj_op_jmpif(out, cmp_("Eq", "U64", COUNT, U64_(64)), l_full));
+  E *lost = e_binary("Shl", "U64", LO, e_binary("Sub", "U64", U64_(64), COUNT));
+  E *kept = e_binary("Or", "U64", e_binary("Shr", "U64", LO, COUNT),
+                     e_binary("Shl", "U64", HI, e_binary("Sub", "U64", U64_(64), COUNT)));
+  set_local((uint32_t)top,
+            e_binary("Or", "U64", kept,
+                     e_convert("U32", "U64", as_type(cmp_("Ne", "U64", lost, U64_(0)), "U32"))));
+  OP(nj_op_jmp(out, l_scale));
+  OP(nj_op_label(out, l_full));
+  set_local((uint32_t)top,
+            e_binary("Or", "U64", HI,
+                     e_convert("U32", "U64", as_type(cmp_("Ne", "U64", LO, U64_(0)), "U32"))));
+  OP(nj_op_label(out, l_scale));
+  E *power = e_bitcast("I64", "F64",
+                       as_type(e_binary("Shl", "U64", e_binary("Add", "U64", COUNT, U64_(1023)), U64_(52)),
+                               "I64"));
+  E *mantissa = e_convert("U64", fty, e_local((uint32_t)top, "U64"));
+  set_local((uint32_t)result, e_binary("Mul", "F64", as_type(mantissa, "F64"), power));
+  set_local((uint32_t)narrow, as_type(e_local((uint32_t)result, "F64"), fty));
+  OP(nj_op_label(out, l_end));
+  return guarded(fty, e_local((uint32_t)negative, "I32"),
+                 e_unary("Neg", fty, e_local((uint32_t)narrow, fty)), e_local((uint32_t)narrow, fty));
+#undef LO
+#undef HI
+#undef COUNT
+#undef U64_
+}
+
 static E *i128_from_scalar(E *val, Type *src_ty) {
   if (src_ty->kind == TY_FLOAT || src_ty->kind == TY_DOUBLE || src_ty->kind == TY_LDOUBLE) {
-    // Convert float to 64-bit int then widen to 128-bit.
-    E *i64v = float_to_int(val, true);
-    int lo = new_temp("I64");
-    set_local((uint32_t)lo, as_type(i64v, "I64"));
-    E *hi = e_binary("Shr", "I64", e_local((uint32_t)lo, "I64"), e_i64(63));
-    return i128_store_pair(e_local((uint32_t)lo, "I64"), hi);
+    return i128_from_double(val);
   }
   int lo = new_temp("I64");
   if (src_ty->kind == TY_BOOL) {
@@ -1662,15 +1743,13 @@ static E *i128_from_scalar(E *val, Type *src_ty) {
   }
 }
 
-static E *i128_to_scalar(E *ptr_expr, Type *dst_ty) {
+static E *i128_to_scalar(E *ptr_expr, Type *src_ty, Type *dst_ty) {
   if (dst_ty->kind == TY_BOOL)
     return i128_is_nonzero(ptr_expr);
   int lo, hi;
   i128_load_pair(ptr_expr, &lo, &hi);
-  if (dst_ty->kind == TY_FLOAT || dst_ty->kind == TY_DOUBLE || dst_ty->kind == TY_LDOUBLE) {
-    const char *fty = dst_ty->kind == TY_FLOAT ? "F32" : "F64";
-    return e_convert("U64", fty, e_local((uint32_t)lo, "U64"));
-  }
+  if (dst_ty->kind == TY_FLOAT || dst_ty->kind == TY_DOUBLE || dst_ty->kind == TY_LDOUBLE)
+    return i128_to_float(lo, hi, src_ty, dst_ty->kind == TY_FLOAT ? "F32" : "F64");
   return cast_value(e_local((uint32_t)lo, "U64"), dst_ty);
 }
 
@@ -2876,13 +2955,18 @@ static E *gen_expr(Node *node) {
     if (node->fclass == OVF_SUB)
       return or_(and_(cmp_("Gt", ity, B, IZERO), cmp_("Gt", ity, RES, A)),
                  and_(cmp_("Lt", ity, B, IZERO), cmp_("Lt", ity, RES, A)));
-    // Signed mul: the same division test, except that a == -1 with b == the most
-    // negative value is a wrap the division cannot be asked about, since that
-    // division is the one that traps.
-    return guarded("I32", cmp_("Eq", ity, A, as_type(wide ? e_i64(-1) : e_i32(-1), ity)),
-                   cmp_("Eq", ity, B, as_type(wide ? e_i64(INT64_MIN) : e_i32(INT32_MIN), ity)),
-                   and_(cmp_("Ne", ity, A, IZERO),
-                        cmp_("Ne", ity, e_binary("Div", ity, RES, A), B)));
+    int overflowed = new_temp("I32");
+    uint32_t l_end = fresh_label(), l_divides = fresh_label();
+    set_local((uint32_t)overflowed, e_i32(0));
+    OP(nj_op_jmpif(out, cmp_("Eq", ity, A, IZERO), l_end));
+    OP(nj_op_jmpif(out, cmp_("Ne", ity, A, as_type(wide ? e_i64(-1) : e_i32(-1), ity)), l_divides));
+    set_local((uint32_t)overflowed,
+              cmp_("Eq", ity, B, as_type(wide ? e_i64(INT64_MIN) : e_i32(INT32_MIN), ity)));
+    OP(nj_op_jmp(out, l_end));
+    OP(nj_op_label(out, l_divides));
+    set_local((uint32_t)overflowed, cmp_("Ne", ity, e_binary("Div", ity, RES, A), B));
+    OP(nj_op_label(out, l_end));
+    return e_local((uint32_t)overflowed, "I32");
 #undef A
 #undef B
 #undef RES
@@ -3165,7 +3249,7 @@ static E *gen_expr(Node *node) {
     if (is_int128(node->ty))
       return i128_from_scalar(gen_expr(node->lhs), node->lhs->ty);
     if (is_int128(node->lhs->ty))
-      return i128_to_scalar(gen_expr(node->lhs), node->ty);
+      return i128_to_scalar(gen_expr(node->lhs), node->lhs->ty, node->ty);
     if (is_aggregate(node->ty)) {
       // C allows a cast to the same struct or union type and nothing wider, and
       // here the value of an aggregate expression is its address, so the cast

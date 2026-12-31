@@ -3887,6 +3887,80 @@ static Node *atomic_builtin(Token **rest, Token *tok) {
   return NULL;
 }
 
+static bool holds_all_of(Type *wide, Type *narrow) {
+  if (wide->is_unsigned == narrow->is_unsigned)
+    return wide->size >= narrow->size;
+  return narrow->is_unsigned && wide->size > narrow->size;
+}
+
+static Node *widened_overflow(int operation, Node *lhs, Node *rhs, Node *result, Token *tok) {
+  NodeKind kind = operation == OVF_ADD ? ND_ADD : operation == OVF_SUB ? ND_SUB : ND_MUL;
+  Type *narrow = result->ty->base;
+  Obj *where = new_lvar("", result->ty);
+  Obj *exact = new_lvar("", ty_int128);
+  Node *point = new_binary(ND_ASSIGN, new_var_node(where, tok), result, tok);
+  Node *compute = new_binary(ND_ASSIGN, new_var_node(exact, tok),
+                             new_binary(kind, new_cast(lhs, ty_int128), new_cast(rhs, ty_int128), tok), tok);
+  Node *store = new_binary(ND_ASSIGN, new_unary(ND_DEREF, new_var_node(where, tok), tok),
+                           new_cast(new_var_node(exact, tok), narrow), tok);
+  Node *differs = new_binary(ND_NE, new_cast(new_cast(new_var_node(exact, tok), narrow), ty_int128),
+                             new_var_node(exact, tok), tok);
+  return new_binary(ND_COMMA, point,
+                    new_binary(ND_COMMA, compute, new_binary(ND_COMMA, store, differs, tok), tok), tok);
+}
+
+static Node *overflow_builtin(Token **rest, Token *tok) {
+  static const struct { const char *name; int operation; } operations[] = {
+    {"add", OVF_ADD}, {"sub", OVF_SUB}, {"mul", OVF_MUL},
+  };
+  Type *named[] = {NULL, ty_int, ty_long, ty_llong, ty_uint, ty_ulong, ty_ullong};
+  static const char *spellings[][2] = {{"", ""}, {"s", ""}, {"s", "l"}, {"s", "ll"},
+                                       {"u", ""}, {"u", "l"}, {"u", "ll"}};
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 7; j++) {
+      char name[40];
+      snprintf(name, sizeof(name), "__builtin_%s%s%s_overflow", spellings[j][0],
+               operations[i].name, spellings[j][1]);
+      if (!equal(tok, name))
+        continue;
+
+      Token *start = tok;
+      tok = skip(tok->next, "(");
+      Node *lhs = assign(&tok, tok);
+      tok = skip(tok, ",");
+      Node *rhs = assign(&tok, tok);
+      tok = skip(tok, ",");
+      Node *result = assign(&tok, tok);
+      *rest = skip(tok, ")");
+
+      add_type(lhs);
+      add_type(rhs);
+      add_type(result);
+      if (named[j]) {
+        lhs = new_cast(lhs, named[j]);
+        rhs = new_cast(rhs, named[j]);
+      }
+      if (!is_integer(lhs->ty) || !is_integer(rhs->ty))
+        error_tok(start, "integer operands are required");
+      if (result->ty->kind != TY_PTR || !is_integer(result->ty->base))
+        error_tok(start, "a pointer to an integer is required");
+      Type *ty = result->ty->base;
+      if (lhs->ty->size > 8 || rhs->ty->size > 8 || ty->size > 8)
+        error_tok(start, "overflow checks wider than 64 bits are unsupported");
+
+      if (ty->size < 4 || !holds_all_of(ty, lhs->ty) || !holds_all_of(ty, rhs->ty))
+        return widened_overflow(operations[i].operation, lhs, rhs, result, start);
+      Node *node = new_node(ND_OVERFLOW, start);
+      node->fclass = operations[i].operation;
+      node->lhs = new_cast(lhs, ty);
+      node->rhs = new_cast(rhs, ty);
+      node->cas_addr = result;
+      return node;
+    }
+  }
+  return NULL;
+}
+
 static Node *builtin_call(Token **rest, Token *tok) {
   Token *start = tok;
 
@@ -4117,22 +4191,9 @@ static Node *builtin_call(Token **rest, Token *tok) {
   // __builtin_{add,sub,mul}_overflow(a, b, &result): the result is written
   // through the pointer and the value is 1 when the arithmetic wrapped. The
   // pointer is the same field the atomic builtins use for their object.
-  if (equal(tok, "__builtin_add_overflow") ||
-      equal(tok, "__builtin_sub_overflow") ||
-      equal(tok, "__builtin_mul_overflow")) {
-    Node *node = new_node(ND_OVERFLOW, start);
-    node->fclass = equal(tok, "__builtin_add_overflow") ? OVF_ADD
-                   : equal(tok, "__builtin_sub_overflow") ? OVF_SUB
-                                                          : OVF_MUL;
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_addr = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
+  Node *overflow = overflow_builtin(rest, tok);
+  if (overflow)
+    return overflow;
 
   if (equal(tok, "__builtin_memcpy") || equal(tok, "__builtin_memmove") ||
       equal(tok, "__builtin_memset")) {
