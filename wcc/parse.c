@@ -158,6 +158,7 @@ static Node *expr_stmt(Token **rest, Token *tok);
 static Node *expr(Token **rest, Token *tok);
 static int64_t eval(Node *node);
 static int64_t eval2(Node *node, char ***label);
+static int64_t wrap_to_type(uint64_t val, Type *ty);
 static int64_t eval_rval(Node *node, char ***label);
 static bool is_const_expr(Node *node);
 static Node *assign(Token **rest, Token *tok);
@@ -1585,12 +1586,12 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
       if (mem->is_bitfield) {
         Node *expr = init->children[mem->idx]->expr;
         if (!expr)
-          break;
+          continue;
 
         char *loc = buf + offset + mem->offset;
         uint64_t oldval = read_buf(loc, mem->ty->size);
-        uint64_t newval = eval(expr);
-        uint64_t mask = (1L << mem->bit_width) - 1;
+        uint64_t newval = eval(new_cast(expr, mem->ty));
+        uint64_t mask = mem->bit_width == 64 ? ~0ull : (1ull << mem->bit_width) - 1;
         uint64_t combined = oldval | ((newval & mask) << mem->bit_offset);
         write_buf(loc, combined, mem->ty->size);
       } else {
@@ -1616,19 +1617,23 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
     return cur;
   }
 
-  if (ty->kind == TY_DOUBLE) {
+  if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
     *(double *)(buf + offset) = eval_double(init->expr);
     return cur;
   }
 
   char **label = NULL;
   eval_gave_label = false;
-  uint64_t val = eval2(init->expr, &label);
+  Node *expr = is_integer(ty) ? new_cast(init->expr, ty) : init->expr;
+  uint64_t val = eval2(expr, &label);
 
   if (!label) {
     write_buf(buf + offset, val, ty->size);
     return cur;
   }
+
+  if (ty->size != target.ptr_size)
+    error_tok(expr->tok, "an address does not fit in an initializer of %d bytes", ty->size);
 
   Relocation *rel = calloc(1, sizeof(Relocation));
   rel->offset = offset;
@@ -1827,6 +1832,9 @@ static Node *stmt(Token **rest, Token *tok) {
     Node *node = new_node(ND_SWITCH, tok);
     tok = skip(tok->next, "(");
     node->cond = expr(&tok, tok);
+    add_type(node->cond);
+    if (is_integer(node->cond->ty))
+      node->cond = promote_integer(node->cond);
     tok = skip(tok, ")");
 
     Node *sw = current_switch;
@@ -1847,13 +1855,14 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray case");
 
     Node *node = new_node(ND_CASE, tok);
-    int begin = const_expr(&tok, tok->next);
-    int end;
+    Type *controlling = current_switch->cond->ty;
+    int64_t begin = wrap_to_type(const_expr(&tok, tok->next), controlling);
+    int64_t end;
 
     if (equal(tok, "...")) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      end = const_expr(&tok, tok->next);
-      if (end < begin)
+      end = wrap_to_type(const_expr(&tok, tok->next), controlling);
+      if (controlling->is_unsigned ? (uint64_t)end < (uint64_t)begin : end < begin)
         error_tok(tok, "empty case range specified");
     } else {
       end = begin;
@@ -2099,29 +2108,101 @@ static int64_t eval(Node *node) {
 // is a pointer to a global variable and n is a postiive/negative
 // number. The latter form is accepted only as an initialization
 // expression for a global variable.
+static int64_t wrap_to_type(uint64_t val, Type *ty) {
+  if (ty->kind == TY_BOOL)
+    return val != 0;
+  switch (ty->size) {
+  case 1: return ty->is_unsigned ? (int64_t)(uint8_t)val : (int64_t)(int8_t)val;
+  case 2: return ty->is_unsigned ? (int64_t)(uint16_t)val : (int64_t)(int16_t)val;
+  case 4: return ty->is_unsigned ? (int64_t)(uint32_t)val : (int64_t)(int32_t)val;
+  }
+  return (int64_t)val;
+}
+
+static bool eval_truth(Node *node) {
+  add_type(node);
+  return is_flonum(node->ty) ? eval_double(node) != 0 : eval(node) != 0;
+}
+
+static bool eval_comparison(Node *node) {
+  if (is_flonum(node->lhs->ty)) {
+    double lhs = eval_double(node->lhs);
+    double rhs = eval_double(node->rhs);
+    switch (node->kind) {
+    case ND_EQ: return lhs == rhs;
+    case ND_NE: return lhs != rhs;
+    case ND_LT: return lhs < rhs;
+    default: return lhs <= rhs;
+    }
+  }
+  int64_t lhs = eval(node->lhs);
+  int64_t rhs = eval(node->rhs);
+  bool is_unsigned = node->lhs->ty->is_unsigned;
+  switch (node->kind) {
+  case ND_EQ: return lhs == rhs;
+  case ND_NE: return lhs != rhs;
+  case ND_LT: return is_unsigned ? (uint64_t)lhs < (uint64_t)rhs : lhs < rhs;
+  default: return is_unsigned ? (uint64_t)lhs <= (uint64_t)rhs : lhs <= rhs;
+  }
+}
+
+static int64_t eval_division(Node *node) {
+  int64_t lhs = eval(node->lhs);
+  int64_t rhs = eval(node->rhs);
+  if (rhs == 0)
+    error_tok(node->tok, "division by zero in a constant expression");
+  if (node->ty->is_unsigned)
+    return node->kind == ND_DIV ? (int64_t)((uint64_t)lhs / (uint64_t)rhs)
+                                : (int64_t)((uint64_t)lhs % (uint64_t)rhs);
+  if (rhs == -1)
+    return node->kind == ND_DIV ? wrap_to_type(-(uint64_t)lhs, node->ty) : 0;
+  return node->kind == ND_DIV ? lhs / rhs : lhs % rhs;
+}
+
+static int64_t eval_shift(Node *node) {
+  int64_t lhs = eval(node->lhs);
+  int64_t count = eval(node->rhs);
+  if (count < 0 || count >= node->ty->size * 8)
+    error_tok(node->tok, "a constant shift past the width of its type");
+  if (node->kind == ND_SHL)
+    return wrap_to_type((uint64_t)lhs << count, node->ty);
+  return node->ty->is_unsigned ? (int64_t)((uint64_t)lhs >> count) : lhs >> count;
+}
+
+static int64_t eval_cast(Node *node, char ***label) {
+  if (is_flonum(node->lhs->ty)) {
+    double val = eval_double(node->lhs);
+    if (node->ty->kind == TY_BOOL)
+      return val != 0;
+    if (node->ty->is_unsigned && node->ty->size == 8 && val >= 9223372036854775808.0)
+      return (int64_t)(uint64_t)val;
+    return wrap_to_type((uint64_t)(int64_t)val, node->ty);
+  }
+  int64_t val = eval2(node->lhs, label);
+  return is_integer(node->ty) ? wrap_to_type((uint64_t)val, node->ty) : val;
+}
+
 static int64_t eval2(Node *node, char ***label) {
   add_type(node);
 
   if (is_flonum(node->ty))
     return eval_double(node);
 
+  if (node->ty->kind == TY_INT128 && node->kind != ND_CAST && node->kind != ND_NUM)
+    error_tok(node->tok, "constant arithmetic on 128-bit integers is not supported");
+
   switch (node->kind) {
   case ND_ADD:
-    return eval2(node->lhs, label) + eval(node->rhs);
+    return wrap_to_type((uint64_t)eval2(node->lhs, label) + (uint64_t)eval(node->rhs), node->ty);
   case ND_SUB:
-    return eval2(node->lhs, label) - eval(node->rhs);
+    return wrap_to_type((uint64_t)eval2(node->lhs, label) - (uint64_t)eval(node->rhs), node->ty);
   case ND_MUL:
-    return eval(node->lhs) * eval(node->rhs);
+    return wrap_to_type((uint64_t)eval(node->lhs) * (uint64_t)eval(node->rhs), node->ty);
   case ND_DIV:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) / eval(node->rhs);
-    return eval(node->lhs) / eval(node->rhs);
-  case ND_NEG:
-    return -eval(node->lhs);
   case ND_MOD:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) % eval(node->rhs);
-    return eval(node->lhs) % eval(node->rhs);
+    return eval_division(node);
+  case ND_NEG:
+    return wrap_to_type(-(uint64_t)eval(node->lhs), node->ty);
   case ND_BITAND:
     return eval(node->lhs) & eval(node->rhs);
   case ND_BITOR:
@@ -2129,46 +2210,27 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_BITXOR:
     return eval(node->lhs) ^ eval(node->rhs);
   case ND_SHL:
-    return eval(node->lhs) << eval(node->rhs);
   case ND_SHR:
-    if (node->ty->is_unsigned && node->ty->size == 8)
-      return (uint64_t)eval(node->lhs) >> eval(node->rhs);
-    return eval(node->lhs) >> eval(node->rhs);
+    return eval_shift(node);
   case ND_EQ:
-    return eval(node->lhs) == eval(node->rhs);
   case ND_NE:
-    return eval(node->lhs) != eval(node->rhs);
   case ND_LT:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) < eval(node->rhs);
-    return eval(node->lhs) < eval(node->rhs);
   case ND_LE:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) <= eval(node->rhs);
-    return eval(node->lhs) <= eval(node->rhs);
+    return eval_comparison(node);
   case ND_COND:
-    return eval(node->cond) ? eval2(node->then, label) : eval2(node->els, label);
+    return eval_truth(node->cond) ? eval2(node->then, label) : eval2(node->els, label);
   case ND_COMMA:
     return eval2(node->rhs, label);
   case ND_NOT:
-    return !eval(node->lhs);
+    return !eval_truth(node->lhs);
   case ND_BITNOT:
-    return ~eval(node->lhs);
+    return wrap_to_type(~(uint64_t)eval(node->lhs), node->ty);
   case ND_LOGAND:
-    return eval(node->lhs) && eval(node->rhs);
+    return eval_truth(node->lhs) && eval_truth(node->rhs);
   case ND_LOGOR:
-    return eval(node->lhs) || eval(node->rhs);
-  case ND_CAST: {
-    int64_t val = eval2(node->lhs, label);
-    if (is_integer(node->ty)) {
-      switch (node->ty->size) {
-      case 1: return node->ty->is_unsigned ? (uint8_t)val : (int8_t)val;
-      case 2: return node->ty->is_unsigned ? (uint16_t)val : (int16_t)val;
-      case 4: return node->ty->is_unsigned ? (uint32_t)val : (int32_t)val;
-      }
-    }
-    return val;
-  }
+    return eval_truth(node->lhs) || eval_truth(node->rhs);
+  case ND_CAST:
+    return eval_cast(node, label);
   case ND_ADDR:
     return eval_rval(node->lhs, label);
   case ND_LABEL_VAL:
@@ -2219,6 +2281,7 @@ static bool is_const_expr(Node *node) {
   case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+  case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
@@ -2234,7 +2297,7 @@ static bool is_const_expr(Node *node) {
   case ND_COND:
     if (!is_const_expr(node->cond))
       return false;
-    return is_const_expr(eval(node->cond) ? node->then : node->els);
+    return is_const_expr(eval_truth(node->cond) ? node->then : node->els);
   case ND_COMMA:
     return is_const_expr(node->rhs);
   case ND_NEG:
@@ -2254,15 +2317,7 @@ int64_t const_expr(Token **rest, Token *tok) {
   return eval(node);
 }
 
-static double eval_double(Node *node) {
-  add_type(node);
-
-  if (is_integer(node->ty)) {
-    if (node->ty->is_unsigned)
-      return (unsigned long)eval(node);
-    return eval(node);
-  }
-
+static double eval_double_operation(Node *node) {
   switch (node->kind) {
   case ND_ADD:
     return eval_double(node->lhs) + eval_double(node->rhs);
@@ -2275,18 +2330,29 @@ static double eval_double(Node *node) {
   case ND_NEG:
     return -eval_double(node->lhs);
   case ND_COND:
-    return eval_double(node->cond) ? eval_double(node->then) : eval_double(node->els);
+    return eval_truth(node->cond) ? eval_double(node->then) : eval_double(node->els);
   case ND_COMMA:
     return eval_double(node->rhs);
   case ND_CAST:
-    if (is_flonum(node->lhs->ty))
-      return eval_double(node->lhs);
-    return eval(node->lhs);
+    return eval_double(node->lhs);
   case ND_NUM:
     return node->fval;
   }
 
   error_tok(node->tok, "not a compile-time constant");
+}
+
+static double eval_double(Node *node) {
+  add_type(node);
+
+  if (is_integer(node->ty)) {
+    if (node->ty->is_unsigned)
+      return (uint64_t)eval(node);
+    return eval(node);
+  }
+
+  double val = eval_double_operation(node);
+  return node->ty->kind == TY_FLOAT ? (float)val : val;
 }
 
 // Convert op= operators to expressions containing an assignment.
@@ -2772,8 +2838,11 @@ static Node *cast(Token **rest, Token *tok) {
 //       | "&&" ident
 //       | postfix
 static Node *unary(Token **rest, Token *tok) {
-  if (equal(tok, "+"))
-    return cast(rest, tok->next);
+  if (equal(tok, "+")) {
+    Node *operand = cast(rest, tok->next);
+    add_type(operand);
+    return is_integer(operand->ty) ? promote_integer(operand) : operand;
+  }
 
   if (equal(tok, "-"))
     return new_unary(ND_NEG, cast(rest, tok->next), tok);

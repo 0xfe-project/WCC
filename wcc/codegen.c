@@ -3059,7 +3059,7 @@ static E *gen_expr(Node *node) {
       OP(nj_op_store(out, mem_ty(mf), e_local(addr->idx, aty),
                      store_value(merged, mem_ty(mf)), 0, 0));
       e_free(addr);
-      return e_local((uint32_t)t, local_ty[t]);
+      return extract_bits(e_local((uint32_t)t, local_ty[t]), mf, 0, mem->bit_width);
     }
     OP(nj_op_store(out, mem_ty(node->lhs->ty), addr,
                    store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty)), 0, 0));

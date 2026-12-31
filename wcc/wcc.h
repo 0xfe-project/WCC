@@ -410,19 +410,20 @@ struct Node {
   Node *default_case;
 
   // Case
-  long begin;
-  long end;
+  int64_t begin;
+  int64_t end;
 
   // "asm" string literal
   char *asm_str;
 
   // Atomic compare-and-swap
   // ND_ATOMIC_RMW: which read-modify-write ("Add", "Sub", "And", "Or", "Xor",
-  // "Xchg", "Store"). The GNU builtins differ only in this name.
+  // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;
+  bool yields_new;
 
   // Atomic op= operators
   Obj *atomic_addr;
@@ -568,6 +569,7 @@ Type *struct_type(void);
 void add_type(Node *node);
 
 //
+Node *promote_integer(Node *node);
 // align.c (njvm-cc: align_to lived in codegen.c, which is not ported)
 //
 

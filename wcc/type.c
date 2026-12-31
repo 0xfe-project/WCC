@@ -185,6 +185,31 @@ static Type *get_common_type(Type *ty1, Type *ty2) {
   return u ? ty_uint : ty_int;
 }
 
+static Member *source_bitfield(Node *node) {
+  switch (node->kind) {
+  case ND_MEMBER:
+    return node->member->is_bitfield ? node->member : NULL;
+  case ND_ASSIGN:
+    return source_bitfield(node->lhs);
+  case ND_COMMA:
+    return source_bitfield(node->rhs);
+  }
+  return NULL;
+}
+
+static Node *promote_bitfield(Node *node) {
+  Member *field = source_bitfield(node);
+  if (!field || field->bit_width > 32)
+    return node;
+  bool stays_unsigned = field->bit_width == 32 && field->ty->is_unsigned;
+  return new_cast(node, stays_unsigned ? ty_uint : ty_int);
+}
+
+Node *promote_integer(Node *node) {
+  Node *promoted = promote_bitfield(node);
+  return new_cast(promoted, get_common_type(ty_int, promoted->ty));
+}
+
 // For many binary operators, we implicitly promote operands so that
 // both operands have the same type. Any integral type smaller than
 // int is always promoted to int. If the type of one operand is larger
@@ -193,9 +218,26 @@ static Type *get_common_type(Type *ty1, Type *ty2) {
 //
 // This operation is called the "usual arithmetic conversion".
 static void usual_arith_conv(Node **lhs, Node **rhs) {
+  *lhs = promote_bitfield(*lhs);
+  *rhs = promote_bitfield(*rhs);
   Type *ty = get_common_type((*lhs)->ty, (*rhs)->ty);
   *lhs = new_cast(*lhs, ty);
   *rhs = new_cast(*rhs, ty);
+}
+
+static Type *atomic_value_type(Node *object) {
+  if (object->ty->kind != TY_PTR)
+    error_tok(object->tok, "pointer expected");
+  if (!object->ty->base->is_atomic)
+    return object->ty->base;
+  Type *value = copy_type(object->ty->base);
+  value->is_atomic = false;
+  return value;
+}
+
+static Node *atomic_operand(Node *value, Node *object) {
+  Type *ty = atomic_value_type(object);
+  return ty->kind == TY_STRUCT || ty->kind == TY_UNION ? value : new_cast(value, ty);
 }
 
 void add_type(Node *node) {
@@ -230,12 +272,10 @@ void add_type(Node *node) {
     usual_arith_conv(&node->lhs, &node->rhs);
     node->ty = node->lhs->ty;
     return;
-  case ND_NEG: {
-    Type *ty = get_common_type(ty_int, node->lhs->ty);
-    node->lhs = new_cast(node->lhs, ty);
-    node->ty = ty;
+  case ND_NEG:
+    node->lhs = promote_integer(node->lhs);
+    node->ty = node->lhs->ty;
     return;
-  }
   case ND_ASSIGN:
     if (node->lhs->ty->kind == TY_ARRAY)
       error_tok(node->lhs->tok, "not an lvalue");
@@ -261,6 +301,7 @@ void add_type(Node *node) {
   case ND_BITNOT:
   case ND_SHL:
   case ND_SHR:
+    node->lhs = promote_integer(node->lhs);
     node->ty = node->lhs->ty;
     return;
   case ND_VAR:
@@ -270,6 +311,8 @@ void add_type(Node *node) {
   case ND_COND:
     if (node->then->ty->kind == TY_VOID || node->els->ty->kind == TY_VOID) {
       node->ty = ty_void;
+    } else if (node->then->ty->kind == TY_STRUCT || node->then->ty->kind == TY_UNION) {
+      node->ty = node->then->ty;
     } else {
       usual_arith_conv(&node->then, &node->els);
       node->ty = node->then->ty;
