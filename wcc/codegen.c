@@ -3254,7 +3254,8 @@ static E *gen_expr(Node *node) {
       last = last->next;
     if (!last)
       return e_i32(0);
-    return gen_expr(last->lhs);
+    E *value = gen_expr(last->lhs);
+    return native_link && is_scalar(last->lhs->ty) ? to_temp(value) : value;
   }
 
   case ND_LABEL_VAL:
@@ -3699,6 +3700,12 @@ static void resolve_relocations(Obj *prog) {
   }
 }
 
+static FrameRegion *place_of(FrameRegion *region) {
+  while (region->joins_parent)
+    region = region->parent;
+  return region;
+}
+
 static void assign_lvar_offsets(Obj *prog) {
   for (Obj *fn = prog; fn; fn = fn->next) {
     if (!fn->is_function || !fn->is_definition)
@@ -3729,21 +3736,32 @@ static void assign_lvar_offsets(Obj *prog) {
       continue;
     }
 
-    int bottom = 0;
     int align_max = 16;
     for (Obj *var = fn->locals; var; var = var->next) {
+      if (native_link && !var->in_frame)
+        continue;
       int align = var->align < 1 ? 1 : var->align;
       if (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && align < 16)
         align = 16;
       if (align > align_max)
         align_max = align;
-      bottom += var->ty->size;
-      bottom = align_to(bottom, align);
-      var->offset = bottom; // from the top of the frame, for now
+      FrameRegion *region = var->region = place_of(var->region);
+      region->size = align_to(region->size + var->ty->size, align);
+      var->offset = region->size; // from the top of its region, for now
     }
-    int frame = align_to(bottom, align_max);
+    int frame = 0;
+    for (FrameRegion *r = fn->regions; r; r = r->next) {
+      if (r->parent) {
+        FrameRegion *around = place_of(r->parent);
+        r->top = align_to(around->top + around->size, align_max);
+      }
+      if (frame < r->top + r->size)
+        frame = r->top + r->size;
+    }
+    frame = align_to(frame, align_max);
     for (Obj *var = fn->locals; var; var = var->next)
-      var->offset = frame - var->offset;
+      if (!native_link || var->in_frame)
+        var->offset = frame - var->region->top - var->offset;
     if (uses_i128)
       frame = align_to(frame, 16) + I128_SCRATCH_SLOTS * 16;
     fn->stack_size = frame;

@@ -149,6 +149,17 @@ Token *preprocess(Token *tok);
 //
 
 typedef struct Obj Obj;
+// The locals of a block. Blocks beside each other never hold their variables
+// at the same time, so they take the same bytes of the frame.
+typedef struct FrameRegion FrameRegion;
+struct FrameRegion {
+  FrameRegion *next;
+  FrameRegion *parent;
+  bool joins_parent;
+  int size;
+  int top;
+};
+
 struct Obj {
   Obj *next;
   char *name;
@@ -158,6 +169,7 @@ struct Obj {
   int align;
 
   int offset;
+  FrameRegion *region;
   // Set when this variable has to keep a place in the frame instead of living in
   // a wasm local -- which is a register. Three reasons put it there: its address
   // is taken anywhere in the function (whatever took it keeps pointing at that
@@ -226,6 +238,7 @@ struct Obj {
   Obj *params;
   Node *body;
   Obj *locals;
+  FrameRegion *regions;
   Obj *va_area;
   // Where a variadic function keeps the argument buffer pointer the caller
   // passed as its last parameter. See include/stdarg.h.

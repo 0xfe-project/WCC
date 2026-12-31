@@ -184,6 +184,47 @@ static int align_down(int n, int align) {
   return align_to(n - align + 1, align);
 }
 
+static FrameRegion outside_functions;
+static FrameRegion *region = &outside_functions;
+static FrameRegion **next_region = &outside_functions.next;
+
+static void enter_region(void) {
+  if (!native_link)
+    return;
+  FrameRegion *r = zeroed(sizeof(FrameRegion));
+  r->parent = region;
+  *next_region = r;
+  next_region = &r->next;
+  region = r;
+}
+
+static void leave_region(bool joins_parent) {
+  if (!native_link)
+    return;
+  region->joins_parent = joins_parent;
+  region = region->parent;
+}
+
+// The value of a statement expression is read after its block has ended, so one
+// that is a place keeps its block's variables with the block around it.
+static bool value_is_a_place(Node *body) {
+  while (body && body->next)
+    body = body->next;
+  if (!body || body->kind != ND_EXPR_STMT)
+    return false;
+  add_type(body->lhs);
+  switch (body->lhs->ty->kind) {
+  case TY_STRUCT:
+  case TY_UNION:
+  case TY_ARRAY:
+  case TY_VLA:
+  case TY_INT128:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static void enter_scope(void) {
   Scope *sc = zeroed(sizeof(Scope));
   sc->next = scope;
@@ -329,6 +370,7 @@ static Obj *new_var(char *name, Type *ty) {
 static Obj *new_lvar(char *name, Type *ty) {
   Obj *var = new_var(name, ty);
   var->is_local = true;
+  var->region = region;
   var->next = locals;
   locals = var;
   return var;
@@ -2098,8 +2140,12 @@ static Node *stmt(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "{"))
-    return compound_stmt(rest, tok->next);
+  if (equal(tok, "{")) {
+    enter_region();
+    Node *node = compound_stmt(rest, tok->next);
+    leave_region(false);
+    return node;
+  }
 
   return expr_stmt(rest, tok);
 }
@@ -4281,7 +4327,9 @@ static Node *primary(Token **rest, Token *tok) {
 
   if (equal(tok, "(") && equal(tok->next, "{")) {
     Node *node = new_node(ND_STMT_EXPR, tok);
+    enter_region();
     node->body = compound_stmt(&tok, tok->next->next)->body;
+    leave_region(value_is_a_place(node->body));
     *rest = skip(tok, ")");
     return node;
   }
@@ -4593,6 +4641,8 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   current_fn = fn;
   locals = NULL;
+  region = fn->regions = zeroed(sizeof(FrameRegion));
+  next_region = &region->next;
   enter_scope();
   create_param_lvars(ty->params);
 
