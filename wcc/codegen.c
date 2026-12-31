@@ -2934,54 +2934,17 @@ static E *gen_expr(Node *node) {
   case ND_OVERFLOW: {
     Type *ty = node->lhs->ty;
     const char *ity = ir_ty(ty);
-    bool sgn = !ty->is_unsigned;
-    bool wide = ty->size == 8;
     E *addr = to_temp(gen_expr(node->cas_addr));
-    int a = new_temp(ity), b = new_temp(ity);
-    set_local((uint32_t)a, as_type(gen_expr(node->lhs), ity));
-    set_local((uint32_t)b, as_type(gen_expr(node->rhs), ity));
-    const char *op = node->fclass == OVF_ADD   ? "Add"
-                     : node->fclass == OVF_SUB ? "Sub"
-                                               : "Mul";
-#define A e_local((uint32_t)a, ity)
-#define B e_local((uint32_t)b, ity)
-#define RES e_binary(op, ity, A, B)
-#define IZERO as_type(wide ? e_i64(0) : e_i32(0), ity)
-    OP(nj_op_store(out, mem_ty(ty), addr, store_value(RES, mem_ty(ty)), 0, 0));
+    E *lhs = to_temp(as_type(gen_expr(node->lhs), ity));
+    E *rhs = as_type(gen_expr(node->rhs), ity);
+    int value = new_temp(ity), overflowed = new_temp("I32");
+    OP(nj_op_overflow_arith(out, (uint32_t)node->fclass, ity, lhs, rhs, (uint32_t)value,
+                            (uint32_t)overflowed));
+    e_free(lhs);
+    e_free(rhs);
+    OP(nj_op_store(out, mem_ty(ty), addr, store_value(e_local((uint32_t)value, ity), mem_ty(ty)), 0, 0));
     e_free(addr);
-
-    if (!sgn && node->fclass == OVF_ADD)
-      return cmp_("Lt", ity, RES, A); // a sum that wrapped is below an operand
-    if (!sgn && node->fclass == OVF_SUB)
-      return cmp_("Lt", ity, A, B);
-    if (!sgn)
-      // (a * b) / a == b holds exactly when the multiplication did not wrap, and
-      // a == 0 wraps nothing (and is the division that would trap).
-      return guarded("I32", cmp_("Eq", ity, A, IZERO), e_i32(0),
-                     cmp_("Ne", ity, e_binary("Div", ity, RES, A), B));
-    // Signed: the result's sign differs from what the operation would give.
-    if (node->fclass == OVF_ADD)
-      return or_(and_(cmp_("Gt", ity, B, IZERO), cmp_("Lt", ity, RES, A)),
-                 and_(cmp_("Lt", ity, B, IZERO), cmp_("Gt", ity, RES, A)));
-    if (node->fclass == OVF_SUB)
-      return or_(and_(cmp_("Gt", ity, B, IZERO), cmp_("Gt", ity, RES, A)),
-                 and_(cmp_("Lt", ity, B, IZERO), cmp_("Lt", ity, RES, A)));
-    int overflowed = new_temp("I32");
-    uint32_t l_end = fresh_label(), l_divides = fresh_label();
-    set_local((uint32_t)overflowed, e_i32(0));
-    OP(nj_op_jmpif(out, cmp_("Eq", ity, A, IZERO), l_end));
-    OP(nj_op_jmpif(out, cmp_("Ne", ity, A, as_type(wide ? e_i64(-1) : e_i32(-1), ity)), l_divides));
-    set_local((uint32_t)overflowed,
-              cmp_("Eq", ity, B, as_type(wide ? e_i64(INT64_MIN) : e_i32(INT32_MIN), ity)));
-    OP(nj_op_jmp(out, l_end));
-    OP(nj_op_label(out, l_divides));
-    set_local((uint32_t)overflowed, cmp_("Ne", ity, e_binary("Div", ity, RES, A), B));
-    OP(nj_op_label(out, l_end));
     return e_local((uint32_t)overflowed, "I32");
-#undef A
-#undef B
-#undef RES
-#undef IZERO
   }
 
   case ND_MEMCPY:

@@ -354,6 +354,14 @@ void nj_op_memorysize(NirFuncBuf *fb) {
   nir_push_record(&fb->ops, NIR_OP_MEMORY_SIZE, NULL, 0);
 }
 
+void nj_op_overflow_arith(NirFuncBuf *fb, uint32_t operation, const char *ty, const E *lhs, const E *rhs,
+                          uint32_t value, uint32_t overflowed) {
+  uint32_t lhs_id = nj_emit_expr(fb, lhs);
+  uint32_t rhs_id = nj_emit_expr(fb, rhs);
+  uint32_t p[6] = { operation, nir_type_id(ty), lhs_id, rhs_id, value, overflowed };
+  nir_push_record(&fb->ops, NIR_OP_OVERFLOW_ARITH, p, 6);
+}
+
 void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
                   const E *val, const E *replacement, int32_t dest) {
   uint32_t ptr_id = ptr ? nj_emit_expr(fb, ptr) : NIR_NONE_U32;

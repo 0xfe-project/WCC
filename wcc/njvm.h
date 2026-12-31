@@ -113,6 +113,7 @@
 #define NIR_OP_RETURN_CALL     0x0125u
 #define NIR_OP_RETURN_CALL_C   0x0126u
 #define NIR_OP_RETURN_CALL_C_INDIRECT 0x0127u
+#define NIR_OP_OVERFLOW_ARITH  0x0128u
 #define NIR_OP_GPU_BARRIER     0x0130u
 
 // GPU barrier kind & scope discriminants (mirrors NJVM/njvm-io/src/wire.rs)
@@ -263,6 +264,8 @@ void nj_op_memorygrow(NirFuncBuf *fb, const E *delta);
 void nj_op_memorysize(NirFuncBuf *fb);
 void nj_op_atomic(NirFuncBuf *fb, const char *op, uint32_t width, uint32_t offset, const E *ptr,
                   const E *val, const E *replacement, int32_t dest);
+void nj_op_overflow_arith(NirFuncBuf *fb, uint32_t operation, const char *ty, const E *lhs, const E *rhs,
+                          uint32_t value, uint32_t overflowed);
 void nj_op_setjmp(NirFuncBuf *fb, const E *buf, uint32_t dest);
 void nj_op_longjmp(NirFuncBuf *fb, const E *buf, const E *val);
 void nj_op_call(NirFuncBuf *fb, uint32_t func, E *const *args, size_t nargs);

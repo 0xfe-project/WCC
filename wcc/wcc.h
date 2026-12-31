@@ -369,7 +369,7 @@ enum {
 // Which operation a ND_OVERFLOW node performs. It writes its result through a
 // pointer and yields 1 when the mathematical result did not fit.
 enum {
-  OVF_ADD = 1,
+  OVF_ADD,
   OVF_SUB,
   OVF_MUL,
 };
