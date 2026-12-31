@@ -98,7 +98,6 @@ static struct DataSeg *data_segs;
 static int ndata_segs;
 static Obj *ctor_obj; /* __wasm_call_ctors provided function */
 
-// C label name -> IR label id.
 typedef struct {
   const char *name;
   uint32_t id;
@@ -147,7 +146,6 @@ static LabelFixup *label_fixups;
 static int nlabel_fixups;
 static int label_fixup_cap;
 
-// case node -> IR label id.
 typedef struct {
   Node *node;
   uint32_t id;
@@ -450,7 +448,7 @@ static const char *mem_ty(Type *ty) {
 typedef struct {
   const char **params;
   int nparams;
-  const char *result; // NULL for a void return
+  const char *result;
 } Sig;
 
 static Sig *sigs;
@@ -1181,7 +1179,6 @@ static void push_static_label_ref(Obj *fn, const char *name) {
   nstatic_label_refs++;
 }
 
-// A &&L value as an expression.
 static E *e_label_addr(uint32_t id) {
   E *e = e_new(E_LABELADDR, "I32");
   e->idx = id;
@@ -1404,7 +1401,6 @@ static E *load_bitfield(Node *node, E *addr) {
   return extract_bits(gen_load(node, node->ty, addr), node->ty, mem->bit_offset, mem->bit_width);
 }
 
-// A constant of the given IR type, from a 64-bit pattern.
 static E *wide_const(uint64_t v, const char *ty) {
   if (!strcmp(ty, "I64") || !strcmp(ty, "U64"))
     return as_type(e_i64((int64_t)v), ty);
@@ -1455,7 +1451,6 @@ static const char *binary_op_name(NodeKind kind) {
   }
 }
 
-// Convert an expression to `want` unless it already has that type.
 static E *as_type(E *e, const char *want) {
   if (!strcmp(e->ty, want))
     return e;
@@ -1491,7 +1486,6 @@ static E *truthy(E *v) {
   return e_binary("Ne", v->ty, v, zero_of(v->ty));
 }
 
-// Is it zero -- what a branch on "not" asks.
 static E *falsy(E *v) {
   return e_binary("Eq", v->ty, v, zero_of(v->ty));
 }
@@ -1832,16 +1826,13 @@ static E *i128_udivmod_pair(int nlo, int nhi, int dlo, int dhi, bool want_rem) {
   OP(nj_op_label(out, l_loop));
   OP(nj_op_jmpif(out, cmp_("Le", "I32", e_local((uint32_t)cnt, "I32"), e_i32(0)), l_done));
 
-  // top_bit = ahi >> 63
   int top = new_temp("U64");
   set_local((uint32_t)top, e_binary("Shr", "U64", e_local((uint32_t)ahi, "U64"), as_type(e_i64(63), "U64")));
-  // a <<= 1
   set_local((uint32_t)ahi,
             e_binary("Or", "U64",
                      e_binary("Shl", "U64", e_local((uint32_t)ahi, "U64"), as_type(e_i64(1), "U64")),
                      e_binary("Shr", "U64", e_local((uint32_t)alo, "U64"), as_type(e_i64(63), "U64"))));
   set_local((uint32_t)alo, e_binary("Shl", "U64", e_local((uint32_t)alo, "U64"), as_type(e_i64(1), "U64")));
-  // r = (r << 1) | top
   set_local((uint32_t)rhi,
             e_binary("Or", "U64",
                      e_binary("Shl", "U64", e_local((uint32_t)rhi, "U64"), as_type(e_i64(1), "U64")),
@@ -1850,14 +1841,12 @@ static E *i128_udivmod_pair(int nlo, int nhi, int dlo, int dhi, bool want_rem) {
             e_binary("Or", "U64",
                      e_binary("Shl", "U64", e_local((uint32_t)rlo, "U64"), as_type(e_i64(1), "U64")),
                      e_local((uint32_t)top, "U64")));
-  // q <<= 1
   set_local((uint32_t)qhi,
             e_binary("Or", "U64",
                      e_binary("Shl", "U64", e_local((uint32_t)qhi, "U64"), as_type(e_i64(1), "U64")),
                      e_binary("Shr", "U64", e_local((uint32_t)qlo, "U64"), as_type(e_i64(63), "U64"))));
   set_local((uint32_t)qlo, e_binary("Shl", "U64", e_local((uint32_t)qlo, "U64"), as_type(e_i64(1), "U64")));
 
-  // if r >= d (i.e. !(r < d)): r -= d; qlo |= 1
   E *r_lt_d = or_(
       cmp_("Lt", "U64", e_local((uint32_t)rhi, "U64"), e_local((uint32_t)dhi, "U64")),
       and_(cmp_("Eq", "U64", e_local((uint32_t)rhi, "U64"), e_local((uint32_t)dhi, "U64")),
@@ -1950,7 +1939,6 @@ static E *gen_binary_i128(Node *node) {
     uint32_t l_zero = fresh_label(), l_big = fresh_label(), l_end = fresh_label();
     OP(nj_op_jmpif(out, cmp_("Eq", "U64", e_local((uint32_t)sh, "U64"), as_type(e_i64(0), "U64")), l_zero));
     OP(nj_op_jmpif(out, cmp_("Ge", "U64", e_local((uint32_t)sh, "U64"), as_type(e_i64(64), "U64")), l_big));
-    // 1 <= sh <= 63
     int inv = new_temp("U64");
     set_local((uint32_t)inv, e_binary("Sub", "U64", as_type(e_i64(64), "U64"), e_local((uint32_t)sh, "U64")));
     if (node->kind == ND_SHL) {
@@ -1977,7 +1965,6 @@ static E *gen_binary_i128(Node *node) {
                         "U64"));
     }
     OP(nj_op_jmp(out, l_end));
-    // sh >= 64
     OP(nj_op_label(out, l_big));
     int s2 = new_temp("U64");
     set_local((uint32_t)s2, e_binary("Sub", "U64", e_local((uint32_t)sh, "U64"), as_type(e_i64(64), "U64")));
@@ -2000,7 +1987,6 @@ static E *gen_binary_i128(Node *node) {
                         "U64"));
     }
     OP(nj_op_jmp(out, l_end));
-    // sh == 0
     OP(nj_op_label(out, l_zero));
     set_local((uint32_t)rlo, e_local((uint32_t)alo, "U64"));
     set_local((uint32_t)rhi, e_local((uint32_t)ahi, "U64"));
@@ -3340,7 +3326,7 @@ static void gen_stmt_inner(Node *node) {
     bool agg = v && is_aggregate(node->lhs->ty);
     int t = -1;
     if (agg) {
-      E *src = to_temp(v); // frees v when it has to make a local
+      E *src = to_temp(v);
       OP(nj_op_memorycopy(out, e_local(0, PTR_TY), src, e_i32(node->lhs->ty->size)));
       e_free(src);
     } else if (v) {
@@ -3944,7 +3930,6 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     OP(nj_op_jmpif(out,
         e_load("I32", as_type(e_i32(INIT_FLAG_ADDR), PTR_TY), 0, 0),
         done));
-    // Mark as initialised.
     OP(nj_op_store(out, "I32", as_type(e_i32(INIT_FLAG_ADDR), PTR_TY),
                    e_i32(1), 0, 0));
     // Copy each passive segment into place, then drop it.
@@ -4183,7 +4168,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   nir_push(&sec_meta, opt_shared_memory ? (uint32_t)tls_global : NIR_NONE_U32);
   nir_push_u64(&sec_meta, (native_link && native_tbss_size > 0) ? (uint64_t)native_tbss_size : 0);
 
-  // types
   nir_push(&sec_meta, (uint32_t)nsigs);
   for (int k = 0; k < nsigs; k++) {
     emit_type_array(&sec_meta, sigs[k].params, sigs[k].nparams);
@@ -4193,7 +4177,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
       nir_push(&sec_meta, 0);
   }
 
-  // imports
   nir_push(&sec_meta, (uint32_t)nimports + (opt_import_memory ? 1u : 0u));
   for (int i = 0; i < nimports; i++) {
     nir_push(&sec_meta, nir_strtab_intern(&strtab, imports[i].module));
@@ -4210,7 +4193,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, opt_shared_memory ? 1u : 0u);
   }
 
-  // tables
   if (indirect_used) {
     nir_push(&sec_meta, 1);
     nir_push(&sec_meta, nfunc);
@@ -4219,7 +4201,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
-  // memories
   if (!opt_import_memory) {
     nir_push(&sec_meta, 1);
     nir_push(&sec_meta, MEMORY_PAGES);
@@ -4229,14 +4210,12 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
-  // globals
   {
     const char *sty = sp_ir_ty();
     uint32_t sty_id = nir_type_id(sty);
     bool is64 = target.ptr_size == 8;
     uint32_t nglobals = (opt_shared_memory || is64) ? 2u : 1u;
     nir_push(&sec_meta, nglobals);
-    // global 0
     nir_push(&sec_meta, sty_id);
     nir_push(&sec_meta, 1); // mutable = true
     nir_push(&sec_meta, NIR_INIT_CONST);
@@ -4263,10 +4242,8 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     }
   }
 
-  // tags (empty)
   nir_push(&sec_meta, 0);
 
-  // exports
   {
     size_t cnt_pos = sec_meta.len;
     nir_push(&sec_meta, 0);
@@ -4285,7 +4262,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     sec_meta.words[cnt_pos] = ne;
   }
 
-  // elements
   if (indirect_used) {
     nir_push(&sec_meta, 1);
     nir_push(&sec_meta, NIR_SEG_ACTIVE);
@@ -4300,7 +4276,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
-  // weak_exports
   if (native_link) {
     size_t cnt_pos = sec_meta.len;
     nir_push(&sec_meta, 0);
@@ -4321,7 +4296,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
-  // func_c_abi_sigs
   if (native_link) {
     nir_push(&sec_meta, (uint32_t)nfunc_c_abi_sigs);
     for (int i = 0; i < nfunc_c_abi_sigs; i++) {
@@ -4332,7 +4306,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
-  // extern_tls_globals
   if (native_link) {
     size_t cnt_pos = sec_meta.len;
     nir_push(&sec_meta, 0);

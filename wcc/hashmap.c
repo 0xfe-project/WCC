@@ -2,7 +2,6 @@
 
 #include "wcc.h"
 
-// Initial hash bucket size
 #define INIT_SIZE 16
 
 // Rehash if the usage exceeds 70%.
@@ -11,7 +10,6 @@
 // We'll keep the usage below 50% after rehashing.
 #define LOW_WATERMARK 50
 
-// Represents a deleted hash entry
 #define TOMBSTONE ((void *)-1)
 
 uint64_t hashmap_hash(char *s, int len) {
@@ -26,7 +24,6 @@ uint64_t hashmap_hash(char *s, int len) {
 // Make room for new entires in a given hashmap by removing
 // tombstones and possibly extending the bucket size.
 static void rehash(HashMap *map) {
-  // Compute the size of the new hashmap.
   int nkeys = 0;
   for (int i = 0; i < map->capacity; i++)
     if (map->buckets[i].key && map->buckets[i].key != TOMBSTONE)
@@ -37,7 +34,6 @@ static void rehash(HashMap *map) {
     cap = cap * 2;
   assert(cap > 0);
 
-  // Create a new hashmap and copy all key-values.
   HashMap map2 = {};
   map2.buckets = calloc(cap, sizeof(HashEntry));
   map2.capacity = cap;

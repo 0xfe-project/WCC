@@ -415,7 +415,6 @@ static Obj *append_program(Obj *tail, Obj *unit) {
   return unit;
 }
 
-// A function this program defines, if it has one under that name.
 static Obj *find_function(Obj *prog, char *name) {
   for (Obj *obj = prog; obj; obj = obj->next)
     if (obj->is_function && !strcmp(obj->name, name))

@@ -67,7 +67,6 @@ char *format(char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // tokenize.c
 //
 
-// Token
 typedef enum {
   TK_IDENT,   // Identifiers
   TK_PUNCT,   // Punctuators
@@ -88,24 +87,23 @@ typedef struct {
   int line_delta;
 } File;
 
-// Token type
 typedef struct Token Token;
 struct Token {
-  TokenKind kind;   // Token kind
-  Token *next;      // Next token
+  TokenKind kind;
+  Token *next;
   int64_t val;      // If kind is TK_NUM, its value
   long double fval; // If kind is TK_NUM, its value
-  char *loc;        // Token location
-  int len;          // Token length
+  char *loc;
+  int len;
   Type *ty;         // Used if TK_NUM or TK_STR
   char *str;        // String literal contents including terminating '\0'
 
-  File *file;       // Source location
-  char *filename;   // Filename
-  int line_no;      // Line number
-  int line_delta;   // Line number
-  bool at_bol;      // True if this token is at beginning of line
-  bool has_space;   // True if this token follows a space character
+  File *file;
+  char *filename;
+  int line_no;
+  int line_delta;
+  bool at_bol;
+  bool has_space;
   Hideset *hideset; // For macro expansion
   Token *origin;    // If this is expanded from a macro, the original token
 };
@@ -150,17 +148,15 @@ Token *preprocess(Token *tok);
 // parse.c
 //
 
-// Variable or function
 typedef struct Obj Obj;
 struct Obj {
   Obj *next;
-  char *name;    // Variable name
-  Type *ty;      // Type
+  char *name;
+  Type *ty;
   Token *tok;    // representative token
-  bool is_local; // local or global/function
-  int align;     // alignment
+  bool is_local;
+  int align;
 
-  // Local variable
   int offset;
   // Set when this variable has to keep a place in the frame instead of living in
   // a wasm local -- which is a register. Three reasons put it there: its address
@@ -179,7 +175,6 @@ struct Obj {
   // register; the alternative is a stack pointer that never comes back.
   bool uses_alloca;
 
-  // Global variable or function
   bool is_function;
   bool is_definition;
 
@@ -213,7 +208,6 @@ struct Obj {
   bool is_alloca_builtin;
   bool is_static;
 
-  // Global variable
   bool is_tentative;
   bool is_tls;
   bool is_gpu_shared;
@@ -225,7 +219,6 @@ struct Obj {
   // Internal section binding name for -fdata-sections (e.g. "__wcc_d_42").
   char *data_bind_name;
 
-  // Function
   bool is_inline;
   bool is_noinline;
   bool is_externally_defined;
@@ -265,7 +258,6 @@ struct Relocation {
   Obj *owner;
 };
 
-// AST node
 typedef enum {
   ND_NULL_EXPR, // Do nothing
   ND_ADD,       // +
@@ -374,34 +366,28 @@ enum {
   OVF_MUL,
 };
 
-// AST node type
 struct Node {
-  NodeKind kind; // Node kind
-  Node *next;    // Next node
+  NodeKind kind;
+  Node *next;
   Type *ty;      // Type, e.g. int or pointer to int
   Token *tok;    // Representative token
 
-  Node *lhs;     // Left-hand side
-  Node *rhs;     // Right-hand side
+  Node *lhs;
+  Node *rhs;
 
-  // "if" or "for" statement
   Node *cond;
   Node *then;
   Node *els;
   Node *init;
   Node *inc;
 
-  // "break" and "continue" labels
   char *brk_label;
   char *cont_label;
 
-  // Block or statement expression
   Node *body;
 
-  // Struct member access
   Member *member;
 
-  // Function call
   Type *func_ty;
   Node *args;
   bool pass_by_stack;
@@ -412,20 +398,16 @@ struct Node {
   // through "...". See parse.c:funcall and codegen.c:gen_call.
   Obj *va_buf;
 
-  // Goto or labeled statement, or labels-as-values
   char *label;
   char *unique_label;
   Node *goto_next;
 
-  // Switch
   Node *case_next;
   Node *default_case;
 
-  // Case
   int64_t begin;
   int64_t end;
 
-  // "asm" string literal
   char *asm_str;
 
   // Atomic compare-and-swap
@@ -437,14 +419,11 @@ struct Node {
   Node *cas_old;
   Node *cas_new;
 
-  // Atomic op= operators
   Obj *atomic_addr;
   Node *atomic_expr;
 
-  // Variable
   Obj *var;
 
-  // Numeric literal
   int64_t val;
   long double fval;
 
@@ -490,9 +469,9 @@ typedef enum {
 struct Type {
   TypeKind kind;
   int size;           // sizeof() value
-  int align;          // alignment
-  bool is_unsigned;   // unsigned or signed
-  bool is_atomic;     // true if _Atomic
+  int align;
+  bool is_unsigned;
+  bool is_atomic;
   Type *origin;       // for type compatibility check
 
   // Pointer-to or array-of type. We intentionally use the same member
@@ -505,30 +484,24 @@ struct Type {
   // the C spec.
   Type *base;
 
-  // Declaration
   Token *name;
   Token *name_pos;
 
-  // Array
   int array_len;
 
-  // Variable-length array
-  Node *vla_len; // # of elements
+  Node *vla_len;
   Obj *vla_size; // sizeof() value
 
-  // Struct
   Member *members;
   bool is_flexible;
   bool is_packed;
 
-  // Function type
   Type *return_ty;
   Type *params;
   bool is_variadic;
   Type *next;
 };
 
-// Struct member
 struct Member {
   Member *next;
   Type *ty;
@@ -538,7 +511,6 @@ struct Member {
   int align;
   int offset;
 
-  // Bitfield
   bool is_bitfield;
   int bit_offset;
   int bit_width;

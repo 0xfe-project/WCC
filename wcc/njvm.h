@@ -187,8 +187,8 @@ uint32_t nir_atomic_op_id(const char *name);
 typedef struct E E;
 
 typedef enum {
-  E_LOCAL,      // LocalGet(idx)
-  E_GLOBAL,     // GlobalGet(idx)
+  E_LOCAL,
+  E_GLOBAL,
   E_CONST_I32,  // Const { ty, ConstVal::I32(v) }
   E_CONST_I64,
   E_CONST_F32,
@@ -293,7 +293,6 @@ void nj_op_callc_indirect(NirFuncBuf *fb, uint32_t sig_idx, const E *callee, E *
 
 typedef struct Obj Obj;
 
-// Translate a parsed translation unit into a complete .nir v1 module.
 void njvm_emit_module(Obj *prog, NirMod *m);
 
 #endif

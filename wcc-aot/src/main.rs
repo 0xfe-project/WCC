@@ -590,7 +590,6 @@ fn compile(
         }
     }
 
-    // Mark weak function exports.
     for weak_name in &weak_exports {
         artifact.set_symbol_weak(weak_name);
     }

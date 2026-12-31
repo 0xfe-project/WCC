@@ -18,8 +18,6 @@
 
 #include "wcc.h"
 
-// Scope for local variables, global variables, typedefs
-// or enum constants
 typedef struct {
   Obj *var;
   Type *type_def;
@@ -27,7 +25,6 @@ typedef struct {
   int enum_val;
 } VarScope;
 
-// Represents a block scope.
 typedef struct Scope Scope;
 struct Scope {
   Scope *next;
@@ -38,7 +35,6 @@ struct Scope {
   HashMap tags;
 };
 
-// Variable attributes such as typedef or extern.
 typedef struct {
   bool is_typedef;
   bool is_static;
@@ -94,7 +90,6 @@ struct Initializer {
   bool has_list;
 };
 
-// For local variable initializer.
 typedef struct InitDesg InitDesg;
 struct InitDesg {
   InitDesg *next;
@@ -103,11 +98,8 @@ struct InitDesg {
   Obj *var;
 };
 
-// All local variable instances created during parsing are
-// accumulated to this list.
 static Obj *locals;
 
-// Likewise, global variables are accumulated to this list.
 static Obj *globals;
 
 static Scope *scope = &(Scope){};
@@ -115,7 +107,6 @@ static Scope *scope = &(Scope){};
 // The translation unit being parsed, and the number the next Obj gets.
 static int cur_tu;
 
-// Points to the function object the parser is currently parsing.
 static Obj *current_fn;
 
 // Set by eval2 when the constant it evaluated names a computed-goto label:
@@ -123,16 +114,12 @@ static Obj *current_fn;
 // only the lowering pass can say which number (see DataLabelFixup).
 static bool eval_gave_label;
 
-// Lists of all goto statements and labels in the curent function.
 static Node *gotos;
 static Node *labels;
 
-// Current "goto" and "continue" jump targets.
 static char *brk_label;
 static char *cont_label;
 
-// Points to a node representing a switch if we are parsing
-// a switch statement. Otherwise, NULL.
 static Node *current_switch;
 
 static Obj *builtin_alloca;
@@ -207,7 +194,6 @@ static void leave_scope(void) {
   scope = scope->next;
 }
 
-// Find a variable by name.
 static VarScope *find_var(Token *tok) {
   uint64_t hash = hashmap_hash(tok->loc, tok->len);
   for (Scope *sc = scope; sc; sc = sc->next) {
@@ -308,7 +294,6 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
   }
 
   if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
-    // Count the number of struct members.
     int len = 0;
     for (Member *mem = ty->members; mem; mem = mem->next)
       len++;
@@ -441,7 +426,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   // as in "extern hidden FILE *volatile ..." where hidden is
   // __attribute__((__visibility__("hidden"))).
   while (is_typename(tok) || equal(tok, "__attribute__")) {
-    // Handle storage class specifiers.
     if (equal(tok, "typedef") || equal(tok, "static") || equal(tok, "extern") ||
         equal(tok, "inline") || equal(tok, "_Thread_local") || equal(tok, "__thread")) {
       if (!attr)
@@ -514,7 +498,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    // Handle user-defined types.
     Type *ty2 = find_typedef(tok);
     if (equal(tok, "struct") || equal(tok, "union") || equal(tok, "enum") ||
         is_typeof_kw(tok) || ty2) {
@@ -538,7 +521,6 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    // Handle built-in types.
     if (equal(tok, "void"))
       counter += VOID;
     else if (equal(tok, "_Bool"))
@@ -823,7 +805,6 @@ static bool consume_end(Token **rest, Token *tok) {
 static Type *enum_specifier(Token **rest, Token *tok) {
   Type *ty = enum_type();
 
-  // Read a struct tag.
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
@@ -842,7 +823,6 @@ static Type *enum_specifier(Token **rest, Token *tok) {
 
   tok = skip(tok, "{");
 
-  // Read an enum-list.
   int i = 0;
   int val = 0;
   while (!consume_end(rest, tok)) {
@@ -1082,7 +1062,6 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
     error_tok(tok, "expected a field designator");
 
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    // Anonymous struct member
     if (mem->ty->kind == TY_STRUCT && !mem->name) {
       if (get_struct_member(mem->ty, tok)) {
         *rest = start;
@@ -1091,7 +1070,6 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
       continue;
     }
 
-    // Regular struct member
     if (mem->name->len == tok->len && !strncmp(mem->name->loc, tok->loc, tok->len)) {
       *rest = tok->next;
       return mem;
@@ -2806,21 +2784,18 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
 
-  // num + num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_ADD, lhs, rhs, tok);
 
   if (lhs->ty->base && rhs->ty->base)
     error_tok(tok, "invalid operands");
 
-  // Canonicalize `num + ptr` to `ptr + num`.
   if (!lhs->ty->base && rhs->ty->base) {
     Node *tmp = lhs;
     lhs = rhs;
     rhs = tmp;
   }
 
-  // VLA + num
   if (lhs->ty->base->kind == TY_VLA) {
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     return new_binary(ND_ADD, lhs, rhs, tok);
@@ -2841,11 +2816,9 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
 
-  // num - num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_SUB, lhs, rhs, tok);
 
-  // VLA + num
   if (lhs->ty->base->kind == TY_VLA) {
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     add_type(rhs);
@@ -2854,7 +2827,6 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
     return node;
   }
 
-  // ptr - num
   if (lhs->ty->base && is_integer(rhs->ty)) {
     rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
     add_type(rhs);
@@ -2863,7 +2835,6 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
     return node;
   }
 
-  // ptr - ptr, which returns how many elements are between the two.
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = ty_long;
@@ -2929,11 +2900,9 @@ static Node *cast(Token **rest, Token *tok) {
     Type *ty = typename(&tok, tok->next);
     tok = skip(tok, ")");
 
-    // compound literal
     if (equal(tok, "{"))
       return unary(rest, start);
 
-    // type cast
     Node *node = new_cast(cast(rest, tok), ty);
     node->tok = start;
     return node;
@@ -2982,11 +2951,9 @@ static Node *unary(Token **rest, Token *tok) {
   if (equal(tok, "~"))
     return new_unary(ND_BITNOT, cast(rest, tok->next), tok);
 
-  // Read ++i as i+=1
   if (equal(tok, "++"))
     return to_assign(new_add(unary(rest, tok->next), new_num(1, tok), tok));
 
-  // Read --i as i-=1
   if (equal(tok, "--"))
     return to_assign(new_sub(unary(rest, tok->next), new_num(1, tok), tok));
 
@@ -3014,7 +2981,6 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     Type *basety = declspec(&tok, tok, &attr);
     bool first = true;
 
-    // Anonymous struct member
     if ((basety->kind == TY_STRUCT || basety->kind == TY_UNION) &&
         consume(&tok, tok, ";")) {
       Member *mem = zeroed(sizeof(Member));
@@ -3025,7 +2991,6 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       continue;
     }
 
-    // Regular struct members
     while (!consume(&tok, tok, ";")) {
       if (!first)
         tok = skip(tok, ",");
@@ -3323,7 +3288,6 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
   Type *ty = struct_type();
   tok = attribute_list(tok, ty, NULL);
 
-  // Read a tag.
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
@@ -3344,13 +3308,10 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
 
   tok = skip(tok, "{");
 
-  // Construct a struct object.
   struct_members(&tok, tok, ty);
   *rest = attribute_list(tok, ty, NULL);
 
   if (tag) {
-    // If this is a redefinition, overwrite a previous type.
-    // Otherwise, register the struct type.
     Type *ty2 = hashmap_get2(&scope->tags, tag->loc, tag->len);
     if (ty2) {
       *ty2 = *ty;
@@ -3426,10 +3387,8 @@ static Type *union_decl(Token **rest, Token *tok) {
   return ty;
 }
 
-// Find a struct member by name.
 static Member *get_struct_member(Type *ty, Token *tok) {
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    // Anonymous struct member
     if ((mem->ty->kind == TY_STRUCT || mem->ty->kind == TY_UNION) &&
         !mem->name) {
       if (get_struct_member(mem->ty, tok))
@@ -3437,7 +3396,6 @@ static Member *get_struct_member(Type *ty, Token *tok) {
       continue;
     }
 
-    // Regular struct member
     if (mem->name->len == tok->len &&
         !strncmp(mem->name->loc, tok->loc, tok->len))
       return mem;
@@ -4322,7 +4280,6 @@ static Node *primary(Token **rest, Token *tok) {
   Token *start = tok;
 
   if (equal(tok, "(") && equal(tok->next, "{")) {
-    // This is a GNU statement expresssion.
     Node *node = new_node(ND_STMT_EXPR, tok);
     node->body = compound_stmt(&tok, tok->next->next)->body;
     *rest = skip(tok, ")");
@@ -4381,7 +4338,6 @@ static Node *primary(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_IDENT) {
-    // Variable or enum constant
     VarScope *sc = find_var(tok);
     *rest = tok->next;
 
@@ -4540,7 +4496,6 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   Obj *fn = find_func(name_str);
   if (fn) {
-    // Redeclaration
     if (!fn->is_function)
       error_tok(tok, "redeclared as a different kind of symbol");
     if (fn->is_definition && equal(tok, "{"))
@@ -4851,8 +4806,6 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
   return tok;
 }
 
-// Lookahead tokens and returns true if a given token is a start
-// of a function definition or declaration.
 static bool is_function(Token *tok, Type *basety) {
   if (equal(tok, ";"))
     return false;
@@ -4881,7 +4834,6 @@ static bool is_function(Token *tok, Type *basety) {
   return ty->kind == TY_FUNC;
 }
 
-// Remove redundant tentative definitions.
 static void scan_globals(void) {
   Obj head;
   Obj *cur = &head;
@@ -4892,7 +4844,6 @@ static void scan_globals(void) {
       continue;
     }
 
-    // Find another definition of the same identifier.
     Obj *var2 = globals;
     for (; var2; var2 = var2->next)
       if (var != var2 && var2->is_definition && !strcmp(var->name, var2->name))
@@ -4963,19 +4914,16 @@ Obj *parse(Token *tok, int tu) {
       break;
     Type *basety = declspec(&tok, tok, &attr);
 
-    // Typedef
     if (attr.is_typedef) {
       tok = parse_typedef(tok, basety);
       continue;
     }
 
-    // Function
     if (is_function(tok, basety)) {
       tok = function(tok, basety, &attr);
       continue;
     }
 
-    // Global variable
     tok = global_variable(tok, basety, &attr);
   }
 
@@ -4984,7 +4932,6 @@ Obj *parse(Token *tok, int tu) {
 
   drop_dead_globals();
 
-  // Remove redundant tentative definitions.
   scan_globals();
   return globals;
 }
