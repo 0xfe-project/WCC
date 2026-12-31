@@ -69,6 +69,8 @@ void error_tok(Token *tok, char *fmt, ...) {
 }
 
 void warn_tok(Token *tok, char *fmt, ...) {
+  if (opt_no_warnings)
+    return;
   va_list ap;
   va_start(ap, fmt);
   verror_at(tok->file->name, tok->file->contents, tok->line_no, tok->loc, fmt, ap);

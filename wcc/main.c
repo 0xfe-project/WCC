@@ -28,6 +28,7 @@ static bool opt_emit_njvm;
 static bool explicit_ir;
 bool native_link;
 bool opt_c;
+bool opt_no_warnings;
 static bool opt_function_sections;
 static char *opt_level;
 bool opt_data_sections;
@@ -258,6 +259,8 @@ static void parse_args(int argc, char **argv) {
         !strncmp(argv[i], "-f", 2) ||
         !strncmp(argv[i], "-g", 2) ||
         !strncmp(argv[i], "-m", 2)) {
+      if (!strcmp(argv[i], "-w"))
+        opt_no_warnings = true;
       if (!strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic"))
         opt_fpic = true;
       if (!strcmp(argv[i], "-ffunction-sections"))

@@ -622,6 +622,11 @@ static bool takes_varargs(Type *fnty) {
   return fnty && fnty->is_variadic && fnty->params != NULL;
 }
 
+static void refuse_variadic_address(Obj *fn, Token *tok) {
+  if (native_link && fn->is_definition && takes_varargs(fn->ty))
+    error_tok(tok, "the address of a variadic function defined here is unsupported");
+}
+
 // The wasm type of parameter j of a C function type, under this frontend's two
 // conventions: a struct or union return is one hidden address first, and a
 // variadic function takes the caller's argument buffer last.
@@ -1272,6 +1277,7 @@ static E *gen_addr(Node *node) {
     if (node->var->is_function) {
       Obj *fn = definition_of(node->var);
       if (native_link || target.kind == TGT_GPU64) {
+        refuse_variadic_address(fn, node->tok);
         if (fn->is_definition || fn->is_alias)
           return e_func_addr((uint32_t)(fn->offset - nimports));
         Obj ext = {.name = fn->name, .align = 8};
@@ -3607,6 +3613,7 @@ static void resolve_relocations(Obj *prog) {
         if (!sym || (!sym->is_definition && !sym->is_alias)) {
           push_data_reloc(patch_off, DREL_EXTERN_SYMBOL, 0, *rel->label, rel->addend);
         } else if (sym->is_function) {
+          refuse_variadic_address(sym, sym->tok);
           push_data_reloc(patch_off, DREL_LOCAL_FUNC, (uint64_t)(sym->offset - nimports),
                           NULL, rel->addend);
         } else if (!sym->is_tls && sym->data_bind_name) {
@@ -3784,6 +3791,8 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && fn->uses_alloca)
     error_tok(fn->tok, "native alloca is unsupported");
+  if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
+    error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
   if (native_link && frame_size) {
     Obj frame = {.name = format("__wcc_frame_%d", frame_size), .align = 16};
     uint32_t id = intern_extern_global(&frame);

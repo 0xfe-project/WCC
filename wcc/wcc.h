@@ -224,6 +224,9 @@ struct Obj {
 
   // Function
   bool is_inline;
+  bool is_noinline;
+  bool is_externally_defined;
+  bool has_internal_linkage;
   Obj *params;
   Node *body;
   Obj *locals;
@@ -671,6 +674,7 @@ extern StringArray deps;
 extern StringArray unit_deps;
 void dep_begin_unit(void);
 void record_dep(char *path);
+extern bool opt_no_warnings;
 extern bool opt_fpic;
 extern bool opt_data_sections;
 extern bool opt_fcommon;

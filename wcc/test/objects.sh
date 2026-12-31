@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -uo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+host_cc=${CC:-cc}
+wcc=${WCC:-./wcc}
+fail=0
+flags=(-w -g0 -I test/objects/include -DSCALE=3)
+
+"$host_cc" -std=gnu11 "${flags[@]}" -O1 test/objects/main.c test/objects/library.c -o "$work/host" || exit 2
+"$work/host" >"$work/expected"
+
+compile() {
+  local compiler=$1 level=$2 unit=$3
+  if [ "$compiler" = wcc ]; then
+    "$wcc" --target=native -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+  else
+    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+  fi
+}
+
+for level in 0 1 2; do
+  for pairing in "wcc wcc" "wcc host" "host wcc"; do
+    read -r main_by library_by <<<"$pairing"
+    rm -f "$work/program"
+    if compile "$main_by" $level main && compile "$library_by" $level library &&
+       "$host_cc" "$work/main.o" "$work/library.o" -o "$work/program" &&
+       "$work/program" >"$work/out" && diff "$work/expected" "$work/out"; then
+      echo "[PASS] main by $main_by, library by $library_by, -O$level"
+    else
+      echo "[FAIL] main by $main_by, library by $library_by, -O$level"
+      fail=1
+    fi
+  done
+done
+
+for refused in 'int f(int n, ...) { return n; }' \
+               'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
+               'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
+               '__attribute__((constructor)) void f(void) {}'; do
+  echo "$refused" >"$work/refused.c"
+  if "$wcc" --target=native -c "$work/refused.c" -o "$work/refused.o" 2>/dev/null; then
+    echo "[FAIL] accepted: $refused"
+    fail=1
+  else
+    echo "[PASS] refused: $refused"
+  fi
+done
+exit $fail

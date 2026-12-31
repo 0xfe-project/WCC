@@ -54,6 +54,9 @@ typedef struct {
   // The name this declaration is another name for (GCC's alias attribute).
   char *alias_target;
   bool is_used;
+  bool is_weak;
+  bool is_noinline;
+  bool is_musttail;
   bool is_gpu_kernel;
   uint32_t gpu_wg_size[3];
   bool is_gpu_shared;
@@ -1767,21 +1770,93 @@ static bool is_typename(Token *tok) {
   return hashmap_get2(&map, tok->loc, tok->len) || find_typedef(tok);
 }
 
-// asm-stmt = "asm" ("volatile" | "inline")* "(" string-literal ")"
+static bool is_asm(Token *tok) {
+  return equal(tok, "asm") || equal(tok, "__asm__") || equal(tok, "__asm");
+}
+
+static Token *asm_string(char **text, Token *tok) {
+  if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
+    error_tok(tok, "expected string literal");
+  *text = tok->str;
+  return tok->next;
+}
+
+static Node *opaque_operand(char *constraint, Node *operand, Token *tok) {
+  bool is_output = *constraint == '+';
+  if (*constraint == '=' || isdigit((unsigned char)*constraint))
+    error_tok(tok, "unsupported constraint for an empty asm: \"%s\"", constraint);
+
+  add_type(operand);
+  if ((!is_numeric(operand->ty) && operand->ty->kind != TY_PTR) || operand->ty->size > 8)
+    error_tok(tok, "unsupported operand type for an empty asm");
+
+  Obj *slot = new_lvar("", operand->ty);
+  Node *hide = new_unary(ND_ATOMIC_STORE, new_unary(ND_ADDR, new_var_node(slot, tok), tok), tok);
+  hide->rhs = operand;
+  if (!is_output)
+    return hide;
+
+  Node *reveal = new_unary(ND_ATOMIC_LOAD, new_unary(ND_ADDR, new_var_node(slot, tok), tok), tok);
+  return new_binary(ND_COMMA, hide, new_binary(ND_ASSIGN, operand, reveal, tok), tok);
+}
+
+static Node *asm_operands(Token **rest, Token *tok, Node *barrier) {
+  while (equal(tok, "[") || tok->kind == TK_STR) {
+    if (consume(&tok, tok, "["))
+      tok = skip(tok->next, "]");
+    char *constraint;
+    Token *start = tok;
+    tok = asm_string(&constraint, tok);
+    tok = skip(tok, "(");
+    Node *operand = expr(&tok, tok);
+    tok = skip(tok, ")");
+    if (barrier)
+      barrier = new_binary(ND_COMMA, barrier, opaque_operand(constraint, operand, start), start);
+    if (!consume(&tok, tok, ","))
+      break;
+  }
+  *rest = tok;
+  return barrier;
+}
+
+// asm-stmt = ("asm" | "__asm__" | "__asm") qualifier* "(" string (":" operands (":" operands (":" clobbers)?)?)? ")"
 static Node *asm_stmt(Token **rest, Token *tok) {
-  Node *node = new_node(ND_ASM, tok);
+  Token *start = tok;
   tok = tok->next;
 
-  while (equal(tok, "volatile") || equal(tok, "inline"))
+  while (equal(tok, "volatile") || equal(tok, "__volatile__") || equal(tok, "inline"))
     tok = tok->next;
 
   tok = skip(tok, "(");
-  if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
-    error_tok(tok, "expected string literal");
-  node->asm_str = tok->str;
-  *rest = skip(tok->next, ")");
+  char *template;
+  tok = asm_string(&template, tok);
+
+  Node *unhidden = *template ? NULL : new_node(ND_NULL_EXPR, start);
+  Node *barrier = unhidden;
+  if (consume(&tok, tok, ":"))
+    barrier = asm_operands(&tok, tok, barrier);
+  if (consume(&tok, tok, ":"))
+    barrier = asm_operands(&tok, tok, barrier);
+  if (consume(&tok, tok, ":")) {
+    char *clobber;
+    do
+      tok = asm_string(&clobber, tok);
+    while (consume(&tok, tok, ","));
+  }
+  *rest = skip(tok, ")");
+
+  if (barrier) {
+    if (barrier == unhidden)
+      barrier = new_node(ND_ATOMIC_FENCE, start);
+    Node *node = new_unary(ND_EXPR_STMT, barrier, start);
+    *rest = skip(*rest, ";");
+    return node;
+  }
+  Node *node = new_node(ND_ASM, start);
+  node->asm_str = template;
   return node;
 }
+
 
 // stmt = "return" expr? ";"
 //      | "if" "(" expr ")" stmt ("else" stmt)?
@@ -1963,8 +2038,16 @@ static Node *stmt(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "asm"))
+  if (is_asm(tok))
     return asm_stmt(rest, tok);
+
+  if (equal(tok, "__attribute__")) {
+    VarAttr attr = {};
+    tok = attribute_list(tok, NULL, &attr);
+    if (attr.is_musttail)
+      error_tok(tok, "musttail is unsupported");
+    return stmt(rest, tok);
+  }
 
   if (equal(tok, "goto")) {
     if (equal(tok->next, "*")) {
@@ -2949,35 +3032,36 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
   ty->members = head.next;
 }
 
-// The annotation vocabulary of GCC, which is the language every C library in
-// the world is actually written in.
-//
-// chibicc recognised packed and aligned and rejected every other word, which is
-// enough for its own test files and useless against a real library:
-// wasi-libc writes __attribute__((__nothrow__ __leaf__)) on declarations whose
-// bodies are ordinary C, and refusing that word means refusing the file. None of
-// these names changes the code this frontend generates — the module it builds is
-// one file, so no symbol is weak against anything, every call has a body we can
-// read, and there is no optimiser here to be told a function is pure. So they are
-// read past. The list is written out rather than inferred, because accepting an
-// unknown word silently is how an attribute that *does* matter turns into a
-// wrong program far from its cause.
-static char *ignored_attrs[] = {
-  "const", "__const__", "used", "noinline", "always_inline",
-  "__always_inline__", "nodebug", "__nothrow__", "__leaf__", "__noreturn__",
-  "__pure__", "__warn_unused_result__", "__malloc__", "__cold__", "__weak__",
-  "__may_alias__", "__deprecated__", "__nonnull__", "__format__", "visibility",
-  "__visibility__",
-};
+static bool attr_is(Token *tok, char *name) {
+  int len = strlen(name);
+  if (equal(tok, name))
+    return true;
+  return tok->len == len + 4 && !strncmp(tok->loc, "__", 2) &&
+         !strncmp(tok->loc + 2, name, len) && !strncmp(tok->loc + 2 + len, "__", 2);
+}
 
-static bool is_ignored_attr(Token *tok) {
-  // No kind check: "const" is a keyword token and "__nothrow__" is an identifier,
-  // and inside an attribute list both are just names.
-  for (int i = 0; i < sizeof(ignored_attrs) / sizeof(*ignored_attrs); i++)
-    if (equal(tok, ignored_attrs[i]))
+static bool attr_among(Token *tok, char **names, int count) {
+  for (int i = 0; i < count; i++)
+    if (attr_is(tok, names[i]))
       return true;
   return false;
 }
+
+static char *annotation_attrs[] = {
+  "always_inline", "artificial", "assume_aligned", "alloc_align", "alloc_size", "cold",
+  "const", "deprecated", "fallthrough", "flatten", "format", "format_arg", "hot", "leaf",
+  "malloc", "may_alias", "maybe_unused", "nodebug", "nonnull", "nonstring", "noreturn",
+  "nothrow", "pure", "returns_nonnull", "returns_twice", "sentinel", "tls_model", "unused",
+  "visibility", "warn_unused_result",
+};
+
+static char *unsupported_attrs[] = {
+  "cleanup", "common", "constructor", "destructor", "ext_vector_type", "gnu_inline", "ifunc",
+  "interrupt", "mode", "ms_struct", "naked", "scalar_storage_order", "section",
+  "transparent_union", "vector_size", "weakref",
+};
+
+#define ATTR_AMONG(tok, names) attr_among(tok, names, sizeof(names) / sizeof(*names))
 
 // Skip a parenthesised group, whatever is inside it. An ignored attribute's
 // arguments are still tokens, and a string with a comma in it must not be read as
@@ -3009,19 +3093,27 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       // and wasi-libc's headers use both.
       consume(&tok, tok, ",");
 
-      if (consume(&tok, tok, "packed")) {
+      if (attr_is(tok, "packed")) {
         if (!ty)
           error_tok(tok, "packed is not allowed here");
         ty->is_packed = true;
+        tok = tok->next;
         continue;
       }
 
-      if (consume(&tok, tok, "aligned")) {
-        if (!ty)
+      if (attr_is(tok, "aligned")) {
+        if (!ty && !attr)
           error_tok(tok, "aligned is not allowed here");
-        tok = skip(tok, "(");
-        ty->align = const_expr(&tok, tok);
-        tok = skip(tok, ")");
+        int align = 16;
+        tok = tok->next;
+        if (consume(&tok, tok, "(")) {
+          align = const_expr(&tok, tok);
+          tok = skip(tok, ")");
+        }
+        if (attr)
+          attr->align = align;
+        else
+          ty->align = align;
         continue;
       }
 
@@ -3085,7 +3177,8 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       // even though nothing refers to it", which matters here because the encoder
       // exports the definitions that are reachable and nothing else. wasi-libc's
       // crt uses it to name symbols a linker would otherwise drop.
-      if (consume(&tok, tok, "used")) {
+      if (attr_is(tok, "used")) {
+        tok = tok->next;
         if (attr)
           attr->is_used = true;
         continue;
@@ -3118,14 +3211,38 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
         continue;
       }
 
-      if (is_ignored_attr(tok)) {
+      if (attr_is(tok, "noinline")) {
+        if (attr)
+          attr->is_noinline = true;
         tok = tok->next;
-        if (equal(tok, "("))
-          tok = skip_parens(tok);
         continue;
       }
 
-      error_tok(tok, "unknown attribute");
+      if (attr_is(tok, "weak")) {
+        if (!attr)
+          error_tok(tok, "weak is not allowed here");
+        attr->is_weak = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (attr_is(tok, "musttail")) {
+        if (!attr)
+          error_tok(tok, "musttail is not allowed here");
+        attr->is_musttail = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (ATTR_AMONG(tok, unsupported_attrs))
+        error_tok(tok, "unsupported attribute");
+
+      if (!ATTR_AMONG(tok, annotation_attrs))
+        warn_tok(tok, "unknown attribute ignored");
+
+      tok = tok->next;
+      if (equal(tok, "("))
+        tok = skip_parens(tok);
     }
 
     tok = skip(tok, ")");
@@ -4281,6 +4398,21 @@ static Obj *find_func(char *name) {
   return NULL;
 }
 
+static void settle_inline_definitions(void) {
+  for (Obj *fn = globals; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_inline || fn->has_internal_linkage)
+      continue;
+    if (fn->is_externally_defined) {
+      fn->is_static = false;
+      fn->is_root = fn->is_definition;
+    } else if (fn->is_noinline) {
+      fn->is_static = false;
+      fn->is_definition = false;
+      fn->is_root = false;
+    }
+  }
+}
+
 static void mark_live(Obj *var) {
   if (!var->is_function || var->is_live)
     return;
@@ -4315,6 +4447,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->is_function = true;
     fn->is_definition = equal(tok, "{");
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
+    fn->has_internal_linkage = attr->is_static;
     fn->is_inline = attr->is_inline;
   }
 
@@ -4378,6 +4511,12 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   if (attr->is_used)
     fn->is_live = true;
+  if (attr->is_weak)
+    record_weak_symbol(name_str);
+  if (attr->is_noinline)
+    fn->is_noinline = true;
+  if (!attr->is_inline || attr->is_extern)
+    fn->is_externally_defined = true;
 
   fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel;
 
@@ -4592,6 +4731,8 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
     var->gpu_shared_idx = -1;
     if (attr->is_used)
       var->is_live = true;
+    if (attr->is_weak)
+      record_weak_symbol(var->name);
     if (attr->align)
       var->align = attr->align;
 
@@ -4730,6 +4871,9 @@ Obj *parse(Token *tok, int tu) {
     // Global variable
     tok = global_variable(tok, basety, &attr);
   }
+
+  if (native_link)
+    settle_inline_definitions();
 
   for (Obj *var = globals; var; var = var->next) {
     if (!var->is_function && var->is_definition && var->rel) {
