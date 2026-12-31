@@ -10,14 +10,20 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+fn parse_level(digit: &str) -> Option<njvm::OptimizationLevel> {
+    match digit {
+        "0" => Some(njvm::OptimizationLevel::O0),
+        "1" => Some(njvm::OptimizationLevel::O1),
+        "2" => Some(njvm::OptimizationLevel::O2),
+        "3" => Some(njvm::OptimizationLevel::O3),
+        _ => None,
+    }
+}
+
 /// The optimization level named by NJVM_OPT_LEVEL, O0 when unset.
 fn level_from_env() -> njvm::OptimizationLevel {
-    match std::env::var("NJVM_OPT_LEVEL").unwrap_or_default().trim() {
-        "1" => njvm::OptimizationLevel::O1,
-        "2" => njvm::OptimizationLevel::O2,
-        "3" => njvm::OptimizationLevel::O3,
-        _ => njvm::OptimizationLevel::O0,
-    }
+    parse_level(env::var("NJVM_OPT_LEVEL").unwrap_or_default().trim())
+        .unwrap_or(njvm::OptimizationLevel::O0)
 }
 
 fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
@@ -272,6 +278,7 @@ fn compile(
     input: &[u8],
     emit_obj_only: bool,
     function_sections: bool,
+    level: njvm::OptimizationLevel,
 ) -> Result<(TargetSpec, Vec<u8>)> {
     let mut m = njvm_io::read_module(input)?;
     let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
@@ -282,7 +289,6 @@ fn compile(
     let tls_bss_size = m.tls_bss_size;
     njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
     let target = target_spec_from_layout(m.target_layout)?;
-    let level = level_from_env();
     let mut sections = Vec::new();
     let split_data = data_symbols
         .iter()
@@ -789,12 +795,15 @@ fn main() -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let mut emit_obj_only = false;
     let mut function_sections = false;
+    let mut level_flag = None;
     let mut out_opt: Option<OsString> = None;
     for a in args {
         if a == "-c" || a == "--emit-obj" {
             emit_obj_only = true;
         } else if a == "-ffunction-sections" || a == "--function-sections" {
             function_sections = true;
+        } else if let Some(digit) = a.to_str().and_then(|flag| flag.strip_prefix("-O")) {
+            level_flag = Some(parse_level(digit).ok_or("unknown optimization level")?);
         } else if out_opt.is_none() {
             out_opt = Some(a);
         }
@@ -810,7 +819,12 @@ fn main() -> Result<()> {
 
     let mut ir = Vec::new();
     io::stdin().read_to_end(&mut ir)?;
-    let (target, obj_bytes) = compile(&ir, emit_obj_only, function_sections)?;
+    let (target, obj_bytes) = compile(
+        &ir,
+        emit_obj_only,
+        function_sections,
+        level_flag.unwrap_or_else(level_from_env),
+    )?;
 
     if emit_obj_only {
         fs::write(out_path, &obj_bytes)?;

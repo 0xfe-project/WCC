@@ -29,6 +29,7 @@ static bool explicit_ir;
 bool native_link;
 bool opt_c;
 static bool opt_function_sections;
+static char *opt_level;
 bool opt_data_sections;
 int pragma_pack_align = 0;
 
@@ -201,6 +202,21 @@ static char *serialize_cmdline_defines(bool config_only) {
 // unit is the common case; the wasi C library is a few hundred.
 static StringArray inputs;
 
+static char *backend_level(char *flag) {
+  static const struct {
+    char *flag;
+    char *level;
+  } levels[] = {
+    {"-O0", "-O0"}, {"-O", "-O1"},  {"-O1", "-O1"}, {"-Og", "-O1"},
+    {"-O2", "-O2"}, {"-Os", "-O2"}, {"-Oz", "-O2"}, {"-O3", "-O3"},
+    {"-Ofast", "-O3"},
+  };
+  for (int i = 0; i < sizeof(levels) / sizeof(*levels); i++)
+    if (!strcmp(flag, levels[i].flag))
+      return levels[i].level;
+  error("unknown optimization level: %s", flag);
+}
+
 static void parse_args(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--help"))
@@ -228,6 +244,11 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
+    if (!strncmp(argv[i], "-O", 2)) {
+      opt_level = backend_level(argv[i]);
+      continue;
+    }
+
     // Standard GCC/Clang driver compatibility flags accepted as no-ops (or handled by backend).
     if (!strcmp(argv[i], "-w") || !strcmp(argv[i], "-pipe") ||
         !strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic") ||
@@ -235,7 +256,6 @@ static void parse_args(int argc, char **argv) {
         !strncmp(argv[i], "-std=", 5) ||
         !strncmp(argv[i], "-W", 2) ||
         !strncmp(argv[i], "-f", 2) ||
-        !strncmp(argv[i], "-O", 2) ||
         !strncmp(argv[i], "-g", 2) ||
         !strncmp(argv[i], "-m", 2)) {
       if (!strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic"))
@@ -623,13 +643,15 @@ int main(int argc, char **argv) {
       nir_mod_write_file(&mod, ir);
       if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
         error("cannot pass IR to wcc-aot: %s", strerror(errno));
-      const char *dargs[6];
+      const char *dargs[7];
       int di = 0;
       dargs[di++] = driver;
       if (opt_c)
         dargs[di++] = "-c";
       if (opt_function_sections)
         dargs[di++] = "-ffunction-sections";
+      if (opt_level)
+        dargs[di++] = opt_level;
       dargs[di++] = opt_o;
       dargs[di] = NULL;
 #if defined(_WIN32)
