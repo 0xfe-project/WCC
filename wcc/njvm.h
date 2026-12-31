@@ -192,6 +192,7 @@ typedef enum {
   E_BINARY,     // Binary { op, lhs, rhs, ty }
   E_UNARY,      // Unary { op, val, ty }
   E_CONVERT,    // Convert { from, to, val }
+  E_BITCAST,    // Bitcast { from, to, val }
   E_LOAD,       // Load { ty, ptr, offset, align }
   E_SELECT,     // Select { cond, then_val, else_val }
   E_LABELADDR,  // LabelAddr(idx): pre-lowering `&&label` marker
@@ -228,6 +229,7 @@ E *e_f64(uint64_t bits);
 E *e_binary(const char *op, const char *ty, E *a, E *b);
 E *e_unary(const char *op, const char *ty, E *a);
 E *e_convert(const char *from, const char *to, E *a);
+E *e_bitcast(const char *from, const char *to, E *a);
 E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align);
 E *e_ptr_i32(int32_t v);
 E *e_ptr_i64(int64_t v);

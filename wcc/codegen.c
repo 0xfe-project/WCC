@@ -2058,39 +2058,6 @@ static E *gen_logical(Node *node) {
   return e_local(t, "I32");
 }
 
-// The access width of an atomic on the object `ptr` points at, in bytes. wasm's
-// atomics exist for 1, 2, 4 and 8 bytes and nothing else.
-static int atomic_width(Node *ptr) {
-  if (ptr->ty->kind != TY_PTR)
-    unsupported(ptr->tok, "an atomic needs a pointer");
-  Type *base = ptr->ty->base;
-  if (!base)
-    unsupported(ptr->tok, "an atomic on a pointer to nothing");
-  int size = base->size;
-  if (size == 1 || size == 2 || size == 4 || size == 8)
-    return size;
-  if (size == 0)
-    unsupported(ptr->tok, "an atomic on a zero-sized value");
-  unsupported(ptr->tok, "an atomic on a value of a width wasm has no atomic for");
-  return 0;
-}
-
-// wasm's narrow atomics exist only in their unsigned form (i32.atomic.rmw16.add_u),
-// so a load or a read-modify-write of a signed 1- or 2-byte object comes back
-// zero-extended. The C value is the sign-extended one, and the two-step convert
-// is how the IR says so: to the narrow signed type, which normalizes, then to
-// the i32 a local holds.
-static E *narrow_atomic_result(E *v, Type *cty) {
-  if (cty->size != 1 && cty->size != 2)
-    return v;
-  if (cty->is_unsigned)
-    return v;
-  const char *narrow = cty->size == 1 ? "I8" : "I16";
-  // Narrow to the signed type (the normalize step), then back out to the i32 a
-  // local can hold.
-  return e_convert(narrow, ir_ty(cty), e_convert("I32", narrow, v));
-}
-
 // A floating-point constant of the given IR type, from the nearest double.
 static E *f_const(const char *fty, double d) {
   if (!strcmp(fty, "F32")) {
@@ -2146,6 +2113,102 @@ static E *to_narrow(E *v, Type *ty) {
     narrow = ty->is_unsigned ? "U16" : "I16";
   return e_convert(narrow, want, e_convert(want, narrow, v));
 }
+static const char *atomic_word_ty(int width) {
+  return width == 8 ? "I64" : "I32";
+}
+
+// The IR's narrow atomics read and compare zero-extended words, so an object of
+// any C type crosses an atomic as its bits, zero-extended, and is given its
+// signedness back afterwards.
+static E *atomic_word(E *v, Type *ty) {
+  const char *word = atomic_word_ty(ty->size);
+  if (is_flonum(ty))
+    return e_bitcast(v->ty, word, v);
+  v = as_type(v, word);
+  if (ty->size > 2)
+    return v;
+  const char *narrow = ty->size == 1 ? "U8" : "U16";
+  return e_convert(narrow, word, e_convert(word, narrow, v));
+}
+
+static E *atomic_value(E *word, Type *ty) {
+  if (is_flonum(ty))
+    return e_bitcast(word->ty, ir_ty(ty), word);
+  return to_narrow(word, ty);
+}
+
+static const char *atomic_word_mem(int width) {
+  switch (width) {
+  case 1: return "U8";
+  case 2: return "U16";
+  case 4: return "I32";
+  default: return "I64";
+  }
+}
+
+static E *load_atomic_word(E *addr, int width) {
+  const char *mem = atomic_word_mem(width);
+  const char *word = atomic_word_ty(width);
+  return as_type(e_load(mem, addr, 0, 0), word);
+}
+
+static int atomic_object_width(Token *tok, Type *ty) {
+  if (is_aggregate(ty) || (ty->size != 1 && ty->size != 2 && ty->size != 4 && ty->size != 8))
+    unsupported(tok, "an atomic object that is not a 1-, 2-, 4- or 8-byte scalar");
+  return ty->size;
+}
+
+static E *gen_atomic_load(Token *tok, Type *ty, E *addr) {
+  int width = atomic_object_width(tok, ty);
+  int word = new_temp(atomic_word_ty(width));
+  OP(nj_op_atomic(out, "Load", (uint32_t)width, 0, addr, NULL, NULL, word));
+  return atomic_value(e_local((uint32_t)word, atomic_word_ty(width)), ty);
+}
+
+static void gen_atomic_store(Token *tok, Type *ty, E *addr, E *val) {
+  int width = atomic_object_width(tok, ty);
+  OP(nj_op_atomic(out, "Store", (uint32_t)width, 0, addr, atomic_word(val, ty), NULL, -1));
+}
+
+static E *gen_atomic_rmw(Token *tok, const char *op, Type *ty, E *addr, E *val, bool yields_new) {
+  int width = atomic_object_width(tok, ty);
+  const char *word = atomic_word_ty(width);
+  int operand = new_temp(word);
+  set_local((uint32_t)operand, atomic_word(val, ty));
+  int old = new_temp(word);
+  OP(nj_op_atomic(out, op, (uint32_t)width, 0, addr, e_local((uint32_t)operand, word), NULL, old));
+  E *result = e_local((uint32_t)old, word);
+  if (yields_new)
+    result = e_binary(op, word, result, e_local((uint32_t)operand, word));
+  return atomic_value(result, ty);
+}
+
+static E *swap_adjacent_groups(int x, const char *ty, uint64_t mask, int width) {
+  E *high = e_binary("And", ty,
+                     e_binary("Shr", ty, e_local((uint32_t)x, ty), wide_const(width, ty)),
+                     wide_const(mask, ty));
+  E *low = e_binary("Shl", ty,
+                    e_binary("And", ty, e_local((uint32_t)x, ty), wide_const(mask, ty)),
+                    wide_const(width, ty));
+  return e_binary("Or", ty, high, low);
+}
+
+static E *gen_bswap(E *v, int size) {
+  const char *ty = v->ty;
+  int x = new_temp(ty);
+  set_local((uint32_t)x, v);
+  if (size == 8) {
+    set_local((uint32_t)x, swap_adjacent_groups(x, ty, 0x00FF00FF00FF00FFull, 8));
+    set_local((uint32_t)x, swap_adjacent_groups(x, ty, 0x0000FFFF0000FFFFull, 16));
+    return swap_adjacent_groups(x, ty, 0x00000000FFFFFFFFull, 32);
+  }
+  if (size == 4) {
+    set_local((uint32_t)x, swap_adjacent_groups(x, ty, 0x00FF00FFull, 8));
+    return swap_adjacent_groups(x, ty, 0x0000FFFFull, 16);
+  }
+  return swap_adjacent_groups(x, ty, 0xFFull, 8);
+}
+
 // Convert a value to the C type `ty`, which is what a cast does and what a call
 // does with the value it gets back (see gen_call).
 static E *cast_value(E *v, Type *ty) {
@@ -2836,90 +2899,73 @@ static E *gen_expr(Node *node) {
     return e_local((uint32_t)t, PTR_TY);
   }
 
-  // Atomic builtins. The value lives in memory and nowhere else, so each of
-  // these is one NJVM-IR atomic op; the result, when there is one, goes to a
-  // temp local and is read back from there.
+  case ND_BSWAP:
+    return gen_bswap(gen_expr(node->lhs), node->lhs->ty->size);
+
   case ND_CAS: {
-    // C11 __builtin_compare_and_swap(addr, expected_ptr, desired):
-    // atomically compares *addr with *expected_ptr; on match writes desired
-    // and returns true; on mismatch writes the observed value to *expected_ptr
-    // and returns false.
-    int w = atomic_width(node->cas_addr);
-    const char *vty = w == 8 ? "I64" : "I32";
-    Type *elem_ty = node->cas_addr->ty->base;
-    const char *mty = mem_ty(elem_ty);
-    E *addr = as_type(gen_expr(node->cas_addr), PTR_TY);
-    int addr_tmp = new_temp(PTR_TY);
-    set_local((uint32_t)addr_tmp, addr);
-    E *exp_ptr = as_type(gen_expr(node->cas_old), PTR_TY);
-    int exp_ptr_tmp = new_temp(PTR_TY);
-    set_local((uint32_t)exp_ptr_tmp, exp_ptr);
-    int expected = new_temp(vty);
-    set_local((uint32_t)expected, as_type(e_load(mty, e_local((uint32_t)exp_ptr_tmp, PTR_TY), 0, 0), vty));
-    E *replacement = as_type(gen_expr(node->cas_new), vty);
-    int old = new_temp(vty);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0,
-                    e_local((uint32_t)addr_tmp, PTR_TY),
-                    e_local((uint32_t)expected, vty),
-                    replacement, old));
+    Type *ty = node->cas_addr->ty->base;
+    int w = atomic_object_width(node->tok, ty);
+    const char *word = atomic_word_ty(w);
+    const char *mem = atomic_word_mem(w);
+    int object = new_temp(PTR_TY);
+    set_local((uint32_t)object, as_type(gen_expr(node->cas_addr), PTR_TY));
+    int expected_ptr = new_temp(PTR_TY);
+    set_local((uint32_t)expected_ptr, as_type(gen_expr(node->cas_old), PTR_TY));
+    int desired = new_temp(word);
+    set_local((uint32_t)desired, atomic_word(gen_expr(node->cas_new), ty));
+    int expected = new_temp(word);
+    set_local((uint32_t)expected, load_atomic_word(e_local((uint32_t)expected_ptr, PTR_TY), w));
+    int old = new_temp(word);
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
+                    e_local((uint32_t)expected, word), e_local((uint32_t)desired, word), old));
     int ok = new_temp("I32");
-    OP(nj_op_localset(out, (uint32_t)ok,
-                      cmp_("Eq", vty, e_local((uint32_t)old, vty),
-                           e_local((uint32_t)expected, vty))));
+    set_local((uint32_t)ok, cmp_("Eq", word, e_local((uint32_t)old, word),
+                                 e_local((uint32_t)expected, word)));
     uint32_t l_done = fresh_label();
     OP(nj_op_jmpif(out, e_local((uint32_t)ok, "I32"), l_done));
-    OP(nj_op_store(out, mty, e_local((uint32_t)exp_ptr_tmp, PTR_TY),
-                   store_value(e_local((uint32_t)old, vty), mty), 0, 0));
+    OP(nj_op_store(out, mem, e_local((uint32_t)expected_ptr, PTR_TY),
+                   store_value(e_local((uint32_t)old, word), mem), 0, 0));
     OP(nj_op_label(out, l_done));
-    return e_local((uint32_t)ok, "I32");
+    return as_type(e_local((uint32_t)ok, "I32"), ir_ty(node->ty));
   }
 
   case ND_ATOMIC_CAS:
   case ND_ATOMIC_CAS_BOOL: {
-    int w = atomic_width(node->lhs);
-    const char *vty = w == 8 ? "I64" : "I32";
-    // The address, the expected value and the replacement are each evaluated
-    // once, in that order, before the op.
-    E *addr = gen_expr(node->lhs);
-    int expected = new_temp(vty);
-    set_local((uint32_t)expected, as_type(gen_expr(node->rhs), vty));
-    E *replacement = as_type(gen_expr(node->cond), vty);
-    int old = new_temp(vty);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, addr, e_local((uint32_t)expected, vty),
-                    replacement, old));
+    Type *ty = node->lhs->ty->base;
+    int w = atomic_object_width(node->tok, ty);
+    const char *word = atomic_word_ty(w);
+    int object = new_temp(PTR_TY);
+    set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
+    int expected = new_temp(word);
+    set_local((uint32_t)expected, atomic_word(gen_expr(node->rhs), ty));
+    E *desired = atomic_word(gen_expr(node->cond), ty);
+    int old = new_temp(word);
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
+                    e_local((uint32_t)expected, word), desired, old));
     if (node->kind == ND_ATOMIC_CAS)
-      return narrow_atomic_result(as_type(e_local((uint32_t)old, vty), ir_ty(node->ty)),
-                                  node->lhs->ty->base);
-    // __sync_bool_compare_and_swap: true when the exchange happened, that is,
-    // when the value that was there is the one the caller expected.
-    int ok = new_temp("I32");
-    OP(nj_op_localset(out, (uint32_t)ok,
-                      cmp_("Eq", vty, e_local((uint32_t)old, vty),
-                           e_local((uint32_t)expected, vty))));
-    return e_local((uint32_t)ok, "I32");
+      return atomic_value(e_local((uint32_t)old, word), ty);
+    return cmp_("Eq", word, e_local((uint32_t)old, word), e_local((uint32_t)expected, word));
+  }
+
+  case ND_ATOMIC_LOAD:
+    return gen_atomic_load(node->tok, node->ty, as_type(gen_expr(node->lhs), PTR_TY));
+
+  case ND_ATOMIC_STORE: {
+    int object = new_temp(PTR_TY);
+    set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
+    E *val = gen_expr(node->rhs);
+    gen_atomic_store(node->tok, node->lhs->ty->base, e_local((uint32_t)object, PTR_TY), val);
+    return e_i32(0);
   }
 
   case ND_EXCH:
   case ND_ATOMIC_RMW: {
-    int w = atomic_width(node->lhs);
-    const char *vty = w == 8 ? "I64" : "I32";
-    E *addr = gen_expr(node->lhs);
-    // An atomic exchange is one member of this family. chibicc gives it a node
-    // kind of its own (ND_EXCH, from __builtin_atomic_exchange) with no operand
-    // naming the operation, so the name is supplied here.
+    int object = new_temp(PTR_TY);
+    set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
+    E *val = gen_expr(node->rhs);
     const char *op = node->kind == ND_EXCH ? "Xchg" : node->atomic_op;
-    bool store = !strcmp(op, "Store");
-    E *val = store ? (w == 8 ? e_i64(0) : e_i32(0)) : as_type(gen_expr(node->rhs), vty);
-    if (store) {
-      // __sync_lock_release(p) stores zero and yields nothing.
-      val->val = 0;
-      OP(nj_op_atomic(out, "Store", (uint32_t)w, 0, addr, val, NULL, -1));
-      return e_new(E_CONST_I32, "I32");
-    }
-    int old = new_temp(vty);
-    OP(nj_op_atomic(out, op, (uint32_t)w, 0, addr, val, NULL, old));
-    return narrow_atomic_result(as_type(e_local((uint32_t)old, vty), ir_ty(node->ty)),
-                                node->lhs->ty->base);
+    return gen_atomic_rmw(node->tok, op, node->lhs->ty->base,
+                          e_local((uint32_t)object, PTR_TY), val, node->yields_new);
   }
 
   case ND_ATOMIC_WAIT: {
@@ -2993,6 +3039,8 @@ static E *gen_expr(Node *node) {
     if (node->kind == ND_VAR && node->var->is_local && node->var->promoted >= 0)
       return e_local((uint32_t)node->var->promoted, local_ty[node->var->promoted]);
     E *addr = gen_addr(node);
+    if (node->ty->is_atomic)
+      return gen_atomic_load(node->tok, node->ty, addr);
     if (is_addr_value(node->ty))
       return addr; // an array, struct or function is its address
     if (node->kind == ND_MEMBER && node->member->is_bitfield)
@@ -3004,6 +3052,14 @@ static E *gen_expr(Node *node) {
     return gen_addr(node->lhs);
 
   case ND_ASSIGN: {
+    if (node->lhs->ty->is_atomic) {
+      E *object = to_temp(gen_addr(node->lhs));
+      E *val = gen_expr(node->rhs);
+      int stored = new_temp(val->ty);
+      set_local((uint32_t)stored, val);
+      gen_atomic_store(node->tok, node->lhs->ty, object, e_local((uint32_t)stored, local_ty[stored]));
+      return e_local((uint32_t)stored, local_ty[stored]);
+    }
     if (is_aggregate(node->lhs->ty)) {
       // A struct or union assignment is a byte copy of the object; the value of
       // the expression is the destination, whose address is what an aggregate

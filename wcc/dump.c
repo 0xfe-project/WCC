@@ -21,7 +21,8 @@ static const char *node_names[] = {
   "CAST", "MEMZERO", "ASM", "CAS", "EXCH", "TRAP", "CLZ", "CTZ", "POPCOUNT",
   "ISNAN", "MEMCPY", "MEMSET", "ATOMIC_CAS", "ATOMIC_CAS_BOOL", "ATOMIC_RMW",
   "ATOMIC_WAIT", "ATOMIC_NOTIFY", "ATOMIC_FENCE", "MEMORY_SIZE", "MEMORY_GROW",
-  "FLOAT_TEST", "FLOAT_CMP", "OVERFLOW", "TLS",
+  "SETJMP", "LONGJMP", "FLOAT_TEST", "FLOAT_CMP", "OVERFLOW", "TLS",
+  "GPU_BUILTIN", "GPU_BARRIER", "ATOMIC_LOAD", "ATOMIC_STORE", "BSWAP",
 };
 
 // This table is indexed by NodeKind and has to list every kind, in order. There
@@ -209,7 +210,7 @@ static void dump_node(Node *node, const char *role, int depth) {
   case ND_GOTO_EXPR:
     break;
   case ND_CASE:
-    fprintf(out, " begin=%ld end=%ld unique=%s", node->begin, node->end,
+    fprintf(out, " begin=%ld end=%ld unique=%s", (long)node->begin, (long)node->end,
             node->label ? node->label : "-");
     break;
   case ND_SWITCH:

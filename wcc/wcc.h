@@ -316,7 +316,7 @@ typedef enum {
   ND_MEMSET,    // __builtin_memset
   ND_ATOMIC_CAS,      // __sync_val_compare_and_swap: yields the old value
   ND_ATOMIC_CAS_BOOL, // __sync_bool_compare_and_swap: yields 0 or 1
-  ND_ATOMIC_RMW,      // __sync_fetch_and_*, __sync_lock_release
+  ND_ATOMIC_RMW,      // __atomic_fetch_*, __atomic_*_fetch, __atomic_exchange_n
   ND_ATOMIC_WAIT,     // __builtin_wasm_memory_atomic_wait32/64
   ND_ATOMIC_NOTIFY,   // __builtin_wasm_memory_atomic_notify
   ND_ATOMIC_FENCE,    // __sync_synchronize
@@ -330,6 +330,9 @@ typedef enum {
   ND_TLS,             // __builtin_wasm_tls_base, _size, _align
   ND_GPU_BUILTIN,     // __builtin_njvm_{global,local,group,num_groups,subgroup}_*
   ND_GPU_BARRIER,     // __builtin_njvm_{workgroup,subgroup,memory}_barrier
+  ND_ATOMIC_LOAD,     // __atomic_load_n
+  ND_ATOMIC_STORE,    // __atomic_store_n
+  ND_BSWAP,           // __builtin_bswap16, bswap32, bswap64
 } NodeKind;
 
 // Which of the three thread-local-storage intrinsics a ND_TLS node is.
@@ -420,10 +423,10 @@ struct Node {
   // ND_ATOMIC_RMW: which read-modify-write ("Add", "Sub", "And", "Or", "Xor",
   // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
+  bool yields_new;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;
-  bool yields_new;
 
   // Atomic op= operators
   Obj *atomic_addr;
@@ -566,10 +569,10 @@ Type *array_of(Type *base, int size);
 Type *vla_of(Type *base, Node *expr);
 Type *enum_type(void);
 Type *struct_type(void);
+Node *promote_integer(Node *node);
 void add_type(Node *node);
 
 //
-Node *promote_integer(Node *node);
 // align.c (njvm-cc: align_to lived in codegen.c, which is not ported)
 //
 

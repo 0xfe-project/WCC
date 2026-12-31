@@ -354,8 +354,6 @@ void add_type(Node *node) {
     return;
   case ND_LABEL_VAL:
     node->ty = pointer_to(ty_void);
-    } else if (node->then->ty->kind == TY_STRUCT || node->then->ty->kind == TY_UNION) {
-      node->ty = node->then->ty;
     return;
   case ND_CAS:
     add_type(node->cas_addr);
@@ -367,11 +365,18 @@ void add_type(Node *node) {
       error_tok(node->cas_addr->tok, "pointer expected");
     if (node->cas_old->ty->kind != TY_PTR)
       error_tok(node->cas_old->tok, "pointer expected");
+    node->cas_new = atomic_operand(node->cas_new, node->cas_addr);
+    return;
+  case ND_ATOMIC_LOAD:
+    node->ty = atomic_value_type(node->lhs);
+    return;
+  case ND_ATOMIC_STORE:
+    node->rhs = atomic_operand(node->rhs, node->lhs);
+    node->ty = ty_void;
     return;
   case ND_EXCH:
-    if (node->lhs->ty->kind != TY_PTR)
-      error_tok(node->cas_addr->tok, "pointer expected");
-    node->ty = node->lhs->ty->base;
+    node->rhs = atomic_operand(node->rhs, node->lhs);
+    node->ty = atomic_value_type(node->lhs);
     return;
   case ND_TRAP:
     node->ty = ty_void;
@@ -425,31 +430,28 @@ void add_type(Node *node) {
     return;
   }
   case ND_ATOMIC_CAS:
-    add_type(node->lhs);
-    add_type(node->rhs);
-    add_type(node->cond);
-    if (node->lhs->ty->kind != TY_PTR)
-      error_tok(node->lhs->tok, "pointer expected");
-    // The old value comes back, so the value of the builtin is the pointee type.
-    node->ty = node->lhs->ty->base;
+  case ND_ATOMIC_CAS_BOOL: {
+    Type *value = atomic_value_type(node->lhs);
+    node->rhs = atomic_operand(node->rhs, node->lhs);
+    node->cond = atomic_operand(node->cond, node->lhs);
+    node->ty = node->kind == ND_ATOMIC_CAS ? value : ty_int;
     return;
-  case ND_ATOMIC_CAS_BOOL:
-    add_type(node->lhs);
-    add_type(node->rhs);
-    add_type(node->cond);
-    if (node->lhs->ty->kind != TY_PTR)
-      error_tok(node->lhs->tok, "pointer expected");
-    node->ty = ty_int;
+  }
+  case ND_ATOMIC_RMW: {
+    Type *value = atomic_value_type(node->lhs);
+    if (!strcmp(node->atomic_op, "Xchg"))
+      node->rhs = atomic_operand(node->rhs, node->lhs);
+    else if (is_integer(value) && value->kind != TY_BOOL)
+      node->rhs = new_cast(node->rhs, value);
+    else if (value->kind == TY_PTR)
+      node->rhs = new_cast(node->rhs, ty_llong);
+    else
+      error_tok(node->tok, "an atomic read-modify-write needs an integer or a pointer");
+    node->ty = value;
     return;
-  case ND_ATOMIC_RMW:
-    add_type(node->lhs);
-    if (node->rhs)
-      add_type(node->rhs);
-    if (node->lhs->ty->kind != TY_PTR)
-      error_tok(node->lhs->tok, "pointer expected");
-    // __sync_lock_release writes and yields nothing; a read-modify-write yields
-    // the value the location held before it.
-    node->ty = node->rhs ? node->lhs->ty->base : ty_void;
+  }
+  case ND_BSWAP:
+    node->ty = node->lhs->ty;
     return;
   case ND_ATOMIC_WAIT:
     add_type(node->lhs);

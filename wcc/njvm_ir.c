@@ -85,6 +85,13 @@ E *e_convert(const char *from, const char *to, E *a) {
   return e;
 }
 
+E *e_bitcast(const char *from, const char *to, E *a) {
+  E *e = e_alloc(E_BITCAST, to);
+  e->op = from;
+  e->a = a;
+  return e;
+}
+
 E *e_load(const char *memty, E *ptr, uint32_t offset, uint32_t align) {
   E *e = e_alloc(E_LOAD, memty);
   e->memty = memty;
@@ -209,6 +216,11 @@ uint32_t nj_emit_expr(NirFuncBuf *fb, const E *e) {
     uint32_t v = nj_emit_expr(fb, e->a);
     uint32_t p[3] = { nir_type_id(e->op), nir_type_id(e->ty), v };
     return push_expr_rec(fb, NIR_EXPR_CONVERT, p, 3);
+  }
+  case E_BITCAST: {
+    uint32_t v = nj_emit_expr(fb, e->a);
+    uint32_t p[3] = { nir_type_id(e->op), nir_type_id(e->ty), v };
+    return push_expr_rec(fb, NIR_EXPR_BITCAST, p, 3);
   }
   case E_LOAD: {
     uint32_t ptr_id = nj_emit_expr(fb, e->a);

@@ -1356,6 +1356,12 @@ void init_macros(void) {
 
   // Data model macros and width-dependent limits
   define_macro("__CHAR_BIT__", "8");
+  define_macro("__ATOMIC_RELAXED", "0");
+  define_macro("__ATOMIC_CONSUME", "1");
+  define_macro("__ATOMIC_ACQUIRE", "2");
+  define_macro("__ATOMIC_RELEASE", "3");
+  define_macro("__ATOMIC_ACQ_REL", "4");
+  define_macro("__ATOMIC_SEQ_CST", "5");
   define_macro("__SCHAR_MAX__", "127");
   define_macro("__SHRT_MAX__", "32767");
   define_macro("__INT_MAX__", "2147483647");

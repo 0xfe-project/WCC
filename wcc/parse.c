@@ -3555,73 +3555,223 @@ static Node *generic_selection(Token **rest, Token *tok) {
   return ret;
 }
 
-// primary = "(" "{" stmt+ "}" ")"
-//         | "(" expr ")"
-//         | "sizeof" "(" type-name ")"
-//         | "sizeof" unary
-//         | "_Alignof" "(" type-name ")"
-//         | "_Alignof" unary
-//         | "_Generic" generic-selection
-//         | "__builtin_types_compatible_p" "(" type-name, type-name, ")"
-//         | "__builtin_reg_class" "(" type-name ")"
-//         | ident
-//         | str
-//         | num
-static Node *primary(Token **rest, Token *tok) {
+static Node *atomic_order(Token **rest, Token *tok, Node *operation) {
+  Node *order = assign(&tok, tok);
+  *rest = tok;
+  if (is_const_expr(order))
+    return operation;
+  return new_binary(ND_COMMA, order, operation, order->tok);
+}
+
+static Node *deref(Node *ptr) {
+  return new_unary(ND_DEREF, ptr, ptr->tok);
+}
+
+static Node *atomic_operation(NodeKind kind, Node *object, Node *operand, Token *tok) {
+  Node *node = new_binary(kind, object, operand, tok);
+  add_type(object);
+  if (object->ty->kind != TY_PTR)
+    error_tok(object->tok, "pointer expected");
+  return node;
+}
+
+static Node *atomic_compare_exchange(Node *object, Node *expected, Node *desired, Token *tok) {
+  Node *node = new_node(ND_CAS, tok);
+  node->cas_addr = object;
+  node->cas_old = expected;
+  node->cas_new = desired;
+  return node;
+}
+
+#define ATOMIC_RMW_SPELLINGS(word, op)                                         \
+  {"__sync_fetch_and_" word, op, false, false, false},                         \
+  {"__sync_" word "_and_fetch", op, true, false, false},                       \
+  {"__atomic_fetch_" word, op, false, false, true},                            \
+  {"__atomic_" word "_fetch", op, true, false, true},                          \
+  {"__c11_atomic_fetch_" word, op, false, true, true}
+
+static Node *atomic_builtin(Token **rest, Token *tok) {
+  static const struct {
+    char *name;
+    char *op;
+    bool yields_new;
+    bool scales_pointer;
+    bool has_order;
+  } rmw[] = {
+    ATOMIC_RMW_SPELLINGS("add", "Add"),
+    ATOMIC_RMW_SPELLINGS("sub", "Sub"),
+    ATOMIC_RMW_SPELLINGS("and", "And"),
+    ATOMIC_RMW_SPELLINGS("or", "Or"),
+    ATOMIC_RMW_SPELLINGS("xor", "Xor"),
+    {"__sync_lock_test_and_set", "Xchg", false, false, false},
+    {"__atomic_exchange_n", "Xchg", false, false, true},
+    {"__c11_atomic_exchange", "Xchg", false, false, true},
+  };
+
   Token *start = tok;
-
-  if (equal(tok, "(") && equal(tok->next, "{")) {
-    // This is a GNU statement expresssion.
-    Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = compound_stmt(&tok, tok->next->next)->body;
+  for (int i = 0; i < sizeof(rmw) / sizeof(*rmw); i++) {
+    if (!equal(tok, rmw[i].name))
+      continue;
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *operand = assign(&tok, skip(tok, ","));
+    Node *node = atomic_operation(ND_ATOMIC_RMW, object, operand, start);
+    node->atomic_op = rmw[i].op;
+    node->yields_new = rmw[i].yields_new;
+    Type *value = object->ty->base;
+    if (rmw[i].scales_pointer && value->kind == TY_PTR)
+      node->rhs = new_binary(ND_MUL, new_cast(operand, ty_llong),
+                             new_num(value->base->size, start), start);
+    if (rmw[i].has_order)
+      node = atomic_order(&tok, skip(tok, ","), node);
     *rest = skip(tok, ")");
     return node;
   }
 
-  if (equal(tok, "(")) {
-    Node *node = expr(&tok, tok->next);
+  if (equal(tok, "__builtin_atomic_exchange")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_EXCH, object, value, start);
+  }
+
+  if (equal(tok, "__atomic_load_n") || equal(tok, "__c11_atomic_load")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *node = atomic_order(&tok, skip(tok, ","),
+                              atomic_operation(ND_ATOMIC_LOAD, object, NULL, start));
     *rest = skip(tok, ")");
     return node;
   }
 
-  if (equal(tok, "sizeof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
-    Type *ty = typename(&tok, tok->next->next);
+  if (equal(tok, "__atomic_load")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *result = assign(&tok, skip(tok, ","));
+    Node *load = atomic_order(&tok, skip(tok, ","),
+                              atomic_operation(ND_ATOMIC_LOAD, object, NULL, start));
     *rest = skip(tok, ")");
-
-    if (ty->kind == TY_VLA) {
-      if (ty->vla_size)
-        return new_var_node(ty->vla_size, tok);
-
-      Node *lhs = compute_vla_size(ty, tok);
-      Node *rhs = new_var_node(ty->vla_size, tok);
-      return new_binary(ND_COMMA, lhs, rhs, tok);
-    }
-
-    return new_ulong(ty->size, start);
+    return new_cast(new_binary(ND_ASSIGN, deref(result), load, start), ty_void);
   }
 
-  if (equal(tok, "sizeof")) {
-    Node *node = unary(rest, tok->next);
-    add_type(node);
-    if (node->ty->kind == TY_VLA)
-      return new_var_node(node->ty->vla_size, tok);
-    return new_ulong(node->ty->size, tok);
-  }
-
-  if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
-    Type *ty = typename(&tok, tok->next->next);
+  if (equal(tok, "__atomic_store_n") || equal(tok, "__c11_atomic_store") ||
+      equal(tok, "__atomic_store")) {
+    bool by_address = equal(tok, "__atomic_store");
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    Node *store = atomic_operation(ND_ATOMIC_STORE, object,
+                                   by_address ? deref(value) : value, start);
+    Node *node = atomic_order(&tok, skip(tok, ","), store);
     *rest = skip(tok, ")");
-    return new_ulong(ty->align, tok);
+    return node;
   }
 
-  if (equal(tok, "_Alignof")) {
-    Node *node = unary(rest, tok->next);
-    add_type(node);
-    return new_ulong(node->ty->align, tok);
+  if (equal(tok, "__c11_atomic_init")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_ATOMIC_STORE, object, value, start);
   }
 
-  if (equal(tok, "_Generic"))
-    return generic_selection(rest, tok->next);
+  if (equal(tok, "__atomic_exchange")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *value = assign(&tok, skip(tok, ","));
+    Node *result = assign(&tok, skip(tok, ","));
+    Node *exchange = atomic_operation(ND_ATOMIC_RMW, object, deref(value), start);
+    exchange->atomic_op = "Xchg";
+    Node *node = atomic_order(&tok, skip(tok, ","), exchange);
+    *rest = skip(tok, ")");
+    return new_cast(new_binary(ND_ASSIGN, deref(result), node, start), ty_void);
+  }
+
+  if (equal(tok, "__builtin_compare_and_swap")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *expected = assign(&tok, skip(tok, ","));
+    Node *desired = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return atomic_compare_exchange(object, expected, desired, start);
+  }
+
+  if (equal(tok, "__c11_atomic_compare_exchange_strong") ||
+      equal(tok, "__c11_atomic_compare_exchange_weak") ||
+      equal(tok, "__atomic_compare_exchange_n") ||
+      equal(tok, "__atomic_compare_exchange")) {
+    bool by_address = equal(tok, "__atomic_compare_exchange");
+    bool has_weak_argument = by_address || equal(tok, "__atomic_compare_exchange_n");
+    Node *object = assign(&tok, skip(tok->next, "("));
+    Node *expected = assign(&tok, skip(tok, ","));
+    Node *desired = assign(&tok, skip(tok, ","));
+    Node *node = atomic_compare_exchange(object, expected,
+                                         by_address ? deref(desired) : desired, start);
+    if (has_weak_argument)
+      node = atomic_order(&tok, skip(tok, ","), node);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_val_compare_and_swap") ||
+      equal(tok, "__sync_bool_compare_and_swap")) {
+    bool want_bool = equal(tok, "__sync_bool_compare_and_swap");
+    Node *node = new_node(want_bool ? ND_ATOMIC_CAS_BOOL : ND_ATOMIC_CAS, start);
+    node->lhs = assign(&tok, skip(tok->next, "("));
+    node->rhs = assign(&tok, skip(tok, ","));
+    node->cond = assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_lock_release")) {
+    Node *object = assign(&tok, skip(tok->next, "("));
+    *rest = skip(tok, ")");
+    return atomic_operation(ND_ATOMIC_STORE, object, new_num(0, start), start);
+  }
+
+  if (equal(tok, "__atomic_test_and_set")) {
+    Node *object = new_cast(assign(&tok, skip(tok->next, "(")), pointer_to(ty_uchar));
+    Node *node = atomic_operation(ND_ATOMIC_RMW, object, new_num(1, start), start);
+    node->atomic_op = "Xchg";
+    node = atomic_order(&tok, skip(tok, ","), new_cast(node, ty_bool));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__atomic_clear")) {
+    Node *object = new_cast(assign(&tok, skip(tok->next, "(")), pointer_to(ty_uchar));
+    Node *node = atomic_operation(ND_ATOMIC_STORE, object, new_num(0, start), start);
+    node = atomic_order(&tok, skip(tok, ","), node);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__sync_synchronize")) {
+    *rest = skip(skip(tok->next, "("), ")");
+    return new_node(ND_ATOMIC_FENCE, start);
+  }
+
+  if (equal(tok, "__atomic_thread_fence") || equal(tok, "__atomic_signal_fence") ||
+      equal(tok, "__c11_atomic_thread_fence") || equal(tok, "__c11_atomic_signal_fence")) {
+    Node *node = atomic_order(&tok, skip(tok->next, "("), new_node(ND_ATOMIC_FENCE, start));
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "__atomic_always_lock_free") || equal(tok, "__atomic_is_lock_free")) {
+    int64_t size = const_expr(&tok, skip(tok->next, "("));
+    assign(&tok, skip(tok, ","));
+    *rest = skip(tok, ")");
+    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+  }
+
+  if (equal(tok, "__c11_atomic_is_lock_free")) {
+    int64_t size = const_expr(&tok, skip(tok->next, "("));
+    *rest = skip(tok, ")");
+    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+  }
+
+  return NULL;
+}
+
+static Node *builtin_call(Token **rest, Token *tok) {
+  Token *start = tok;
 
   if (equal(tok, "__builtin_types_compatible_p")) {
     tok = skip(tok->next, "(");
@@ -3653,7 +3803,7 @@ static Node *primary(Token **rest, Token *tok) {
 
   if (equal(tok, "__builtin_expect")) {
     tok = skip(tok->next, "(");
-    Node *v = assign(&tok, tok);
+    Node *v = new_cast(assign(&tok, tok), ty_long);
     tok = skip(tok, ",");
     // The expected value is a hint for a branch predictor there is none of here,
     // so it is parsed and dropped.
@@ -3769,14 +3919,36 @@ static Node *primary(Token **rest, Token *tok) {
     struct {
       char *name;
       NodeKind kind;
+      Type *operand;
+    } bits[] = {
+      {"__builtin_clz", ND_CLZ, ty_uint},
+      {"__builtin_clzl", ND_CLZ, ty_ulong},
+      {"__builtin_clzll", ND_CLZ, ty_ullong},
+      {"__builtin_ctz", ND_CTZ, ty_uint},
+      {"__builtin_ctzl", ND_CTZ, ty_ulong},
+      {"__builtin_ctzll", ND_CTZ, ty_ullong},
+      {"__builtin_popcount", ND_POPCOUNT, ty_uint},
+      {"__builtin_popcountl", ND_POPCOUNT, ty_ulong},
+      {"__builtin_popcountll", ND_POPCOUNT, ty_ullong},
+      {"__builtin_bswap16", ND_BSWAP, ty_ushort},
+      {"__builtin_bswap32", ND_BSWAP, ty_uint},
+      {"__builtin_bswap64", ND_BSWAP, ty_ullong},
+    };
+    for (int i = 0; i < sizeof(bits) / sizeof(*bits); i++) {
+      if (!equal(tok, bits[i].name))
+        continue;
+      Node *arg = assign(&tok, skip(tok->next, "("));
+      *rest = skip(tok, ")");
+      return new_unary(bits[i].kind, new_cast(arg, bits[i].operand), start);
+    }
+  }
+
+  {
+    struct {
+      char *name;
+      NodeKind kind;
       int fclass;
     } unary[] = {
-      {"__builtin_clz", ND_CLZ, 0},
-      {"__builtin_clzll", ND_CLZ, 0},
-      {"__builtin_ctz", ND_CTZ, 0},
-      {"__builtin_ctzll", ND_CTZ, 0},
-      {"__builtin_popcount", ND_POPCOUNT, 0},
-      {"__builtin_popcountll", ND_POPCOUNT, 0},
       {"__builtin_isnan", ND_ISNAN, 0},
       {"__builtin_isinf", ND_FLOAT_TEST, FC_ISINF},
       {"__builtin_isfinite", ND_FLOAT_TEST, FC_ISFINITE},
@@ -3859,66 +4031,9 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "__builtin_compare_and_swap")) {
-    Node *node = new_node(ND_CAS, tok);
-    tok = skip(tok->next, "(");
-    node->cas_addr = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_old = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cas_new = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
-
-  // The GNU __sync builtins, which is what musl's atomic_arch.h uses. They are
-  // spelled as calls but are operations: each one becomes an NJVM-IR atomic, and
-  // the memory is the only place the value lives, so there is no fallback.
-  {
-    struct {
-      char *name;
-      char *op;
-    } rmw[] = {
-      {"__sync_fetch_and_add", "Add"}, {"__sync_fetch_and_sub", "Sub"},
-      {"__sync_fetch_and_and", "And"}, {"__sync_fetch_and_or", "Or"},
-      {"__sync_fetch_and_xor", "Xor"}, {"__sync_lock_test_and_set", "Xchg"},
-      {"__sync_lock_release", "Store"},
-    };
-    for (int i = 0; i < sizeof(rmw) / sizeof(*rmw); i++) {
-      if (!equal(tok, rmw[i].name))
-        continue;
-      Node *node = new_node(ND_ATOMIC_RMW, start);
-      node->atomic_op = rmw[i].op;
-      tok = skip(tok->next, "(");
-      node->lhs = assign(&tok, tok);
-      // __sync_lock_release(p) takes only the address; it stores zero.
-      if (strcmp(rmw[i].op, "Store")) {
-        tok = skip(tok, ",");
-        node->rhs = assign(&tok, tok);
-      }
-      *rest = skip(tok, ")");
-      return node;
-    }
-  }
-
-  if (equal(tok, "__sync_val_compare_and_swap") ||
-      equal(tok, "__sync_bool_compare_and_swap")) {
-    bool want_bool = equal(tok, "__sync_bool_compare_and_swap");
-    Node *node = new_node(want_bool ? ND_ATOMIC_CAS_BOOL : ND_ATOMIC_CAS, start);
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->cond = assign(&tok, tok);
-    *rest = skip(tok, ")");
-    return node;
-  }
-
-  if (equal(tok, "__sync_synchronize")) {
-    *rest = skip(skip(tok->next, "("), ")");
-    return new_node(ND_ATOMIC_FENCE, start);
-  }
+  Node *atomic = atomic_builtin(rest, tok);
+  if (atomic)
+    return atomic;
 
   if (equal(tok, "__builtin_wasm_memory_size")) {
     Node *node = new_node(ND_MEMORY_SIZE, start);
@@ -3984,14 +4099,81 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "__builtin_atomic_exchange")) {
-    Node *node = new_node(ND_EXCH, tok);
-    tok = skip(tok->next, "(");
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
-    node->rhs = assign(&tok, tok);
+  return NULL;
+}
+
+// primary = "(" "{" stmt+ "}" ")"
+//         | "(" expr ")"
+//         | "sizeof" "(" type-name ")"
+//         | "sizeof" unary
+//         | "_Alignof" "(" type-name ")"
+//         | "_Alignof" unary
+//         | "_Generic" generic-selection
+//         | "__builtin_types_compatible_p" "(" type-name, type-name, ")"
+//         | "__builtin_reg_class" "(" type-name ")"
+//         | ident
+//         | str
+//         | num
+static Node *primary(Token **rest, Token *tok) {
+  Token *start = tok;
+
+  if (equal(tok, "(") && equal(tok->next, "{")) {
+    // This is a GNU statement expresssion.
+    Node *node = new_node(ND_STMT_EXPR, tok);
+    node->body = compound_stmt(&tok, tok->next->next)->body;
     *rest = skip(tok, ")");
     return node;
+  }
+
+  if (equal(tok, "(")) {
+    Node *node = expr(&tok, tok->next);
+    *rest = skip(tok, ")");
+    return node;
+  }
+
+  if (equal(tok, "sizeof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+    Type *ty = typename(&tok, tok->next->next);
+    *rest = skip(tok, ")");
+
+    if (ty->kind == TY_VLA) {
+      if (ty->vla_size)
+        return new_var_node(ty->vla_size, tok);
+
+      Node *lhs = compute_vla_size(ty, tok);
+      Node *rhs = new_var_node(ty->vla_size, tok);
+      return new_binary(ND_COMMA, lhs, rhs, tok);
+    }
+
+    return new_ulong(ty->size, start);
+  }
+
+  if (equal(tok, "sizeof")) {
+    Node *node = unary(rest, tok->next);
+    add_type(node);
+    if (node->ty->kind == TY_VLA)
+      return new_var_node(node->ty->vla_size, tok);
+    return new_ulong(node->ty->size, tok);
+  }
+
+  if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+    Type *ty = typename(&tok, tok->next->next);
+    *rest = skip(tok, ")");
+    return new_ulong(ty->align, tok);
+  }
+
+  if (equal(tok, "_Alignof")) {
+    Node *node = unary(rest, tok->next);
+    add_type(node);
+    return new_ulong(node->ty->align, tok);
+  }
+
+  if (equal(tok, "_Generic"))
+    return generic_selection(rest, tok->next);
+
+  if (tok->kind == TK_IDENT && tok->len > 2 && !strncmp(tok->loc, "__", 2)) {
+    Node *node = builtin_call(rest, tok);
+    if (node)
+      return node;
   }
 
   if (tok->kind == TK_IDENT) {
