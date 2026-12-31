@@ -5403,26 +5403,35 @@ static const char libc_files_text_336[] = "#ifndef __STDARG_H\n#define __STDARG_
     "\ntypedef va_list __gnuc_va_list;\n\n#endif\n";
 
 // own/stdatomic.h
-static const char libc_files_text_337[] = "#ifndef __STDATOMIC_H\n#define __STDATOMIC_H\n\n#define ATOMIC_BOOL_LOCK_FREE 1\n#define ATOMIC_CHAR_LOCK_FREE 1\n#define ATOMIC_CHAR16_T_LOCK_FREE 1\n#define ATOMIC_CHAR32_T_LOCK_FREE 1\n#define ATOMIC_WCHA"
-    "R_T_LOCK_FREE 1\n#define ATOMIC_SHORT_LOCK_FREE 1\n#define ATOMIC_INT_LOCK_FREE 1\n#define ATOMIC_LONG_LOCK_FREE 1\n#define ATOMIC_LLONG_LOCK_FREE 1\n#define ATOMIC_POINTER_LOCK_FREE 1\n\ntypedef enum {\n  me"
-    "mory_order_relaxed,\n  memory_order_consume,\n  memory_order_acquire,\n  memory_order_release,\n  memory_order_acq_rel,\n  memory_order_seq_cst,\n} memory_order;\n\n#define ATOMIC_FLAG_INIT(x) (x)\n#define ato"
-    "mic_init(addr, val) (*(addr) = (val))\n#define kill_dependency(x) (x)\n#define atomic_thread_fence(order)\n#define atomic_signal_fence(order)\n#define atomic_is_lock_free(x) 1\n\n#define atomic_load(addr) ("
-    "*(addr))\n#define atomic_store(addr, val) (*(addr) = (val))\n\n#define atomic_load_explicit(addr, order) (*(addr))\n#define atomic_store_explicit(addr, val, order) (*(addr) = (val))\n\n#define atomic_fetch_"
-    "add(obj, val) (*(obj) += (val))\n#define atomic_fetch_sub(obj, val) (*(obj) -= (val))\n#define atomic_fetch_or(obj, val) (*(obj) |= (val))\n#define atomic_fetch_xor(obj, val) (*(obj) ^= (val))\n#define at"
-    "omic_fetch_and(obj, val) (*(obj) &= (val))\n\n#define atomic_fetch_add_explicit(obj, val, order) (*(obj) += (val))\n#define atomic_fetch_sub_explicit(obj, val, order) (*(obj) -= (val))\n#define atomic_fet"
-    "ch_or_explicit(obj, val, order) (*(obj) |= (val))\n#define atomic_fetch_xor_explicit(obj, val, order) (*(obj) ^= (val))\n#define atomic_fetch_and_explicit(obj, val, order) (*(obj) &= (val))\n\n#define ato"
-    "mic_compare_exchange_weak(p, old, new) \\\n  __builtin_compare_and_swap((p), (old), (new))\n\n#define atomic_compare_exchange_strong(p, old, new) \\\n  __builtin_compare_and_swap((p), (old), (new))\n\n#define"
-    " atomic_exchange(obj, val) __builtin_atomic_exchange((obj), (val))\n#define atomic_exchange_explicit(obj, val, order) __builtin_atomic_exchange((obj), (val))\n\n#define atomic_flag_test_and_set(obj) atom"
-    "ic_exchange((obj), 1)\n#define atomic_flag_test_and_set_explicit(obj, order) atomic_exchange((obj), 1)\n#define atomic_flag_clear(obj) (*(obj) = 0)\n#define atomic_flag_clear_explicit(obj, order) (*(obj)"
-    " = 0)\n\ntypedef _Atomic _Bool atomic_flag;\ntypedef _Atomic _Bool atomic_bool;\ntypedef _Atomic char atomic_char;\ntypedef _Atomic signed char atomic_schar;\ntypedef _Atomic unsigned char atomic_uchar;\ntyp"
-    "edef _Atomic short atomic_short;\ntypedef _Atomic unsigned short atomic_ushort;\ntypedef _Atomic int atomic_int;\ntypedef _Atomic unsigned int atomic_uint;\ntypedef _Atomic long atomic_long;\ntypedef _Atom"
-    "ic unsigned long atomic_ulong;\ntypedef _Atomic long long atomic_llong;\ntypedef _Atomic unsigned long long atomic_ullong;\ntypedef _Atomic unsigned short atomic_char16_t;\ntypedef _Atomic unsigned atomic"
-    "_char32_t;\ntypedef _Atomic unsigned atomic_wchar_t;\ntypedef _Atomic signed char atomic_int_least8_t;\ntypedef _Atomic unsigned char atomic_uint_least8_t;\ntypedef _Atomic short atomic_int_least16_t;\ntyp"
-    "edef _Atomic unsigned short atomic_uint_least16_t;\ntypedef _Atomic int atomic_int_least32_t;\ntypedef _Atomic unsigned int atomic_uint_least32_t;\ntypedef _Atomic long atomic_int_least64_t;\ntypedef _Ato"
-    "mic unsigned long atomic_uint_least64_t;\ntypedef _Atomic signed char atomic_int_fast8_t;\ntypedef _Atomic unsigned char atomic_uint_fast8_t;\ntypedef _Atomic short atomic_int_fast16_t;\ntypedef _Atomic u"
-    "nsigned short atomic_uint_fast16_t;\ntypedef _Atomic int atomic_int_fast32_t;\ntypedef _Atomic unsigned int atomic_uint_fast32_t;\ntypedef _Atomic long atomic_int_fast64_t;\ntypedef _Atomic unsigned long "
-    "atomic_uint_fast64_t;\ntypedef _Atomic long atomic_intptr_t;\ntypedef _Atomic unsigned long atomic_uintptr_t;\ntypedef _Atomic unsigned int atomic_size_t;\ntypedef _Atomic long atomic_ptrdiff_t;\ntypedef _"
-    "Atomic long atomic_intmax_t;\ntypedef _Atomic unsigned long atomic_uintmax_t;\n\n#endif\n";
+static const char libc_files_text_337[] = "#ifndef __STDATOMIC_H\n#define __STDATOMIC_H\n\n#define ATOMIC_BOOL_LOCK_FREE 2\n#define ATOMIC_CHAR_LOCK_FREE 2\n#define ATOMIC_CHAR16_T_LOCK_FREE 2\n#define ATOMIC_CHAR32_T_LOCK_FREE 2\n#define ATOM"
+    "IC_WCHAR_T_LOCK_FREE 2\n#define ATOMIC_SHORT_LOCK_FREE 2\n#define ATOMIC_INT_LOCK_FREE 2\n#define ATOMIC_LONG_LOCK_FREE 2\n#define ATOMIC_LLONG_LOCK_FREE 2\n#define ATOMIC_POINTER_LOCK_FREE 2\n\ntyped"
+    "ef enum {\n  memory_order_relaxed,\n  memory_order_consume,\n  memory_order_acquire,\n  memory_order_release,\n  memory_order_acq_rel,\n  memory_order_seq_cst,\n} memory_order;\n\n#define ATOMIC_FLAG_"
+    "INIT 0\n#define ATOMIC_VAR_INIT(value) (value)\n#define atomic_init(object, value) __c11_atomic_init((object), (value))\n#define kill_dependency(x) (x)\n#define atomic_thread_fence(order) __c11_atomic"
+    "_thread_fence(order)\n#define atomic_signal_fence(order) __c11_atomic_signal_fence(order)\n#define atomic_is_lock_free(object) __c11_atomic_is_lock_free(sizeof(*(object)))\n\n#define atomic_load_expli"
+    "cit(object, order) __c11_atomic_load((object), (order))\n#define atomic_store_explicit(object, value, order) \\\n  __c11_atomic_store((object), (value), (order))\n#define atomic_exchange_explicit(obje"
+    "ct, value, order) \\\n  __c11_atomic_exchange((object), (value), (order))\n#define atomic_fetch_add_explicit(object, value, order) \\\n  __c11_atomic_fetch_add((object), (value), (order))\n#define ato"
+    "mic_fetch_sub_explicit(object, value, order) \\\n  __c11_atomic_fetch_sub((object), (value), (order))\n#define atomic_fetch_or_explicit(object, value, order) \\\n  __c11_atomic_fetch_or((object), (val"
+    "ue), (order))\n#define atomic_fetch_xor_explicit(object, value, order) \\\n  __c11_atomic_fetch_xor((object), (value), (order))\n#define atomic_fetch_and_explicit(object, value, order) \\\n  __c11_ato"
+    "mic_fetch_and((object), (value), (order))\n#define atomic_compare_exchange_strong_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_strong((object), (expected),"
+    " (desired), (success), (failure))\n#define atomic_compare_exchange_weak_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_weak((object), (expected), (desired), "
+    "(success), (failure))\n\n#define atomic_load(object) atomic_load_explicit(object, memory_order_seq_cst)\n#define atomic_store(object, value) \\\n  atomic_store_explicit(object, value, memory_order_seq"
+    "_cst)\n#define atomic_exchange(object, value) \\\n  atomic_exchange_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_add(object, value) \\\n  atomic_fetch_add_explicit(object, value"
+    ", memory_order_seq_cst)\n#define atomic_fetch_sub(object, value) \\\n  atomic_fetch_sub_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_or(object, value) \\\n  atomic_fetch_or_expl"
+    "icit(object, value, memory_order_seq_cst)\n#define atomic_fetch_xor(object, value) \\\n  atomic_fetch_xor_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_and(object, value) \\\n  a"
+    "tomic_fetch_and_explicit(object, value, memory_order_seq_cst)\n#define atomic_compare_exchange_strong(object, expected, desired) \\\n  atomic_compare_exchange_strong_explicit(object, expected, desired"
+    ", \\\n                                          memory_order_seq_cst, memory_order_seq_cst)\n#define atomic_compare_exchange_weak(object, expected, desired) \\\n  atomic_compare_exchange_weak_explicit"
+    "(object, expected, desired, \\\n                                        memory_order_seq_cst, memory_order_seq_cst)\n\n#define atomic_flag_test_and_set(flag) atomic_exchange(flag, 1)\n#define atomic_f"
+    "lag_test_and_set_explicit(flag, order) atomic_exchange_explicit(flag, 1, order)\n#define atomic_flag_clear(flag) atomic_store(flag, 0)\n#define atomic_flag_clear_explicit(flag, order) atomic_store_exp"
+    "licit(flag, 0, order)\n\ntypedef _Atomic _Bool atomic_flag;\ntypedef _Atomic _Bool atomic_bool;\ntypedef _Atomic char atomic_char;\ntypedef _Atomic signed char atomic_schar;\ntypedef _Atomic unsigned "
+    "char atomic_uchar;\ntypedef _Atomic short atomic_short;\ntypedef _Atomic unsigned short atomic_ushort;\ntypedef _Atomic int atomic_int;\ntypedef _Atomic unsigned int atomic_uint;\ntypedef _Atomic long"
+    " atomic_long;\ntypedef _Atomic unsigned long atomic_ulong;\ntypedef _Atomic long long atomic_llong;\ntypedef _Atomic unsigned long long atomic_ullong;\ntypedef _Atomic unsigned short atomic_char16_t;"
+    "\ntypedef _Atomic unsigned atomic_char32_t;\ntypedef _Atomic unsigned atomic_wchar_t;\ntypedef _Atomic signed char atomic_int_least8_t;\ntypedef _Atomic unsigned char atomic_uint_least8_t;\ntypedef _A"
+    "tomic short atomic_int_least16_t;\ntypedef _Atomic unsigned short atomic_uint_least16_t;\ntypedef _Atomic int atomic_int_least32_t;\ntypedef _Atomic unsigned int atomic_uint_least32_t;\ntypedef _Atomi"
+    "c long long atomic_int_least64_t;\ntypedef _Atomic unsigned long long atomic_uint_least64_t;\ntypedef _Atomic signed char atomic_int_fast8_t;\ntypedef _Atomic unsigned char atomic_uint_fast8_t;\ntyped"
+    "ef _Atomic short atomic_int_fast16_t;\ntypedef _Atomic unsigned short atomic_uint_fast16_t;\ntypedef _Atomic int atomic_int_fast32_t;\ntypedef _Atomic unsigned int atomic_uint_fast32_t;\ntypedef _Atom"
+    "ic long long atomic_int_fast64_t;\ntypedef _Atomic unsigned long long atomic_uint_fast64_t;\ntypedef _Atomic __INTPTR_TYPE__ atomic_intptr_t;\ntypedef _Atomic __UINTPTR_TYPE__ atomic_uintptr_t;\ntyped"
+    "ef _Atomic __SIZE_TYPE__ atomic_size_t;\ntypedef _Atomic __PTRDIFF_TYPE__ atomic_ptrdiff_t;\ntypedef _Atomic __INTMAX_TYPE__ atomic_intmax_t;\ntypedef _Atomic __UINTMAX_TYPE__ atomic_uintmax_t;\n\n#en"
+    "dif\n";
 
 // own/stdbool.h
 static const char libc_files_text_338[] = "#ifndef __STDBOOL_H\n#define __STDBOOL_H\n\n#define bool _Bool\n#define true 1\n#define false 0\n#define __bool_true_false_are_defined 1\n\n#endif\n";
@@ -7347,6 +7356,77 @@ static const char libc_files_text_406[] = "16,16,16,16,16,16,16,16,16,16,16,16,1
     ",0,0,0,0,0,0,0,0,0,0,0,0,\n0,0,0,0,0,0,0,0,0,0,0,0,255,15,0,\n0,0,224,255,255,255,255,255,255,255,255,255,255,255,255,123,252,255,255,255,\n255,231,199,255,255,255,231,255,255,255,255,255,255,0,0,0,0,0,0"
     ",0,0,0,0,0,0,0,\n0,15,7,7,0,63,0,0,0,0,0,0,0,0,0,0,0,0,0,\n";
 
+// own/sys/darwin-arm64/alloca.h
+static const char libc_files_text_407[] = "#ifndef _WCC_DARWIN_ALLOCA_H\n#define _WCC_DARWIN_ALLOCA_H\n\n#include <stddef.h>\n#define alloca(size) __builtin_alloca(size)\n\n#endif\n";
+
+// own/sys/darwin-arm64/limits.h
+static const char libc_files_text_408[] = "#ifndef _WCC_DARWIN_LIMITS_H\n#define _WCC_DARWIN_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#define CHAR_MIN   SCHAR_MIN\n#define CHA"
+    "R_MAX   SCHAR_MAX\n\n#define MB_LEN_MAX 6\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#de"
+    "fine UINT_MAX   4294967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854"
+    "775807LL - 1LL)\n#define LLONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define PATH_MAX   1024\n#define NAME_MAX   255\n#define PIPE_BU"
+    "F   512\n#define LINE_MAX   2048\n#define IOV_MAX    1024\n\n#endif\n";
+
+// own/sys/darwin-arm64/math.h
+static const char libc_files_text_409[] = "#ifndef _WCC_DARWIN_MATH_H\n#define _WCC_DARWIN_MATH_H\n\ntypedef float float_t;\ntypedef double double_t;\n\n#define HUGE_VAL  (1.0 / 0.0)\n#define HUGE_VALF (1.0f / 0.0f)\n#define HUGE_VALL (1.0L / "
+    "0.0L)\n#define INFINITY  (1.0f / 0.0f)\n#define NAN       __builtin_nanf(\"\")\n\n#define FP_NAN       1\n#define FP_INFINITE  2\n#define FP_ZERO      3\n#define FP_SUBNORMAL 5\n#define FP_NORMAL    4"
+    "\n\n#define M_E        2.7182818284590452354\n#define M_LOG2E    1.4426950408889634074\n#define M_LOG10E   0.43429448190325182765\n#define M_LN2      0.69314718055994530942\n#define M_LN10     2.30258"
+    "509299404568402\n#define M_PI       3.14159265358979323846\n#define M_PI_2     1.57079632679489661923\n#define M_PI_4     0.78539816339744830962\n#define M_1_PI     0.31830988618379067154\n#define M_2"
+    "_PI     0.63661977236758134308\n#define M_2_SQRTPI 1.12837916709551257390\n#define M_SQRT2    1.41421356237309504880\n#define M_SQRT1_2  0.70710678118654752440\n\n#define isnan(x)       __builtin_isna"
+    "n(x)\n#define isinf(x)       __builtin_isinf(x)\n#define isfinite(x)    __builtin_isfinite(x)\n#define isnormal(x)    __builtin_isnormal(x)\n#define signbit(x)     __builtin_signbit(x)\n#define isunor"
+    "dered(x, y)    __builtin_isunordered((x), (y))\n#define islessgreater(x, y)  __builtin_islessgreater((x), (y))\n#define isless(x, y)         __builtin_isless((x), (y))\n#define islessequal(x, y)    __"
+    "builtin_islessequal((x), (y))\n#define isgreater(x, y)      __builtin_isgreater((x), (y))\n#define isgreaterequal(x, y) __builtin_isgreaterequal((x), (y))\n\n#define fpclassify(x)   (isnan(x) ? FP_NAN"
+    " : isinf(x) ? FP_INFINITE : (x) == 0 ? FP_ZERO : isnormal(x) ? FP_NORMAL : FP_SUBNORMAL)\n\ndouble acos(double x);\nfloat acosf(float x);\ndouble asin(double x);\nfloat asinf(float x);\ndouble atan(do"
+    "uble x);\nfloat atanf(float x);\ndouble atan2(double y, double x);\nfloat atan2f(float y, float x);\ndouble cos(double x);\nfloat cosf(float x);\ndouble sin(double x);\nfloat sinf(float x);\ndouble ta"
+    "n(double x);\nfloat tanf(float x);\n\ndouble acosh(double x);\nfloat acoshf(float x);\ndouble asinh(double x);\nfloat asinhf(float x);\ndouble atanh(double x);\nfloat atanhf(float x);\ndouble cosh(dou"
+    "ble x);\nfloat coshf(float x);\ndouble sinh(double x);\nfloat sinhf(float x);\ndouble tanh(double x);\nfloat tanhf(float x);\n\ndouble exp(double x);\nfloat expf(float x);\ndouble exp2(double x);\nflo"
+    "at exp2f(float x);\ndouble expm1(double x);\nfloat expm1f(float x);\ndouble frexp(double x, int *exp);\nfloat frexpf(float x, int *exp);\nint ilogb(double x);\nint ilogbf(float x);\ndouble ldexp(doubl"
+    "e x, int exp);\nfloat ldexpf(float x, int exp);\ndouble log(double x);\nfloat logf(float x);\ndouble log10(double x);\nfloat log10f(float x);\ndouble log1p(double x);\nfloat log1pf(float x);\ndouble l"
+    "og2(double x);\nfloat log2f(float x);\ndouble logb(double x);\nfloat logbf(float x);\ndouble modf(double x, double *iptr);\nfloat modff(float x, float *iptr);\ndouble scalbn(double x, int n);\nfloat s"
+    "calbnf(float x, int n);\n\ndouble cbrt(double x);\nfloat cbrtf(float x);\ndouble fabs(double x);\nfloat fabsf(float x);\ndouble hypot(double x, double y);\nfloat hypotf(float x, float y);\ndouble pow("
+    "double x, double y);\nfloat powf(float x, float y);\ndouble sqrt(double x);\nfloat sqrtf(float x);\n\ndouble erf(double x);\nfloat erff(float x);\ndouble erfc(double x);\nfloat erfcf(float x);\ndouble"
+    " lgamma(double x);\nfloat lgammaf(float x);\ndouble tgamma(double x);\nfloat tgammaf(float x);\n\ndouble ceil(double x);\nfloat ceilf(float x);\ndouble floor(double x);\nfloat floorf(float x);\ndouble"
+    " nearbyint(double x);\nfloat nearbyintf(float x);\ndouble rint(double x);\nfloat rintf(float x);\nlong lrint(double x);\nlong lrintf(float x);\nlong long llrint(double x);\nlong long llrintf(float x);"
+    "\ndouble round(double x);\nfloat roundf(float x);\nlong lround(double x);\nlong lroundf(float x);\nlong long llround(double x);\nlong long llroundf(float x);\ndouble trunc(double x);\nfloat truncf(flo"
+    "at x);\n\ndouble fmod(double x, double y);\nfloat fmodf(float x, float y);\ndouble remainder(double x, double y);\nfloat remainderf(float x, float y);\ndouble remquo(double x, double y, int *quo);\nfl"
+    "oat remquof(float x, float y, int *quo);\n\ndouble copysign(double x, double y);\nfloat copysignf(float x, float y);\ndouble nan(const char *tagp);\nfloat nanf(const char *tagp);\ndouble nextafter(dou"
+    "ble x, double y);\nfloat nextafterf(float x, float y);\n\ndouble fdim(double x, double y);\nfloat fdimf(float x, float y);\ndouble fmax(double x, double y);\nfloat fmaxf(float x, float y);\ndouble fmi"
+    "n(double x, double y);\nfloat fminf(float x, float y);\ndouble fma(double x, double y, double z);\nfloat fmaf(float x, float y, float z);\n\nlong double fabsl(long double x);\nlong double sqrtl(long d"
+    "ouble x);\nlong double floorl(long double x);\nlong double ceill(long double x);\nlong double truncl(long double x);\nlong double roundl(long double x);\nlong double fmodl(long double x, long double y"
+    ");\nlong double copysignl(long double x, long double y);\nlong double frexpl(long double x, int *exp);\nlong double ldexpl(long double x, int exp);\nlong double scalbnl(long double x, int n);\nlong do"
+    "uble powl(long double x, long double y);\nlong double expl(long double x);\nlong double logl(long double x);\nlong double sinl(long double x);\nlong double cosl(long double x);\nlong double tanl(long "
+    "double x);\nlong double atan2l(long double y, long double x);\n\n#endif\n";
+
+// own/sys/darwin-arm64/stdint.h
+static const char libc_files_text_410[] = "#ifndef _WCC_DARWIN_STDINT_H\n#define _WCC_DARWIN_STDINT_H\n\ntypedef signed char int8_t;\ntypedef short int16_t;\ntypedef int int32_t;\ntypedef long long int64_t;\n\ntypedef unsigned char uint8_t;\nt"
+    "ypedef unsigned short uint16_t;\ntypedef unsigned int uint32_t;\ntypedef unsigned long long uint64_t;\n\ntypedef int8_t int_least8_t;\ntypedef int16_t int_least16_t;\ntypedef int32_t int_least32_t;\nt"
+    "ypedef int64_t int_least64_t;\n\ntypedef uint8_t uint_least8_t;\ntypedef uint16_t uint_least16_t;\ntypedef uint32_t uint_least32_t;\ntypedef uint64_t uint_least64_t;\n\ntypedef int8_t int_fast8_t;\nty"
+    "pedef int16_t int_fast16_t;\ntypedef int32_t int_fast32_t;\ntypedef int64_t int_fast64_t;\n\ntypedef uint8_t uint_fast8_t;\ntypedef uint16_t uint_fast16_t;\ntypedef uint32_t uint_fast32_t;\ntypedef ui"
+    "nt64_t uint_fast64_t;\n\ntypedef long intptr_t;\ntypedef unsigned long uintptr_t;\n\ntypedef long intmax_t;\ntypedef unsigned long uintmax_t;\n\n#define INT8_MIN  (-128)\n#define INT16_MIN (-32768)\n#"
+    "define INT32_MIN (-2147483647 - 1)\n#define INT64_MIN (-9223372036854775807LL - 1LL)\n\n#define INT8_MAX  127\n#define INT16_MAX 32767\n#define INT32_MAX 2147483647\n#define INT64_MAX 9223372036854775"
+    "807LL\n\n#define UINT8_MAX  255\n#define UINT16_MAX 65535\n#define UINT32_MAX 4294967295U\n#define UINT64_MAX 18446744073709551615ULL\n\n#define INT_LEAST8_MIN  INT8_MIN\n#define INT_LEAST16_MIN INT16"
+    "_MIN\n#define INT_LEAST32_MIN INT32_MIN\n#define INT_LEAST64_MIN INT64_MIN\n\n#define INT_LEAST8_MAX  INT8_MAX\n#define INT_LEAST16_MAX INT16_MAX\n#define INT_LEAST32_MAX INT32_MAX\n#define INT_LEAST6"
+    "4_MAX INT64_MAX\n\n#define UINT_LEAST8_MAX  UINT8_MAX\n#define UINT_LEAST16_MAX UINT16_MAX\n#define UINT_LEAST32_MAX UINT32_MAX\n#define UINT_LEAST64_MAX UINT64_MAX\n\n#define INT_FAST8_MIN  INT8_MIN"
+    "\n#define INT_FAST16_MIN INT16_MIN\n#define INT_FAST32_MIN INT32_MIN\n#define INT_FAST64_MIN INT64_MIN\n\n#define INT_FAST8_MAX  INT8_MAX\n#define INT_FAST16_MAX INT16_MAX\n#define INT_FAST32_MAX INT3"
+    "2_MAX\n#define INT_FAST64_MAX INT64_MAX\n\n#define UINT_FAST8_MAX  UINT8_MAX\n#define UINT_FAST16_MAX UINT16_MAX\n#define UINT_FAST32_MAX UINT32_MAX\n#define UINT_FAST64_MAX UINT64_MAX\n\n#define INTP"
+    "TR_MIN  (-9223372036854775807L - 1L)\n#define INTPTR_MAX  9223372036854775807L\n#define UINTPTR_MAX 18446744073709551615UL\n\n#define INTMAX_MIN  (-9223372036854775807L - 1L)\n#define INTMAX_MAX  9223"
+    "372036854775807L\n#define UINTMAX_MAX 18446744073709551615UL\n\n#define PTRDIFF_MIN (-9223372036854775807L - 1L)\n#define PTRDIFF_MAX 9223372036854775807L\n#define SIZE_MAX    18446744073709551615UL\n"
+    "\n#define SIG_ATOMIC_MIN INT32_MIN\n#define SIG_ATOMIC_MAX INT32_MAX\n\n#define WCHAR_MIN INT32_MIN\n#define WCHAR_MAX INT32_MAX\n#define WINT_MIN  INT32_MIN\n#define WINT_MAX  INT32_MAX\n\n#define IN"
+    "T8_C(c)   c\n#define INT16_C(c)  c\n#define INT32_C(c)  c\n#define INT64_C(c)  c ## LL\n\n#define UINT8_C(c)  c\n#define UINT16_C(c) c\n#define UINT32_C(c) c ## U\n#define UINT64_C(c) c ## ULL\n\n#def"
+    "ine INTMAX_C(c)  c ## L\n#define UINTMAX_C(c) c ## UL\n\n#endif\n";
+
+// own/sys/darwin-arm64/string.h
+static const char libc_files_text_411[] = "#ifndef _WCC_DARWIN_STRING_H\n#define _WCC_DARWIN_STRING_H\n\n#include <stddef.h>\n\nvoid *memcpy(void *restrict dest, const void *restrict src, size_t n);\nvoid *memmove(void *dest, const void *src, "
+    "size_t n);\nvoid *memset(void *s, int c, size_t n);\nint memcmp(const void *s1, const void *s2, size_t n);\nvoid *memchr(const void *s, int c, size_t n);\nvoid *memccpy(void *restrict dest, const void"
+    " *restrict src, int c, size_t n);\nvoid *memmem(const void *haystack, size_t haystacklen,\n             const void *needle, size_t needlelen);\n\nchar *strcpy(char *restrict dest, const char *restrict"
+    " src);\nchar *strncpy(char *restrict dest, const char *restrict src, size_t n);\nchar *stpcpy(char *restrict dest, const char *restrict src);\nchar *stpncpy(char *restrict dest, const char *restrict s"
+    "rc, size_t n);\nchar *strcat(char *restrict dest, const char *restrict src);\nchar *strncat(char *restrict dest, const char *restrict src, size_t n);\n\nint strcmp(const char *s1, const char *s2);\nin"
+    "t strncmp(const char *s1, const char *s2, size_t n);\nint strcoll(const char *s1, const char *s2);\nsize_t strxfrm(char *restrict dest, const char *restrict src, size_t n);\n\nchar *strchr(const char "
+    "*s, int c);\nchar *strrchr(const char *s, int c);\nsize_t strcspn(const char *s, const char *reject);\nsize_t strspn(const char *s, const char *accept);\nchar *strpbrk(const char *s, const char *accep"
+    "t);\nchar *strstr(const char *haystack, const char *needle);\nchar *strcasestr(const char *haystack, const char *needle);\nchar *strtok(char *restrict str, const char *restrict delim);\nchar *strtok_r"
+    "(char *restrict str, const char *restrict delim, char **restrict saveptr);\nchar *strsep(char **stringp, const char *delim);\n\nsize_t strlen(const char *s);\nsize_t strnlen(const char *s, size_t maxl"
+    "en);\n\nchar *strerror(int errnum);\nint strerror_r(int errnum, char *buf, size_t buflen);\nchar *strsignal(int sig);\n\nchar *strdup(const char *s);\nchar *strndup(const char *s, size_t n);\nsize_t s"
+    "trlcpy(char *restrict dst, const char *restrict src, size_t size);\nsize_t strlcat(char *restrict dst, const char *restrict src, size_t size);\n\n#endif\n";
+
 const EmbedFile libc_files[] = {
     {"include/_/cdefs.h", libc_files_text_0},
     {"include/__errno_values.h", libc_files_text_1},
@@ -7689,6 +7769,11 @@ const EmbedFile libc_files[] = {
     {"own/stdbool.h", libc_files_text_338},
     {"own/stddef.h", libc_files_text_339},
     {"own/stdnoreturn.h", libc_files_text_340},
+    {"own/sys/darwin-arm64/alloca.h", libc_files_text_407},
+    {"own/sys/darwin-arm64/limits.h", libc_files_text_408},
+    {"own/sys/darwin-arm64/math.h", libc_files_text_409},
+    {"own/sys/darwin-arm64/stdint.h", libc_files_text_410},
+    {"own/sys/darwin-arm64/string.h", libc_files_text_411},
     {"own/sys/linux-arm64/bits/arch.h", libc_files_text_341},
     {"own/sys/linux-arm64/bits/fcntl.h", libc_files_text_342},
     {"own/sys/linux-arm64/bits/pthread.h", libc_files_text_343},
