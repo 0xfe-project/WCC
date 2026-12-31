@@ -63,6 +63,15 @@ else
   fail=1
 fi
 
+echo 'int add(int a, int b) { return a + b; } int main(void) { return add(20, 22); }' >"$work/module.c"
+if "$wcc" --target=native --emit-njvm "$work/module.c" -o "$work/module.nir" &&
+   "$(dirname "$wcc")/wcc-aot" -c "$work/module.o" <"$work/module.nir"; then
+  echo "[PASS] an object of a module written out"
+else
+  echo "[FAIL] an object of a module written out"
+  fail=1
+fi
+
 for refused in 'int f(int n, ...) { return n; }' \
                'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
                'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
