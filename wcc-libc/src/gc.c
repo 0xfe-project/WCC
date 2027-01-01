@@ -522,8 +522,8 @@ static void recover_worklist_overflow(void) {
 }
 
 static void scan_range(uintptr_t start, uintptr_t end) {
-    if (end <= start || start > UINTPTR_MAX - 7) return;
-    for (uintptr_t addr = (start + 7) & ~(uintptr_t)7; addr < end; addr += 8) {
+    if (end <= start || start > UINTPTR_MAX - (sizeof(uintptr_t) - 1)) return;
+    for (uintptr_t addr = (start + sizeof(uintptr_t) - 1) & ~(uintptr_t)(sizeof(uintptr_t) - 1); addr < end; addr += sizeof(uintptr_t)) {
         int in_gc_chunk = 0;
         for (struct chunk *c = chunk_list; c; c = c->next) {
             uintptr_t base = (uintptr_t)c->base;
