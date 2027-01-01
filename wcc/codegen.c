@@ -3590,6 +3590,15 @@ static void collect_data_segments(Obj *prog) {
 
 // ───────────────────────── module ─────────────────────────
 
+static int zero_data_align(Obj *prog) {
+  int align = 16;
+  for (Obj *var = prog; var; var = var->next)
+    if (!var->is_function && var->is_definition && !var->is_tls && !var->init_data &&
+        var->align > align)
+      align = var->align;
+  return align;
+}
+
 // Every object with a static extent gets one address in the data area. The
 // thread-local ones come first, so that they form one contiguous block whose base
 // and size are known; the rest follow in definition order. One that is never
@@ -3657,7 +3666,7 @@ static void assign_global_offsets(Obj *prog) {
     if (pass == 0)
       tls_size = top - tls_base;
     if (pass == 1) {
-      top = align_to(top, 16);
+      top = align_to(top, zero_data_align(prog));
       bss_base = top;
     }
   }
@@ -4452,8 +4461,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     uint32_t ndsyms = 0;
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition || var->is_provided)
-        continue;
-      if (var->is_static && !var->data_bind_name)
         continue;
       bool in_bss = var->is_tls
                         ? !var->init_data

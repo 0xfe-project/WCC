@@ -425,6 +425,21 @@ fn compile(
         sec_tags.push(SecTag::TlsBss);
     }
 
+    for (section, tag) in sections.iter_mut().zip(&sec_tags) {
+        let (is_tls, is_bss) = match tag {
+            SecTag::MonolithicData => (false, false),
+            SecTag::MonolithicBss => (false, true),
+            SecTag::TlsData => (true, false),
+            SecTag::TlsBss => (true, true),
+            SecTag::SplitObj(_) => continue,
+        };
+        section.align = data_symbols
+            .iter()
+            .filter(|s| (s.is_tls, s.is_bss) == (is_tls, is_bss))
+            .map(|s| s.align)
+            .fold(section.align, u32::max);
+    }
+
     let num_attached = sections.len();
     let mut artifact =
         njvm::compile_artifact_with_options(target, &m, level, sections, function_sections)

@@ -1,6 +1,9 @@
 #include <stdarg.h>
 #include "shared.h"
 
+ALIGNED_OBJECTS(library)
+int library_misalignment(void) { return MISALIGNMENT(library); }
+
 int counter = 40;
 static int twice(int x) { return x * 2; }
 static int negated(int x) { return -x; }
