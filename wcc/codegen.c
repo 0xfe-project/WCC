@@ -2619,8 +2619,47 @@ static bool declares_vla(Node *block) {
   return false;
 }
 
+static bool holds_long_double(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return holds_long_double(ty->base);
+  if (is_aggregate(ty))
+    for (Member *mem = ty->members; mem; mem = mem->next)
+      if (holds_long_double(mem->ty))
+        return true;
+  return ty->kind == TY_LDOUBLE;
+}
+
+static bool exchanges_long_double(Type *ty) {
+  while (ty->kind == TY_PTR)
+    ty = ty->base;
+  return holds_long_double(ty);
+}
+
+static void refuse_long_double_in_c(Token *tok, Type *ty) {
+  if (target.ldouble_size > 8 && exchanges_long_double(ty))
+    error_tok(tok, "a long double passed between wcc and other C code is unsupported on this target: "
+                   "wcc computes with a double where the C ABI has a wider type");
+}
+
+static void refuse_long_double_signature(Token *tok, Type *fnty) {
+  refuse_long_double_in_c(tok, fnty->return_ty);
+  for (Type *param = fnty->params; param; param = param->next)
+    refuse_long_double_in_c(tok, param);
+}
+
+static void refuse_long_double_call(Node *node, Type *fnty) {
+  refuse_long_double_signature(node->tok, fnty);
+  Type *param = fnty->params;
+  for (Node *arg = node->args; arg; arg = arg->next) {
+    if (!param)
+      refuse_long_double_in_c(arg->tok, arg->ty);
+    param = param ? param->next : NULL;
+  }
+}
+
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
+  refuse_long_double_call(node, fnty);
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
   uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
   uint32_t base_sig = extern_funcs[ef_idx].sig;
@@ -2842,8 +2881,10 @@ static E *gen_call_holding_arguments(Node *node) {
     if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
       return gen_call_c_indirect(node);
   }
-  if (!direct && (native_link || target.kind == TGT_GPU64))
+  if (!direct && (native_link || target.kind == TGT_GPU64)) {
+    refuse_long_double_call(node, node->func_ty);
     return gen_call_c_indirect(node);
+  }
   uint32_t idx = 0;
   uint32_t type_idx = 0;
   if (direct) {
@@ -4296,6 +4337,8 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
+  if (native_link && opt_c && !fn->is_static)
+    refuse_long_double_signature(fn->tok, fn->ty);
   if (native_link && frame_size) {
     int align = frame_align(fn);
     int reserved = frame_size + align - NATIVE_STACK_ALIGN;
