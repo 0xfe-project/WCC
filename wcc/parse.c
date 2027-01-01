@@ -49,6 +49,7 @@ typedef struct {
   char *export_name;
   // The name this declaration is another name for (GCC's alias attribute).
   char *alias_target;
+  char *asm_label;
   bool is_used;
   bool is_weak;
   bool is_noinline;
@@ -129,6 +130,7 @@ static Node *current_switch;
 static Obj *builtin_alloca;
 
 static bool is_typename(Token *tok);
+static Token *declaration_suffix(Token *tok, Type *ty, VarAttr *attr);
 static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr);
 static void static_assert_decl(Token **rest, Token *tok);
 static bool decl_prefix(Token **rest, Token *tok, VarAttr *attr);
@@ -179,9 +181,10 @@ static Node *postfix(Token **rest, Token *tok);
 static Node *funcall(Token **rest, Token *tok, Node *node);
 static Node *unary(Token **rest, Token *tok);
 static Node *primary(Token **rest, Token *tok);
-static Token *parse_typedef(Token *tok, Type *basety);
+static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr);
 static bool is_function(Token *tok, Type *basety);
-static Token *function(Token *tok, Type *basety, VarAttr *attr);
+static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body);
+static Token *external_declarators(Token *tok, Type *basety, VarAttr *attr);
 static Token *global_variable(Token *tok, Type *basety, VarAttr *attr);
 
 static int align_down(int n, int align) {
@@ -559,10 +562,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
         error_tok(tok, "_Alignas is not allowed in this context");
       tok = skip(tok->next, "(");
 
-      if (is_typename(tok))
-        attr->align = typename(&tok, tok)->align;
-      else
-        attr->align = const_expr(&tok, tok);
+      int align = is_typename(tok) ? typename(&tok, tok)->align : const_expr(&tok, tok);
+      attr->align = MAX(attr->align, align);
       tok = skip(tok, ")");
       continue;
     }
@@ -713,7 +714,50 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   return ty;
 }
 
-// func-params = ("void" | param ("," param)* ("," "...")?)? ")"
+static Type *parameter_type(Type *ty) {
+  Token *name = ty->name;
+  Token *name_pos = ty->name_pos;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    ty = pointer_to(ty->base);
+  else if (ty->kind == TY_FUNC)
+    ty = pointer_to(ty);
+  ty = copy_type(ty);
+  ty->name = name;
+  ty->name_pos = name_pos;
+  return ty;
+}
+
+static void declare_parameter(Type *param) {
+  Obj *var = zeroed(sizeof(Obj));
+  var->name = get_ident(param->name);
+  var->ty = param;
+  var->align = param->align;
+  var->promoted = -1;
+  var->is_local = true;
+  push_scope(var->name)->var = var;
+  param->param_var = var;
+}
+
+static Type *identifier_list(Token **rest, Token *tok, Type *return_ty) {
+  Type head = {};
+  Type *cur = &head;
+  while (!equal(tok, ")")) {
+    if (cur != &head)
+      tok = skip(tok, ",");
+    cur = cur->next = copy_type(ty_int);
+    cur->name = cur->name_pos = tok;
+    get_ident(tok);
+    tok = tok->next;
+  }
+
+  Type *ty = func_type(return_ty);
+  ty->params = head.next;
+  ty->is_oldstyle = true;
+  *rest = tok->next;
+  return ty;
+}
+
+// func-params = ("void" | identifier-list | param ("," param)* ("," "...")?)? ")"
 // param       = declspec declarator
 static Type *func_params(Token **rest, Token *tok, Type *ty) {
   if (equal(tok, "void") && equal(tok->next, ")")) {
@@ -721,9 +765,13 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
     return func_type(ty);
   }
 
+  if (equal(tok, ")") || (tok->kind == TK_IDENT && !is_typename(tok)))
+    return identifier_list(rest, tok, ty);
+
   Type head = {};
   Type *cur = &head;
   bool is_variadic = false;
+  enter_scope();
 
   while (!equal(tok, ")")) {
     if (cur != &head)
@@ -736,29 +784,17 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
       break;
     }
 
+    VarAttr ignored = {};
     Type *ty2 = declspec(&tok, tok, NULL);
     ty2 = declarator(&tok, tok, ty2);
+    tok = attribute_list(tok, ty2, &ignored);
 
-    Token *name = ty2->name;
-
-    if (ty2->kind == TY_ARRAY) {
-      // "array of T" is converted to "pointer to T" only in the parameter
-      // context. For example, *argv[] is converted to **argv by this.
-      ty2 = pointer_to(ty2->base);
-      ty2->name = name;
-    } else if (ty2->kind == TY_FUNC) {
-      // Likewise, a function is converted to a pointer to a function
-      // only in the parameter context.
-      ty2 = pointer_to(ty2);
-      ty2->name = name;
-    }
-
-    cur = cur->next = copy_type(ty2);
+    cur = cur->next = parameter_type(ty2);
+    if (cur->name)
+      declare_parameter(cur);
   }
 
-  if (cur == &head)
-    is_variadic = true;
-
+  leave_scope();
   ty = func_type(ty);
   ty->params = head.next;
   ty->is_variadic = is_variadic;
@@ -766,9 +802,12 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   return ty;
 }
 
-// array-dimensions = ("static" | "restrict")* const-expr? "]" type-suffix
+// array-dimensions = ("static" | type-qualifier)* ("*" | const-expr)? "]" type-suffix
 static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
-  while (equal(tok, "static") || equal(tok, "restrict"))
+  while (equal(tok, "static") || equal(tok, "restrict") || equal(tok, "__restrict") ||
+         equal(tok, "__restrict__") || equal(tok, "const") || equal(tok, "volatile"))
+    tok = tok->next;
+  if (equal(tok, "*") && equal(tok->next, "]"))
     tok = tok->next;
 
   if (equal(tok, "]")) {
@@ -801,8 +840,11 @@ static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
 
 // pointers = ("*" ("const" | "volatile" | "restrict")*)*
 static Type *pointers(Token **rest, Token *tok, Type *ty) {
+  VarAttr ignored = {};
+  tok = attribute_list(tok, NULL, &ignored);
   while (consume(&tok, tok, "*")) {
     ty = pointer_to(ty);
+    tok = attribute_list(tok, NULL, &ignored);
     for (;; tok = tok->next) {
       if (equal(tok, "const"))
         ty->is_const = true;
@@ -819,11 +861,15 @@ static Type *pointers(Token **rest, Token *tok, Type *ty) {
   return ty;
 }
 
+static bool opens_parameters(Token *tok) {
+  return equal(tok, "(") && (equal(tok->next, ")") || is_typename(tok->next));
+}
+
 // declarator = pointers ("(" ident ")" | "(" declarator ")" | ident) type-suffix
 static Type *declarator(Token **rest, Token *tok, Type *ty) {
   ty = pointers(&tok, tok, ty);
 
-  if (equal(tok, "(")) {
+  if (equal(tok, "(") && !opens_parameters(tok)) {
     Token *start = tok;
     Type dummy = {};
     declarator(&tok, start->next, &dummy);
@@ -850,7 +896,7 @@ static Type *declarator(Token **rest, Token *tok, Type *ty) {
 static Type *abstract_declarator(Token **rest, Token *tok, Type *ty) {
   ty = pointers(&tok, tok, ty);
 
-  if (equal(tok, "(")) {
+  if (equal(tok, "(") && !opens_parameters(tok)) {
     Token *start = tok;
     Type dummy = {};
     abstract_declarator(&tok, start->next, &dummy);
@@ -914,12 +960,13 @@ static Type *enum_specifier(Token **rest, Token *tok) {
   int i = 0;
   int val = 0;
   bool has_negative = false;
+  VarAttr ignored = {};
   while (!consume_end(rest, tok)) {
     if (i++ > 0)
       tok = skip(tok, ",");
 
     char *name = get_ident(tok);
-    tok = tok->next;
+    tok = attribute_list(tok->next, NULL, &ignored);
 
     if (equal(tok, "="))
       val = const_expr(&tok, tok->next);
@@ -998,7 +1045,7 @@ static Node *new_alloca(Node *sz) {
 }
 
 // declaration = declspec (declarator ("=" expr)? ("," declarator ("=" expr)?)*)? ";"
-static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) {
+static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared_attr) {
   Node head = {};
   Node *cur = &head;
   int i = 0;
@@ -1007,18 +1054,34 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
     if (i++ > 0)
       tok = skip(tok, ",");
 
+    VarAttr attr = shared_attr ? *shared_attr : (VarAttr){};
+    if (is_function(tok, basety)) {
+      bool has_body;
+      tok = function(tok, basety, &attr, &has_body);
+      continue;
+    }
+
     Type *ty = declarator(&tok, tok, basety);
+    tok = declaration_suffix(tok, ty, &attr);
+    if (attr.asm_label)
+      error_tok(ty->name_pos, "an asm label needs external or file-scope linkage");
     if (ty->kind == TY_VOID)
       error_tok(tok, "variable declared void");
     if (!ty->name)
       error_tok(ty->name_pos, "variable name omitted");
 
-    if (attr && attr->is_static) {
-      // static local variable
+    if (attr.is_static) {
       Obj *var = new_anon_gvar(ty);
+      var->is_tls = attr.is_tls;
+      if (attr.is_used)
+        var->is_root = true;
+      if (attr.align)
+        var->align = attr.align;
       push_scope(get_ident(ty->name))->var = var;
       if (equal(tok, "="))
         gvar_initializer(&tok, tok->next, var);
+      if (var->ty->size < 0)
+        error_tok(ty->name, "variable has incomplete type");
       continue;
     }
 
@@ -1045,8 +1108,8 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr) 
     }
 
     Obj *var = new_lvar(get_ident(ty->name), ty);
-    if (attr && attr->align)
-      var->align = attr->align;
+    if (attr.align)
+      var->align = attr.align;
 
     if (equal(tok, "=")) {
       Node *expr = lvar_initializer(&tok, tok->next, var);
@@ -1930,6 +1993,21 @@ static bool is_asm(Token *tok) {
   return equal(tok, "asm") || equal(tok, "__asm__") || equal(tok, "__asm");
 }
 
+static Token *declaration_suffix(Token *tok, Type *ty, VarAttr *attr) {
+  if (!is_asm(tok))
+    return attribute_list(tok, ty, attr);
+
+  Token *label = skip(tok->next, "(");
+  if (label->kind != TK_STR || label->ty->base->kind != TY_CHAR)
+    error_tok(label, "expected string literal");
+  size_t prefix_len = strlen(target.user_label_prefix);
+  if (strncmp(label->str, target.user_label_prefix, prefix_len) || !label->str[prefix_len])
+    error_tok(label, "an asm label without the prefix \"%s\" is unsupported on this target",
+              target.user_label_prefix);
+  attr->asm_label = label->str + prefix_len;
+  return attribute_list(skip(label->next, ")"), ty, attr);
+}
+
 static Token *asm_string(char **text, Token *tok) {
   if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
     error_tok(tok, "expected string literal");
@@ -2308,17 +2386,12 @@ static Node *compound_stmt(Token **rest, Token *tok) {
       Type *basety = declspec(&tok, tok, &attr);
 
       if (attr.is_typedef) {
-        tok = parse_typedef(tok, basety);
-        continue;
-      }
-
-      if (is_function(tok, basety)) {
-        tok = function(tok, basety, &attr);
+        tok = parse_typedef(tok, basety, &attr);
         continue;
       }
 
       if (attr.is_extern) {
-        tok = global_variable(tok, basety, &attr);
+        tok = external_declarators(tok, basety, &attr);
         continue;
       }
 
@@ -3203,8 +3276,13 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
   int idx = 0;
 
   while (!equal(tok, "}")) {
-    VarAttr attr = {};
-    Type *basety = declspec(&tok, tok, &attr);
+    if (equal(tok, "_Static_assert")) {
+      static_assert_decl(&tok, tok);
+      continue;
+    }
+
+    VarAttr shared_attr = {};
+    Type *basety = declspec(&tok, tok, &shared_attr);
     bool first = true;
 
     if ((basety->kind == TY_STRUCT || basety->kind == TY_UNION) &&
@@ -3212,7 +3290,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       Member *mem = zeroed(sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : mem->ty->align;
+      mem->align = shared_attr.align ? shared_attr.align : mem->ty->align;
       cur = cur->next = mem;
       continue;
     }
@@ -3226,12 +3304,16 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       mem->ty = declarator(&tok, tok, basety);
       mem->name = mem->ty->name;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : mem->ty->align;
 
       if (consume(&tok, tok, ":")) {
         mem->is_bitfield = true;
         mem->bit_width = const_expr(&tok, tok);
       }
+
+      VarAttr attr = shared_attr;
+      Type layout = {};
+      tok = attribute_list(tok, &layout, &attr);
+      mem->align = attr.align ? attr.align : layout.is_packed ? 1 : mem->ty->align;
 
       cur = cur->next = mem;
     }
@@ -3328,7 +3410,7 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
           tok = skip(tok, ")");
         }
         if (attr)
-          attr->align = align;
+          attr->align = MAX(attr->align, align);
         else
           ty->align = align;
         continue;
@@ -3493,11 +3575,14 @@ static void static_assert_decl(Token **rest, Token *tok) {
   Token *start = tok;
   tok = skip(tok->next, "(");
   int64_t cond = const_expr(&tok, tok);
-  tok = skip(tok, ",");
-  if (tok->kind != TK_STR)
-    error_tok(tok, "expected a string literal");
-  char *msg = tok->str;
-  tok = skip(tok->next, ")");
+  char *msg = "";
+  if (consume(&tok, tok, ",")) {
+    if (tok->kind != TK_STR)
+      error_tok(tok, "expected a string literal");
+    msg = tok->str;
+    tok = tok->next;
+  }
+  tok = skip(tok, ")");
   *rest = skip(tok, ";");
 
   if (!cond)
@@ -3767,6 +3852,28 @@ static Node *postfix(Token **rest, Token *tok) {
   }
 }
 
+static Node *default_promoted(Node *arg) {
+  if (arg->ty->kind == TY_FLOAT)
+    return new_cast(arg, ty_double);
+  if (is_integer(arg->ty))
+    return promote_integer(arg);
+  if (arg->ty->kind == TY_ARRAY || arg->ty->kind == TY_VLA)
+    return new_cast(arg, pointer_to(arg->ty->base));
+  if (arg->ty->kind == TY_FUNC)
+    return new_cast(arg, pointer_to(arg->ty));
+  return arg;
+}
+
+static Type *type_from_arguments(Type *oldstyle, Node *args) {
+  Type head = {};
+  Type *cur = &head;
+  for (Node *arg = args; arg; arg = arg->next)
+    cur = cur->next = copy_type(arg->ty);
+  Type *ty = copy_type(oldstyle);
+  ty->params = head.next;
+  return ty;
+}
+
 // funcall = (assign ("," assign)*)? ")"
 static Node *funcall(Token **rest, Token *tok, Node *fn) {
   add_type(fn);
@@ -3781,12 +3888,20 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   Node head = {};
   Node *cur = &head;
 
+  if (ty->is_oldstyle)
+    param_ty = NULL;
+
   while (!equal(tok, ")")) {
     if (cur != &head)
       tok = skip(tok, ",");
 
     Node *arg = assign(&tok, tok);
     add_type(arg);
+
+    if (ty->is_oldstyle) {
+      cur = cur->next = default_promoted(arg);
+      continue;
+    }
 
     if (!param_ty && !ty->is_variadic)
       error_tok(tok, "too many arguments");
@@ -3808,6 +3923,9 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
     error_tok(tok, "too few arguments");
 
   *rest = skip(tok, ")");
+
+  if (ty->is_oldstyle)
+    ty = type_from_arguments(ty, head.next);
 
   Node *node = new_unary(ND_FUNCALL, fn, tok);
   node->func_ty = ty;
@@ -4622,7 +4740,7 @@ static Node *primary(Token **rest, Token *tok) {
   error_tok(tok, "expected an expression");
 }
 
-static Token *parse_typedef(Token *tok, Type *basety) {
+static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr) {
   bool first = true;
 
   while (!consume(&tok, tok, ";")) {
@@ -4633,7 +4751,14 @@ static Token *parse_typedef(Token *tok, Type *basety) {
     Type *ty = declarator(&tok, tok, basety);
     if (!ty->name)
       error_tok(ty->name_pos, "typedef name omitted");
-    push_scope(get_ident(ty->name))->type_def = ty;
+    char *name = get_ident(ty->name);
+
+    VarAttr attr = *shared_attr;
+    ty = copy_type(ty);
+    tok = attribute_list(tok, ty, &attr);
+    if (attr.align)
+      ty->align = attr.align;
+    push_scope(name)->type_def = ty;
   }
   return tok;
 }
@@ -4643,8 +4768,74 @@ static void create_param_lvars(Type *param) {
     create_param_lvars(param->next);
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(get_ident(param->name), param);
+    if (!param->param_var)
+      declare_parameter(param);
+    Obj *var = param->param_var;
+    push_scope(var->name)->var = var;
+    var->region = region;
+    var->next = locals;
+    locals = var;
   }
+}
+
+static bool same_spelling(Token *a, Token *b) {
+  return a->len == b->len && !strncmp(a->loc, b->loc, a->len);
+}
+
+static Token *oldstyle_declarations(Token *tok, Type *params) {
+  while (!equal(tok, "{")) {
+    VarAttr attr = {};
+    Type *basety = declspec(&tok, tok, &attr);
+    for (bool first = true; !consume(&tok, tok, ";"); first = false) {
+      if (!first)
+        tok = skip(tok, ",");
+      Type *declared = parameter_type(declarator(&tok, tok, basety));
+      if (!declared->name)
+        error_tok(declared->name_pos, "parameter name omitted");
+      Type *param = params;
+      while (param && !same_spelling(param->name, declared->name))
+        param = param->next;
+      if (!param)
+        error_tok(declared->name, "not a parameter");
+      declared->next = param->next;
+      *param = *declared;
+    }
+  }
+  return tok;
+}
+
+static Node *in_sequence(Node *before, Node *after) {
+  return before ? new_binary(ND_COMMA, before, after, after->tok) : after;
+}
+
+static bool mentions_vla(Type *ty) {
+  for (; ty; ty = ty->base)
+    if (ty->kind == TY_VLA)
+      return true;
+  return false;
+}
+
+static Node *parameter_prologue(Type *fn_ty, Token *tok) {
+  Node *prologue = NULL;
+  for (Type *param = fn_ty->params; param; param = param->next) {
+    if (fn_ty->is_oldstyle && param->kind == TY_FLOAT) {
+      Obj *promoted = param->param_var;
+      promoted->ty = copy_type(ty_double);
+      promoted->align = ty_double->align;
+      Obj *narrow = new_lvar(promoted->name, ty_float);
+      prologue = in_sequence(prologue, new_binary(ND_ASSIGN, new_var_node(narrow, tok),
+                                                  new_var_node(promoted, tok), tok));
+      *param = (Type){TY_DOUBLE, 8, 8, .next = param->next, .name = param->name,
+                      .name_pos = param->name_pos, .param_var = promoted};
+    }
+    if (mentions_vla(param))
+      prologue = in_sequence(prologue, compute_vla_size(param, tok));
+  }
+  if (!prologue)
+    return NULL;
+  Node *node = new_unary(ND_EXPR_STMT, prologue, tok);
+  add_type(node);
+  return node;
 }
 
 // This function matches gotos or labels-as-values with labels.
@@ -4668,15 +4859,17 @@ static void resolve_goto_labels(void) {
   gotos = labels = NULL;
 }
 
-static Obj *find_func(char *name) {
+static Obj *find_global(char *name) {
   Scope *sc = scope;
   while (sc->next)
     sc = sc->next;
+  VarScope *found = hashmap_get(&sc->vars, name);
+  return found ? found->var : NULL;
+}
 
-  VarScope *sc2 = hashmap_get(&sc->vars, name);
-  if (sc2 && sc2->var && sc2->var->is_function)
-    return sc2->var;
-  return NULL;
+static Obj *find_func(char *name) {
+  Obj *var = find_global(name);
+  return var && var->is_function ? var : NULL;
 }
 
 static void settle_inline_definitions(void) {
@@ -4733,9 +4926,14 @@ static void drop_dead_globals(void) {
   }
 }
 
-static Token *function(Token *tok, Type *basety, VarAttr *attr) {
+static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) {
+  *has_body = false;
   Type *ty = declarator(&tok, tok, basety);
-  tok = attribute_list(tok, ty, attr);
+  tok = declaration_suffix(tok, ty, attr);
+  if (ty->is_oldstyle && ty->params)
+    tok = oldstyle_declarations(tok, ty->params);
+  if (current_fn && equal(tok, "{"))
+    error_tok(tok, "nested functions are not supported");
   if (!ty->name)
     error_tok(ty->name_pos, "function name omitted");
   char *name_str = get_ident(ty->name);
@@ -4749,6 +4947,12 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     if (!fn->is_static && attr->is_static)
       error_tok(tok, "static declaration follows a non-static declaration");
     fn->is_definition = fn->is_definition || equal(tok, "{");
+    if (!ty->is_oldstyle || fn->ty->is_oldstyle) {
+      ty->is_noreturn |= fn->ty->is_noreturn;
+      fn->ty = ty;
+    }
+    if (scope->next)
+      push_scope(name_str)->var = fn;
   } else {
     fn = new_gvar(name_str, ty);
     fn->is_function = true;
@@ -4757,6 +4961,9 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->has_internal_linkage = attr->is_static;
     fn->is_inline = attr->is_inline;
   }
+
+  if (attr->asm_label)
+    fn->name = attr->asm_label;
 
   if (attr->import_module || attr->import_name) {
     if (!attr->import_module || !attr->import_name)
@@ -4819,7 +5026,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   if (attr->is_used)
     fn->is_used = true;
   if (attr->is_weak)
-    record_weak_symbol(name_str);
+    record_weak_symbol(fn->name);
   if (attr->is_noinline)
     fn->is_noinline = true;
   if (attr->is_noreturn || (ty && ty->is_noreturn)) {
@@ -4832,16 +5039,10 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
 
   fn->is_root = !(fn->is_static && (fn->is_inline || native_link)) || fn->export_name || fn->is_gpu_kernel || fn->is_used;
 
-  // One declaration can hold several function declarators:
-  //   int __overflow(FILE *, int), __uflow(FILE *);
-  // musl's stdio_impl.h writes exactly that, and each name is its own
-  // declaration of the same base type.
-  if (equal(tok, ","))
-    return function(tok->next, basety, attr);
-
-  if (consume(&tok, tok, ";"))
+  if (equal(tok, ",") || equal(tok, ";"))
     return tok;
 
+  *has_body = true;
   current_fn = fn;
   locals = NULL;
   region = fn->regions = zeroed(sizeof(FrameRegion));
@@ -4872,13 +5073,18 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   // automatically defined as a local variable containing the
   // current function name.
   push_scope("__func__")->var =
-    new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1));
+    new_string_literal(name_str, array_of(ty_char, strlen(name_str) + 1));
 
   // [GNU] __FUNCTION__ is yet another name of __func__.
   push_scope("__FUNCTION__")->var =
-    new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1));
+    new_string_literal(name_str, array_of(ty_char, strlen(name_str) + 1));
 
+  Node *prologue = parameter_prologue(ty, tok);
   fn->body = compound_stmt(&tok, tok);
+  if (prologue) {
+    prologue->next = fn->body->body;
+    fn->body->body = prologue;
+  }
   fn->locals = locals;
   leave_scope();
   resolve_goto_labels();
@@ -5014,6 +5220,47 @@ void mark_escapes(Obj *fn) {
 }
 
 static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
+  Type *ty = declarator(&tok, tok, basety);
+  attr->import_module = NULL;
+  attr->import_name = NULL;
+  attr->export_name = NULL;
+  tok = declaration_suffix(tok, ty, attr);
+  if (attr->import_module || attr->import_name)
+    error_tok(ty->name_pos,
+              "the import attribute applies to a function, not to a variable");
+  if (attr->export_name)
+    error_tok(ty->name_pos,
+              "export_name applies to a function, not to a variable");
+  if (!ty->name)
+    error_tok(ty->name_pos, "variable name omitted");
+
+  char *name = get_ident(ty->name);
+  Obj *previous = find_global(name);
+  Obj *var = new_gvar(name, ty);
+  if (attr->asm_label)
+    var->name = attr->asm_label;
+  else if (previous)
+    var->name = previous->name;
+  var->is_definition = !attr->is_extern;
+  var->is_static = attr->is_static;
+  var->is_tls = attr->is_tls;
+  var->is_gpu_shared = attr->is_gpu_shared;
+  var->gpu_shared_idx = -1;
+  if (attr->is_used)
+    var->is_root = true;
+  if (attr->is_weak)
+    record_weak_symbol(var->name);
+  if (attr->align)
+    var->align = attr->align;
+
+  if (equal(tok, "="))
+    gvar_initializer(&tok, tok->next, var);
+  else if (!attr->is_extern)
+    var->is_tentative = true;
+  return tok;
+}
+
+static Token *external_declarators(Token *tok, Type *basety, VarAttr *shared_attr) {
   bool first = true;
 
   while (!consume(&tok, tok, ";")) {
@@ -5021,40 +5268,15 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
       tok = skip(tok, ",");
     first = false;
 
-    Type *ty = declarator(&tok, tok, basety);
-    // A declaration list shares one VarAttr across its declarators, and an
-    // attribute belongs to the declarator it follows; without this the second
-    // name in "int a() __attribute__(...), b();" inherits the first one's.
-    attr->import_module = NULL;
-    attr->import_name = NULL;
-    attr->export_name = NULL;
-    tok = attribute_list(tok, ty, attr);
-    if (attr->import_module || attr->import_name)
-      error_tok(ty->name_pos,
-                "the import attribute applies to a function, not to a variable");
-    if (attr->export_name)
-      error_tok(ty->name_pos,
-                "export_name applies to a function, not to a variable");
-    if (!ty->name)
-      error_tok(ty->name_pos, "variable name omitted");
-
-    Obj *var = new_gvar(get_ident(ty->name), ty);
-    var->is_definition = !attr->is_extern;
-    var->is_static = attr->is_static;
-    var->is_tls = attr->is_tls;
-    var->is_gpu_shared = attr->is_gpu_shared;
-    var->gpu_shared_idx = -1;
-    if (attr->is_used)
-      var->is_root = true;
-    if (attr->is_weak)
-      record_weak_symbol(var->name);
-    if (attr->align)
-      var->align = attr->align;
-
-    if (equal(tok, "="))
-      gvar_initializer(&tok, tok->next, var);
-    else if (!attr->is_extern)
-      var->is_tentative = true;
+    VarAttr attr = *shared_attr;
+    if (is_function(tok, basety)) {
+      bool has_body;
+      tok = function(tok, basety, &attr, &has_body);
+      if (has_body)
+        return tok;
+    } else {
+      tok = global_variable(tok, basety, &attr);
+    }
   }
   return tok;
 }
@@ -5168,16 +5390,11 @@ Obj *parse(Token *tok, int tu) {
     Type *basety = declspec(&tok, tok, &attr);
 
     if (attr.is_typedef) {
-      tok = parse_typedef(tok, basety);
+      tok = parse_typedef(tok, basety, &attr);
       continue;
     }
 
-    if (is_function(tok, basety)) {
-      tok = function(tok, basety, &attr);
-      continue;
-    }
-
-    tok = global_variable(tok, basety, &attr);
+    tok = external_declarators(tok, basety, &attr);
   }
 
   if (native_link)

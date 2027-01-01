@@ -517,6 +517,8 @@ struct Type {
   Type *return_ty;
   Type *params;
   bool is_variadic;
+  bool is_oldstyle;
+  Obj *param_var;
   bool is_noreturn;
   Type *next;
 };
