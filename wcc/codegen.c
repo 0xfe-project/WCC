@@ -3939,9 +3939,10 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
       OP(nj_op_memorycopy(out, frame_addr(p->offset), e_local((uint32_t)i, local_ty[i]),
                           e_i32(p->ty->size)));
     } else if (p->promoted < 0) {
-      // A promoted parameter is already where it belongs, so there is no copy.
       OP(nj_op_store(out, mem_ty(p->ty), frame_addr(p->offset),
                      store_value(e_local((uint32_t)i, local_ty[i]), mem_ty(p->ty)), 0, 0));
+    } else if (p->ty->size < 4) {
+      set_local((uint32_t)i, to_narrow(e_local((uint32_t)i, local_ty[i]), p->ty));
     }
     i++;
   }

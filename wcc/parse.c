@@ -4864,7 +4864,7 @@ void mark_escapes(Obj *fn) {
     if ((ty->kind == TY_PTR && gc_scans_shadow_stack && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
         ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic || ty->is_volatile ||
-        (ty->size != 4 && ty->size != 8))
+        (ty->size != 4 && ty->size != 8 && !(native_link && is_integer(ty) && ty->size < 4)))
       var->in_frame = true;
     // The objects the compiler builds for itself are read and written through
     // addresses codegen constructs directly, never by naming them.
