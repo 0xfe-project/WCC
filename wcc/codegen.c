@@ -3756,6 +3756,16 @@ static FrameRegion *place_of(FrameRegion *region) {
   return region;
 }
 
+#define NATIVE_STACK_ALIGN 16
+
+static int frame_align(Obj *fn) {
+  int align = NATIVE_STACK_ALIGN;
+  for (Obj *var = fn->locals; var; var = var->next)
+    if ((!native_link || var->in_frame) && var->align > align)
+      align = var->align;
+  return align;
+}
+
 static void assign_lvar_offsets(Obj *prog) {
   for (Obj *fn = prog; fn; fn = fn->next) {
     if (!fn->is_function || !fn->is_definition)
@@ -3786,15 +3796,13 @@ static void assign_lvar_offsets(Obj *prog) {
       continue;
     }
 
-    int align_max = 16;
+    int align_max = frame_align(fn);
     for (Obj *var = fn->locals; var; var = var->next) {
       if (native_link && !var->in_frame)
         continue;
       int align = var->align < 1 ? 1 : var->align;
       if (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && align < 16)
         align = 16;
-      if (align > align_max)
-        align_max = align;
       FrameRegion *region = var->region = place_of(var->region);
       region->size = align_to(region->size + var->ty->size, align);
       var->offset = region->size; // from the top of its region, for now
@@ -3910,10 +3918,17 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
   if (native_link && frame_size) {
-    Obj frame = {.name = format("__wcc_frame_%d", frame_size), .align = 16};
+    int align = frame_align(fn);
+    int reserved = frame_size + align - NATIVE_STACK_ALIGN;
+    Obj frame = {.name = format("__wcc_frame_%d", reserved), .align = NATIVE_STACK_ALIGN};
     uint32_t id = intern_extern_global(&frame);
-    extern_globals[id].size = frame_size;
+    extern_globals[id].size = reserved;
     set_local(fp_local, e_extern_global_addr(id));
+    if (align > NATIVE_STACK_ALIGN) {
+      E *lowest = e_convert(PTR_TY, "I64", e_local((uint32_t)fp_local, PTR_TY));
+      E *aligned = e_binary("And", "I64", e_binary("Add", "I64", lowest, e_i64(align - 1)), e_i64(-align));
+      set_local(fp_local, e_convert("I64", PTR_TY, aligned));
+    }
   } else if (frame_size) {
     const char *sty = sp_ir_ty();
     E *fsize = !strcmp(sty, PTR_TY) ? e_ptr(frame_size) : e_i32(frame_size);
