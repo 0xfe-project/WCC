@@ -229,6 +229,45 @@ else
   cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
 fi
 
+# 6. volatile qualifier emits Op::VolatileLoad and Op::VolatileStore for volatile T*, T *volatile, and volatile locals.
+cat > "$work/volatile_ir.c" <<'EOF'
+int vol_ptr_rw(volatile int *p) {
+  *p = 1;
+  *p = 2;
+  int v = *p;
+  *p += 3;
+  return v + (*p)++;
+}
+
+int ptr_vol_rw(int *a, int *b) {
+  int *volatile pv = a;
+  int x = *pv;
+  pv = b;
+  return x + *pv;
+}
+
+int vol_local_rw(int n) {
+  volatile int acc = 0;
+  for (int i = 0; i < n; i++)
+    acc += i;
+  return acc;
+}
+EOF
+
+if "$cc" --target=linux-x86_64 "$work/volatile_ir.c" -o "$work/volatile_ir.nir" 2>"$work/err.log" && "$dump" "$work/volatile_ir.nir" > "$work/volatile_ir.txt" 2>"$work/ver.log"; then
+  vloads=$(grep -c 'volatile.load ' "$work/volatile_ir.txt")
+  vstores=$(grep -c 'volatile.store ' "$work/volatile_ir.txt")
+  if [ "$vloads" -ge 6 ] && [ "$vstores" -ge 7 ] && grep -q 'volatile.load ptr' "$work/volatile_ir.txt" && grep -q 'volatile.store ptr' "$work/volatile_ir.txt"; then
+    ok "volatile_ir.c (volatile T*, T *volatile, volatile local emit verified volatile.load/store: $vloads loads, $vstores stores)"
+  else
+    bad "volatile_ir.c unexpected volatile ops (loads=$vloads, stores=$vstores)"
+    cat "$work/volatile_ir.txt" | sed 's/^/  /'
+  fi
+else
+  bad "volatile_ir.c compile or verify failed"
+  cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
+fi
+
 echo ""
 echo "njvm-v2-codegen: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

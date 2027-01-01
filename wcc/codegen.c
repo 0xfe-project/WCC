@@ -1383,7 +1383,15 @@ static E *gen_load(Node *node, Type *ty, E *addr) {
     unsupported(node->tok, "reading a struct, union or array by value");
   const char *mt = mem_ty(ty);
   const char *want = ir_ty(ty);
-  E *v = e_load(mt, addr, 0, 0);
+  E *v;
+  if (ty->is_volatile) {
+    int dst = new_temp(mt);
+    OP(nj_op_volatile_load(out, mt, addr, (uint32_t)dst));
+    e_free(addr);
+    v = e_local((uint32_t)dst, mt);
+  } else {
+    v = e_load(mt, addr, 0, 0);
+  }
   if (strcmp(mt, want))
     return e_convert(mt, want, v);
   return v;
@@ -3181,13 +3189,21 @@ static E *gen_expr(Node *node) {
                                  wide_const(field, ity)),
                         wide_const(mem->bit_offset, ity));
       E *merged = e_binary("Or", ity, keep, put);
-      OP(nj_op_store(out, mem_ty(mf), e_local(addr->idx, aty),
-                     store_value(merged, mem_ty(mf)), 0, 0));
+      E *msval = store_value(merged, mem_ty(mf));
+      if (mf->is_volatile)
+        OP(nj_op_volatile_store(out, mem_ty(mf), e_local(addr->idx, aty), msval));
+      else
+        OP(nj_op_store(out, mem_ty(mf), e_local(addr->idx, aty), msval, 0, 0));
+      e_free(msval);
       e_free(addr);
       return extract_bits(e_local((uint32_t)t, local_ty[t]), mf, 0, mem->bit_width);
     }
-    OP(nj_op_store(out, mem_ty(node->lhs->ty), addr,
-                   store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty)), 0, 0));
+    E *sval = store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty));
+    if (node->lhs->ty->is_volatile)
+      OP(nj_op_volatile_store(out, mem_ty(node->lhs->ty), addr, sval));
+    else
+      OP(nj_op_store(out, mem_ty(node->lhs->ty), addr, sval, 0, 0));
+    e_free(sval);
     e_free(addr);
     return e_local((uint32_t)t, local_ty[t]);
   }
