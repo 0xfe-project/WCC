@@ -704,6 +704,7 @@ version = "0.9.3"
 dependencies = [
  "aot-core",
  "codegen-core",
+ "libc",
  "mold-coff",
  "mold-coff-x86_64",
  "mold-elf",
