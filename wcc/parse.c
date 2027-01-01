@@ -2602,6 +2602,9 @@ static Node *to_assign(Node *binary) {
   add_type(binary->rhs);
   Token *tok = binary->tok;
 
+  if (binary->lhs->ty->is_atomic)
+    return atomic_update(binary, false);
+
   // A plain local variable needs no pointer to be assigned twice: naming it again
   // costs nothing and has no side effect, so "A op= B" is directly "A = A op B".
   // The general form takes A's address into a temporary, which is what makes the
@@ -2610,7 +2613,7 @@ static Node *to_assign(Node *binary) {
   Type *lt = binary->lhs->ty;
   if (binary->lhs->kind == ND_VAR && binary->lhs->var->is_local &&
       lt->kind != TY_STRUCT && lt->kind != TY_UNION && lt->kind != TY_ARRAY &&
-      lt->kind != TY_VLA && !lt->is_atomic) {
+      lt->kind != TY_VLA) {
     Node *again = new_var_node(binary->lhs->var, tok);
     again->ty = binary->lhs->ty;
     return new_binary(ND_ASSIGN, binary->lhs,
@@ -2640,9 +2643,6 @@ static Node *to_assign(Node *binary) {
 
     return new_binary(ND_COMMA, expr1, expr4, tok);
   }
-
-  if (binary->lhs->ty->is_atomic)
-    return atomic_update(binary, false);
 
   // Convert `A op= B` to ``tmp = &A, *tmp = *tmp op B`.
   Obj *var = new_lvar("", pointer_to(binary->lhs->ty));
