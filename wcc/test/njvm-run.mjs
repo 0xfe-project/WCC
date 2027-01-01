@@ -34,7 +34,7 @@ function lowerToWasm(module) {
   const scratch = mkdtempSync(join(tmpdir(), "njvm-run-"));
   try {
     const wasm = join(scratch, "module.wasm");
-    const { status, error } = spawnSync(process.env.NJVM, [module, wasm], { stdio: "inherit" });
+    const { status, error } = spawnSync(process.env.NJVM, ["--target", "wasm", module, wasm], { stdio: "inherit" });
     if (error) throw error;
     if (status !== 0) process.exitCode = 1;
     else return new WebAssembly.Module(readFileSync(wasm));

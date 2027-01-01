@@ -26,7 +26,7 @@ require_njvm_runner() {
   command -v node >/dev/null || not_run "node, which executes the lowered modules, is not installed"
   if [ -z "${NJVM:-}" ]; then
     command -v cargo >/dev/null || not_run "NJVM does not name an njvm binary and cargo is not installed to build one"
-    cargo build -q --locked --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p njvm-io --bin njvm ||
+    cargo build -q --locked --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p njvm --bin njvm ||
       { echo "FAIL: cannot build njvm"; exit 1; }
     NJVM="$root/target/debug/njvm"
   fi
