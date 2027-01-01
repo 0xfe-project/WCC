@@ -27,7 +27,7 @@ public = [name for name in names if not name.startswith("bits/")]
 includes = (
     "#define _REENTRANT 1\n#define __APPLE_USE_RFC_3542 1\n#include <stddef.h>\n"
     + "".join(f"#include <{name}>\n" for name in public)
-    + "#ifndef __wcc__\n#include <sys/random.h>\nextern char **environ;\nint ___mb_cur_max(void);\n#endif\n"
+    + "#ifndef __wcc__\nextern char **environ;\nint ___mb_cur_max(void);\n#endif\n"
 )
 
 
