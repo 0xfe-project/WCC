@@ -118,6 +118,9 @@
 #define NIR_OP_OVERFLOW_ARITH  0x0128u
 #define NIR_OP_VOLATILE_LOAD   0x0129u
 #define NIR_OP_VOLATILE_STORE  0x012Au
+#define NIR_OP_ALLOCA          0x012Bu
+#define NIR_OP_STACK_SAVE      0x012Cu
+#define NIR_OP_STACK_RESTORE   0x012Du
 #define NIR_OP_GPU_BARRIER     0x0130u
 
 // GPU barrier kind & scope discriminants (mirrors NJVM/njvm-io/src/wire.rs)
@@ -262,6 +265,9 @@ void nj_op_globalset(NirFuncBuf *fb, uint32_t idx, const E *val);
 void nj_op_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val, uint32_t offset, uint32_t align);
 void nj_op_volatile_load(NirFuncBuf *fb, const char *memty, const E *ptr, uint32_t dst);
 void nj_op_volatile_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val);
+void nj_op_alloca(NirFuncBuf *fb, const E *size, uint32_t align, uint32_t dst);
+void nj_op_stack_save(NirFuncBuf *fb, uint32_t dst);
+void nj_op_stack_restore(NirFuncBuf *fb, const E *ptr);
 void nj_op_memorycopy(NirFuncBuf *fb, const E *dest, const E *src, const E *len);
 void nj_op_memoryinit(NirFuncBuf *fb, uint32_t data_idx, const E *dest, const E *src, const E *len);
 void nj_op_datadrop(NirFuncBuf *fb, uint32_t data_idx);
