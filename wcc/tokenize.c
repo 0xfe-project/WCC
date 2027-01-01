@@ -756,6 +756,8 @@ static char *read_file(char *path) {
     buflen += n;
   }
 
+  if (ferror(fp))
+    error("%s: cannot read file: %s", path, strerror(errno));
   if (fp != stdin)
     fclose(fp);
 
