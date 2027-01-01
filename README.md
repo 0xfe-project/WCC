@@ -155,6 +155,14 @@ make -C wcc check-native
 cargo test --workspace
 ```
 
+A suite whose prerequisite is absent prints `NOT RUN: <reason>` and exits with status 77.
+
+| Suites in `wcc/test` | Prerequisite |
+| --- | --- |
+| `test.sh`, `dump-test.sh`, `chibicc-test.sh`, `bootstrap-emit.sh` | `git clone https://github.com/rui314/chibicc.git vendor/chibicc` |
+| `e2e.sh`, `init-large.sh`, `libc-io.sh`, `gc/run.sh`, `pthread/run.sh`, `chibicc-test.sh --target=wasm`, `bootstrap.sh`, `bootstrap-emit.sh`, `self-compile.sh --run` | Node.js 26, and `njvm`, built from the revision in `Cargo.lock` unless `NJVM` names one |
+| `cache-wasi.sh` | `wasmtime` and `WCC_WASM=<wcc.wasm>` |
+
 ## License
 
 Apache-2.0 (see [LICENSE](LICENSE)). The C frontend incorporates code from [chibicc](https://github.com/rui314/chibicc) (MIT).
