@@ -3048,7 +3048,6 @@ static E *gen_expr(Node *node) {
     // Constants are made per use, like any other node: the tree is freed by
     // ownership, so one node in two places is one node freed twice.
 #define ZERO (f32 ? e_f32(0) : e_f64(0))
-#define ONE (f32 ? e_f32(0x3f800000u) : e_f64(0x3ff0000000000000ull))
 #define INF (f32 ? e_f32(0x7f800000u) : e_f64(0x7ff0000000000000ull))
 #define NINF (f32 ? e_f32(0xff800000u) : e_f64(0xfff0000000000000ull))
 #define FMIN (f32 ? e_f32(0x00800000u) : e_f64(0x0010000000000000ull))
@@ -3066,19 +3065,14 @@ static E *gen_expr(Node *node) {
       return and_(or_(cmp_("Ge", oty, V, FMIN), cmp_("Le", oty, V, NFMIN)),
                   cmp_("Eq", oty, e_binary("Sub", oty, V, V), ZERO));
     case FC_SIGNBIT:
-      // The sign bit is not readable from the value, but only a negative number
-      // satisfies either x < 0 or (x is a zero and one over it is negative). The
-      // first clause is what makes -inf work and the second what makes -0 work.
-      return or_(cmp_("Lt", oty, V, ZERO),
-                 and_(cmp_("Eq", oty, V, ZERO),
-                      cmp_("Lt", oty, e_binary("Div", oty, ONE, V), ZERO)));
+      return f32 ? cmp_("Lt", "I32", e_bitcast("F32", "I32", V), e_i32(0))
+                 : cmp_("Lt", "I64", e_bitcast("F64", "I64", V), e_i64(0));
     default:
       error("internal error: unknown floating-point test %d", node->fclass);
       return e_i32(0);
     }
 #undef V
 #undef ZERO
-#undef ONE
 #undef INF
 #undef NINF
 #undef FMIN
