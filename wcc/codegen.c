@@ -2750,6 +2750,20 @@ static bool fn_needs_c_abi_sig(Type *fnty) {
   return false;
 }
 
+static bool packs_narrow_stack_arguments(Type *fnty) {
+  enum { ARGUMENT_REGISTERS = 8 };
+  int count = 0;
+  bool has_narrow = false;
+  for (Type *p = fnty->params; p; p = p->next, count++)
+    has_narrow |= is_integer(p) && p->size < 4;
+  return has_narrow && count > ARGUMENT_REGISTERS;
+}
+
+static bool fn_declares_c_abi_sig(Type *fnty) {
+  return fn_needs_c_abi_sig(fnty) ||
+         (native_link && !takes_varargs(fnty) && packs_narrow_stack_arguments(fnty));
+}
+
 static E *gen_call(Node *node) {
   uint32_t held_by_callers = i128_held_slots;
   E *result = gen_call_holding_arguments(node);
@@ -4028,7 +4042,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     va_param = add_local(PTR_TY);
   nparams = nlocals;
 
-  if (fn_needs_c_abi_sig(fn->ty)) {
+  if (fn_declares_c_abi_sig(fn->ty)) {
     int np = 0;
     for (Obj *p = first_param; p; p = p->next)
       np++;
