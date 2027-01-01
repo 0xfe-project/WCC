@@ -7,7 +7,7 @@ typedef struct { int a, b, c; } Small;
 typedef struct { char c; } Byte;
 typedef struct { double x[4]; } Large;
 typedef union { float f; char bytes[9]; } Mixed;
-typedef struct { _Alignas(32) int value; } Aligned;
+typedef struct { _Alignas(16) int value; } Aligned;
 
 static void show(int n, ...) {
   va_list ap;
@@ -24,7 +24,8 @@ static void show(int n, ...) {
   printf("%c\n", mixed.bytes[8]);
   Aligned aligned = va_arg(ap, Aligned);
   printf("%d\n", aligned.value);
-  printf("%s %d\n", va_arg(ap, char *), va_arg(ap, int));
+  const char *text = va_arg(ap, char *);
+  printf("%s %d\n", text, va_arg(ap, int));
   va_end(ap);
 }
 

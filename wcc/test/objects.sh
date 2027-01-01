@@ -56,6 +56,13 @@ else
   fail=1
 fi
 
+if "$wcc" --target=native test/objects/overaligned_variadic.c -o "$work/overaligned" && "$work/overaligned"; then
+  echo "[PASS] a variadic argument aligned to 32 bytes"
+else
+  echo "[FAIL] a variadic argument aligned to 32 bytes"
+  fail=1
+fi
+
 if "$wcc" --target=native test/objects/zeros.c -o "$work/zeros" && "$work/zeros"; then
   echo "[PASS] only zero data"
 else

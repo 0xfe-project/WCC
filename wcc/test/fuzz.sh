@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 first=${1:-1}
 last=${2:-50}
 wcc=${WCC:-./wcc}
+host_cc=${CC:-$(command -v clang || echo cc)}
 work=${KEEP:-$(mktemp -d)}
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$work"' EXIT
 fail=0
@@ -12,7 +13,7 @@ fail=0
 for seed in $(seq "$first" "$last"); do
   src="$work/$seed.c"
   python3 test/fuzz/generate.py "$seed" >"$src"
-  "${CC:-cc}" -std=gnu11 -w -O1 -ffp-contract=off "$src" -o "$work/$seed.host" || exit 2
+  "$host_cc" -std=gnu11 -w -O1 -ffp-contract=off "$src" -o "$work/$seed.host" || exit 2
   "$work/$seed.host" >"$work/$seed.expected"
   for level in 0 1 2; do
     if ! "$wcc" --target=native "-O$level" "$src" -o "$work/$seed.$level" 2>"$work/$seed.log"; then
