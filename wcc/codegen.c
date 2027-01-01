@@ -2386,17 +2386,18 @@ static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
 // the frame base downwards. Locals are addressed upwards from the frame base, so
 // moving the stack pointer down cannot disturb one, and every Return puts it back.
 static E *gen_alloca(Node *node) {
+  int align = node->alloca_align > 16 ? node->alloca_align : 16;
   if (native_link) {
     E *size = as_type(gen_expr(node->args), "U64");
     int t = new_temp(PTR_TY);
-    OP(nj_op_alloca(out, size, 16, (uint32_t)t));
+    OP(nj_op_alloca(out, size, (uint32_t)align, (uint32_t)t));
     return e_local((uint32_t)t, PTR_TY);
   }
   const char *sty = sp_ir_ty();
   E *size = as_type(gen_expr(node->args), sty);
-  // Down, then 16-byte aligned. Rounding down leaves the region strictly below the
+  // Rounding down leaves the region strictly below the
   // stack pointer, which is what keeps it from overlapping anything live.
-  E *mask = !strcmp(sty, PTR_TY) ? e_ptr(-16) : e_i32(-16);
+  E *mask = !strcmp(sty, PTR_TY) ? e_ptr(-align) : e_i32(-align);
   E *p = e_binary("And", sty,
                   e_binary("Sub", sty, e_global((uint32_t)sp_global, sty), size),
                   mask);

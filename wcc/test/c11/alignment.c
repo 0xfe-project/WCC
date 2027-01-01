@@ -24,6 +24,45 @@ static _Thread_local _Alignas(64) char local_line = 7;
 static _Thread_local char odd_local_zero;
 static _Thread_local _Alignas(64) char local_zero_line;
 
+typedef struct { _Alignas(64) int head; char rest[3]; } Line;
+typedef struct __attribute__((aligned(128))) { long f[2]; } Block;
+struct holder { char odd; Line line; };
+Line shared;
+static Block initialized = {{1, 2}};
+static struct holder holder;
+static Block blocks[2];
+
+__attribute__((noinline)) static int past(void *p, int align) { return (int)((unsigned long)p % align); }
+
+static int typed_globals(void) {
+  return past(&shared, 64) + past(&initialized, 128) + past(&holder.line, 64) + past(&blocks[1], 128);
+}
+
+static int typed_statics(void) {
+  static char odd;
+  static Line line;
+  static Block block = {{3}};
+  return odd++ + past(&line, 64) + past(&block, 128);
+}
+
+__attribute__((noinline)) static int typed_locals(int depth) {
+  char odd[3];
+  _Alignas(32) int number;
+  Line line = {depth};
+  Block block = {{depth}};
+  struct holder inner = {1};
+  int off = past(odd, 1) + past(&number, 32) + past(&line, 64) + past(&block, 128) + past(&inner.line, 64) +
+            past(&(Line){4}, 64);
+  return depth ? off + typed_locals(depth - 1) : off;
+}
+
+__attribute__((noinline)) static int typed_lengths(int n) {
+  Line lines[n];
+  char odd[n];
+  Block rows[n][2];
+  return past(lines, 64) + past(odd, 1) + past(rows, 128) + (n > 1 ? typed_lengths(n - 1) : 0);
+}
+
 __attribute__((noinline)) static void fill(char *p, int n) {
   for (int i = 0; i < n; i++) p[i] = n;
 }
@@ -50,5 +89,6 @@ int main(void) {
   printf("%d %d %d %d %d\n", odd_data, cache_line, shared_page, more_data, page);
   printf("%d %d %d\n", odd_local, local_line, odd_zero + more_zero + odd_local_zero);
   printf("%d\n", automatic(9));
+  printf("%d %d %d %d\n", typed_globals(), typed_statics(), typed_locals(7), typed_lengths(7));
   return 0;
 }
