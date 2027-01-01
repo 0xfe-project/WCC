@@ -58,7 +58,24 @@ static void print_nested(struct Nested n) {
   printf("%d\n", n.z);
 }
 
+struct Pair {
+  int a, b;
+};
+static void dirty_the_stack(void) {
+  volatile int junk[64];
+  for (int i = 0; i < 64; i++)
+    junk[i] = 0x5a5a5a5a;
+}
+static void unsized_local_arrays(void) {
+  struct Pair x[] = {[1].b = 1};
+  struct Pair y[] = {[2].a = 7, [0] = {3}};
+  printf("%d: %d %d %d %d\n", (int)(sizeof x / sizeof *x), x[0].a, x[0].b, x[1].a, x[1].b);
+  printf("%d: %d %d %d %d %d %d\n", (int)(sizeof y / sizeof *y), y[0].a, y[0].b, y[1].a, y[1].b, y[2].a, y[2].b);
+}
+
 int main(void) {
+  dirty_the_stack();
+  unsized_local_arrays();
   struct Anonymous anonymous = {.kind = 1, .f = 2.5f, .a = 3};
   printf("%d %d %d %d\n", global_anonymous.kind, global_anonymous.i, global_anonymous.a, global_anonymous.b);
   printf("%d %g %d %d\n", anonymous.kind, anonymous.f, anonymous.a, anonymous.b);

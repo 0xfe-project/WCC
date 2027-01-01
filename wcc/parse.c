@@ -1166,10 +1166,17 @@ static bool fills_char_array(Token *tok, Type *ty) {
          tok->ty->base->size == ty->base->size;
 }
 
+static void settle_length(Initializer *init, int len) {
+  Initializer *sized = new_initializer(array_of(init->ty->base, len), false);
+  sized->has_list = init->has_list;
+  sized->is_written = init->is_written;
+  *init = *sized;
+}
+
 // string-initializer = string-literal
 static void string_initializer(Token **rest, Token *tok, Initializer *init) {
   if (init->is_flexible)
-    *init = *new_initializer(array_of(init->ty->base, tok->ty->array_len), false);
+    settle_length(init, tok->ty->array_len);
 
   int len = MIN(init->ty->array_len, tok->ty->array_len);
 
@@ -1363,7 +1370,7 @@ static void array_initializer1(Token **rest, Token *tok, Initializer *init) {
 
   if (init->is_flexible) {
     int len = count_array_init_elements(tok, init->ty);
-    *init = *new_initializer(array_of(init->ty->base, len), false);
+    settle_length(init, len);
   }
 
   bool first = true;
@@ -1411,7 +1418,7 @@ static void array_initializer2(Token **rest, Token *tok, Initializer *init, int 
 
   if (init->is_flexible) {
     int len = count_array_init_elements(tok, init->ty);
-    *init = *new_initializer(array_of(init->ty->base, len), false);
+    settle_length(init, len);
   }
 
   for (; i < init->ty->array_len && !is_end(tok); i++) {
