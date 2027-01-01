@@ -2301,7 +2301,15 @@ static int64_t wrap_to_type(uint64_t val, Type *ty) {
 
 static bool eval_truth(Node *node) {
   add_type(node);
-  return is_flonum(node->ty) ? eval_double(node) != 0 : eval(node) != 0;
+  if (is_flonum(node->ty))
+    return eval_double(node) != 0;
+  char **label = NULL;
+  int64_t val = eval2(node, &label);
+  return label || val != 0;
+}
+
+static bool names_same_object(char **a, char **b) {
+  return a == b || (a && b && !strcmp(*a, *b));
 }
 
 static bool eval_comparison(Node *node) {
@@ -2315,15 +2323,32 @@ static bool eval_comparison(Node *node) {
     default: return lhs <= rhs;
     }
   }
-  int64_t lhs = eval(node->lhs);
-  int64_t rhs = eval(node->rhs);
+  char **lhs_label = NULL;
+  char **rhs_label = NULL;
+  int64_t lhs = eval2(node->lhs, &lhs_label);
+  int64_t rhs = eval2(node->rhs, &rhs_label);
   bool is_unsigned = node->lhs->ty->is_unsigned;
+  if (!names_same_object(lhs_label, rhs_label)) {
+    if (node->kind != ND_EQ && node->kind != ND_NE)
+      error_tok(node->tok, "not a compile-time constant");
+    return node->kind == ND_NE;
+  }
   switch (node->kind) {
   case ND_EQ: return lhs == rhs;
   case ND_NE: return lhs != rhs;
   case ND_LT: return is_unsigned ? (uint64_t)lhs < (uint64_t)rhs : lhs < rhs;
   default: return is_unsigned ? (uint64_t)lhs <= (uint64_t)rhs : lhs <= rhs;
   }
+}
+
+static int64_t eval_pointer_difference(Node *node) {
+  char **lhs_label = NULL;
+  char **rhs_label = NULL;
+  int64_t lhs = eval2(node->lhs, &lhs_label);
+  int64_t rhs = eval2(node->rhs, &rhs_label);
+  if (!names_same_object(lhs_label, rhs_label))
+    error_tok(node->tok, "not a compile-time constant");
+  return wrap_to_type((uint64_t)lhs - (uint64_t)rhs, node->ty);
 }
 
 static int64_t eval_division(Node *node) {
@@ -2358,6 +2383,8 @@ static int64_t eval_cast(Node *node, char ***label) {
       return (int64_t)(uint64_t)val;
     return wrap_to_type((uint64_t)(int64_t)val, node->ty);
   }
+  if (node->ty->kind == TY_BOOL)
+    return eval_truth(node->lhs);
   int64_t val = eval2(node->lhs, label);
   return is_integer(node->ty) ? wrap_to_type((uint64_t)val, node->ty) : val;
 }
@@ -2375,6 +2402,8 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_ADD:
     return wrap_to_type((uint64_t)eval2(node->lhs, label) + (uint64_t)eval(node->rhs), node->ty);
   case ND_SUB:
+    if (node->lhs->ty->base && node->rhs->ty->base)
+      return eval_pointer_difference(node);
     return wrap_to_type((uint64_t)eval2(node->lhs, label) - (uint64_t)eval(node->rhs), node->ty);
   case ND_MUL:
     return wrap_to_type((uint64_t)eval(node->lhs) * (uint64_t)eval(node->rhs), node->ty);
@@ -2414,17 +2443,21 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_ADDR:
     return eval_rval(node->lhs, label);
   case ND_LABEL_VAL:
+    if (!label)
+      error_tok(node->tok, "not a compile-time constant");
     *label = &node->unique_label;
     eval_gave_label = true;
     return 0;
-  case ND_MEMBER:
-    if (!label)
+  case ND_DEREF:
+    if (node->ty->kind != TY_ARRAY && node->ty->kind != TY_FUNC)
       error_tok(node->tok, "not a compile-time constant");
+    return eval2(node->lhs, label);
+  case ND_MEMBER:
     if (node->ty->kind != TY_ARRAY)
       error_tok(node->tok, "invalid initializer");
     return eval_rval(node->lhs, label) + node->member->offset;
   case ND_VAR:
-    if (!label)
+    if (!label || node->var->is_local)
       error_tok(node->tok, "not a compile-time constant");
     if (node->var->ty->kind != TY_ARRAY && node->var->ty->kind != TY_FUNC)
       error_tok(node->tok, "invalid initializer");
@@ -2440,7 +2473,7 @@ static int64_t eval2(Node *node, char ***label) {
 static int64_t eval_rval(Node *node, char ***label) {
   switch (node->kind) {
   case ND_VAR:
-    if (node->var->is_local)
+    if (!label || node->var->is_local)
       error_tok(node->tok, "not a compile-time constant");
     *label = &node->var->name;
     return 0;
@@ -2451,6 +2484,16 @@ static int64_t eval_rval(Node *node, char ***label) {
   }
 
   error_tok(node->tok, "invalid initializer");
+}
+
+static bool is_const_place(Node *node) {
+  switch (node->kind) {
+  case ND_MEMBER:
+    return is_const_place(node->lhs);
+  case ND_DEREF:
+    return is_const_expr(node->lhs);
+  }
+  return false;
 }
 
 static bool is_const_expr(Node *node) {
@@ -2485,6 +2528,11 @@ static bool is_const_expr(Node *node) {
   case ND_BITNOT:
   case ND_CAST:
     return is_const_expr(node->lhs);
+  case ND_ADDR:
+    return is_const_place(node->lhs);
+  case ND_MEMBER:
+  case ND_DEREF:
+    return node->ty->kind == TY_ARRAY && is_const_place(node);
   case ND_NUM:
     return true;
   }
