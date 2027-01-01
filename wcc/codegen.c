@@ -3630,7 +3630,12 @@ typedef struct {
   uint32_t no_match;
 } Dispatch;
 
-enum { MAX_COMPARED_RANGES = 6 };
+typedef struct {
+  CaseRange *ranges;
+  int count;
+} CaseCluster;
+
+enum { MAX_COMPARED_RANGES = 6, MIN_COMPARISONS_A_TABLE_SAVES = 14, MAX_ENTRIES_PER_COMPARISON = 4 };
 
 static uint64_t switch_order(int64_t v, const char *ty, uint64_t sign_bit) {
   if (!strcmp(ty, "I32"))
@@ -3666,35 +3671,92 @@ static int merge_adjacent_ranges(CaseRange *ranges, int n) {
   return n ? last + 1 : 0;
 }
 
-static void emit_range_tests(Dispatch *d, CaseRange *ranges, int n) {
-  for (int i = 0; i < n; i++) {
-    E *begin = dispatch_bound(d, ranges[i].begin);
-    if (ranges[i].begin == ranges[i].end) {
-      OP(nj_op_jmpif(out, e_binary("Eq", d->ty, e_local(d->selector, d->ty), begin), ranges[i].label));
-      continue;
-    }
-    bool wide = !strcmp(d->ty, "I64") || !strcmp(d->ty, "U64");
-    const char *unsigned_ty = wide ? "U64" : "U32";
-    E *above_begin = e_binary("Sub", unsigned_ty, as_type(e_local(d->selector, d->ty), unsigned_ty),
-                              as_type(begin, unsigned_ty));
-    E *length = switch_const((int64_t)(ranges[i].end - ranges[i].begin), unsigned_ty);
-    OP(nj_op_jmpif(out, e_binary("Le", unsigned_ty, above_begin, length), ranges[i].label));
+static const char *unsigned_selector_type(Dispatch *d) {
+  return !strcmp(d->ty, "I64") || !strcmp(d->ty, "U64") ? "U64" : "U32";
+}
+
+static E *selector_above(Dispatch *d, uint64_t order) {
+  const char *ty = unsigned_selector_type(d);
+  return e_binary("Sub", ty, as_type(e_local(d->selector, d->ty), ty),
+                  as_type(dispatch_bound(d, order), ty));
+}
+
+static void emit_range_test(Dispatch *d, CaseRange range) {
+  const char *ty = unsigned_selector_type(d);
+  E *is_inside = range.begin == range.end
+                     ? e_binary("Eq", d->ty, e_local(d->selector, d->ty), dispatch_bound(d, range.begin))
+                     : e_binary("Le", ty, selector_above(d, range.begin),
+                                switch_const((int64_t)(range.end - range.begin), ty));
+  OP(nj_op_jmpif(out, is_inside, range.label));
+}
+
+static void emit_case_table(Dispatch *d, CaseCluster cluster, uint32_t outside) {
+  uint64_t first = cluster.ranges[0].begin;
+  uint64_t last_entry = cluster.ranges[cluster.count - 1].end - first;
+  uint32_t *targets = malloc((size_t)(last_entry + 1) * sizeof(*targets));
+  if (!targets)
+    error("out of memory");
+  uint64_t filled = 0;
+  for (int i = 0; i < cluster.count; i++) {
+    while (filled < cluster.ranges[i].begin - first)
+      targets[filled++] = d->no_match;
+    while (filled <= cluster.ranges[i].end - first)
+      targets[filled++] = cluster.ranges[i].label;
   }
+  if (!strcmp(unsigned_selector_type(d), "U64"))
+    OP(nj_op_jmpif(out, e_binary("Gt", "U64", selector_above(d, first),
+                                 switch_const((int64_t)last_entry, "U64")), outside));
+  OP(nj_op_brtable(out, as_type(selector_above(d, first), "U32"), targets, (size_t)filled, outside));
+  free(targets);
+}
+
+static bool is_table(CaseCluster cluster) {
+  return cluster.count > 1;
+}
+
+static int form_clusters(CaseRange *ranges, int n, CaseCluster *clusters) {
+  int count = 0;
+  for (int first = 0; first < n;) {
+    int next = first;
+    uint64_t comparisons = 0;
+    for (; next < n; next++) {
+      uint64_t with_next = comparisons + (ranges[next].begin == ranges[next].end ? 1 : 2);
+      if (ranges[next].end - ranges[first].begin >= with_next * MAX_ENTRIES_PER_COMPARISON)
+        break;
+      comparisons = with_next;
+    }
+    int size = comparisons >= MIN_COMPARISONS_A_TABLE_SAVES ? next - first : 1;
+    clusters[count++] = (CaseCluster){ranges + first, size};
+    first += size;
+  }
+  return count;
+}
+
+static void emit_cluster_tests(Dispatch *d, CaseCluster *clusters, int n) {
+  for (int i = 0; i < n; i++)
+    if (is_table(clusters[i])) {
+      uint32_t outside = fresh_label();
+      emit_case_table(d, clusters[i], outside);
+      OP(nj_op_label(out, outside));
+    }
+  for (int i = 0; i < n; i++)
+    if (!is_table(clusters[i]))
+      emit_range_test(d, *clusters[i].ranges);
   OP(nj_op_jmp(out, d->no_match));
 }
 
-static void emit_dispatch(Dispatch *d, CaseRange *ranges, int n) {
+static void emit_dispatch(Dispatch *d, CaseCluster *clusters, int n) {
   if (n <= MAX_COMPARED_RANGES) {
-    emit_range_tests(d, ranges, n);
+    emit_cluster_tests(d, clusters, n);
     return;
   }
   int middle = n / 2;
   uint32_t lower = fresh_label();
   OP(nj_op_jmpif(out, e_binary("Lt", d->ty, e_local(d->selector, d->ty),
-                               dispatch_bound(d, ranges[middle].begin)), lower));
-  emit_dispatch(d, ranges + middle, n - middle);
+                               dispatch_bound(d, clusters[middle].ranges->begin)), lower));
+  emit_dispatch(d, clusters + middle, n - middle);
   OP(nj_op_label(out, lower));
-  emit_dispatch(d, ranges, middle);
+  emit_dispatch(d, clusters, middle);
 }
 
 static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint32_t no_match) {
@@ -3708,7 +3770,8 @@ static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint3
   if (!strcmp(ty, "I32") || !strcmp(ty, "I64"))
     d.sign_bit = 1ull << 63;
   CaseRange *ranges = malloc((size_t)ncase * sizeof(*ranges));
-  if (!ranges)
+  CaseCluster *clusters = malloc((size_t)ncase * sizeof(*clusters));
+  if (!ranges || !clusters)
     error("out of memory");
   int count = 0;
   for (Node *n = node->case_next; n; n = n->case_next) {
@@ -3722,8 +3785,11 @@ static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint3
   bool disjoint = true;
   for (int i = 1; i < count; i++)
     disjoint &= ranges[i - 1].end < ranges[i].begin;
-  if (disjoint)
-    emit_dispatch(&d, ranges, merge_adjacent_ranges(ranges, count));
+  if (disjoint) {
+    count = merge_adjacent_ranges(ranges, count);
+    emit_dispatch(&d, clusters, form_clusters(ranges, count, clusters));
+  }
+  free(clusters);
   free(ranges);
   return disjoint;
 }
