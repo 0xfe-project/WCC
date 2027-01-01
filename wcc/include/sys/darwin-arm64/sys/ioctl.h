@@ -1,26 +1,33 @@
 #ifndef _WCC_DARWIN_SYS_IOCTL_H
 #define _WCC_DARWIN_SYS_IOCTL_H
 
-struct winsize {
-  unsigned short ws_row;
-  unsigned short ws_col;
-  unsigned short ws_xpixel;
-  unsigned short ws_ypixel;
-};
+#include <sys/ttycom.h>
 
-#define FIOCLEX    0x20006601
-#define FIONCLEX   0x20006602
-#define FIONREAD   0x4004667fUL
-#define FIONBIO    0x8004667eUL
-#define FIOASYNC   0x8004667dUL
-#define TIOCSCTTY  0x20007461
-#define TIOCNOTTY  0x20007471
-#define TIOCGPGRP  0x40047477UL
-#define TIOCSPGRP  0x80047476UL
-#define TIOCOUTQ   0x40047473UL
-#define TIOCSTI    0x80017472UL
-#define TIOCGWINSZ 0x40087468UL
-#define TIOCSWINSZ 0x80087467UL
+#define FIOCLEX   0x20006601
+#define FIONCLEX  0x20006602
+#define FIONREAD  0x4004667fUL
+#define FIONBIO   0x8004667eUL
+#define FIOASYNC  0x8004667dUL
+#define FIOSETOWN 0x8004667cUL
+#define FIOGETOWN 0x4004667bUL
+
+#define SIOCATMARK     0x40047307UL
+#define SIOCSPGRP      0x80047308UL
+#define SIOCGPGRP      0x40047309UL
+#define SIOCSIFADDR    0x8020690cUL
+#define SIOCSIFFLAGS   0x80206910UL
+#define SIOCGIFFLAGS   0xc0206911UL
+#define SIOCSIFNETMASK 0x80206916UL
+#define SIOCGIFMETRIC  0xc0206917UL
+#define SIOCGIFADDR    0xc0206921UL
+#define SIOCGIFDSTADDR 0xc0206922UL
+#define SIOCGIFBRDADDR 0xc0206923UL
+#define SIOCGIFCONF    0xc00c6924UL
+#define SIOCGIFNETMASK 0xc0206925UL
+#define SIOCADDMULTI   0x80206931UL
+#define SIOCDELMULTI   0x80206932UL
+#define SIOCGIFMTU     0xc0206933UL
+#define SIOCSIFMTU     0x80206934UL
 
 int ioctl(int fd, unsigned long request, ...);
 

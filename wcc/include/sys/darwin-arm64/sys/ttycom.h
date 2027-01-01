@@ -1,0 +1,64 @@
+#ifndef _WCC_DARWIN_SYS_TTYCOM_H
+#define _WCC_DARWIN_SYS_TTYCOM_H
+
+struct winsize {
+  unsigned short ws_row;
+  unsigned short ws_col;
+  unsigned short ws_xpixel;
+  unsigned short ws_ypixel;
+};
+
+#define TIOCEXCL   0x2000740d
+#define TIOCNXCL   0x2000740e
+#define TIOCFLUSH  0x80047410UL
+#define TIOCGETA   0x40487413UL
+#define TIOCSETA   0x80487414UL
+#define TIOCSETAW  0x80487415UL
+#define TIOCSETAF  0x80487416UL
+#define TIOCGETD   0x4004741aUL
+#define TIOCSETD   0x8004741bUL
+#define TIOCDRAIN  0x2000745e
+#define TIOCEXT    0x80047460UL
+#define TIOCSCTTY  0x20007461
+#define TIOCCONS   0x80047462UL
+#define TIOCSWINSZ 0x80087467UL
+#define TIOCGWINSZ 0x40087468UL
+#define TIOCMGET   0x4004746aUL
+#define TIOCMBIC   0x8004746bUL
+#define TIOCMBIS   0x8004746cUL
+#define TIOCMSET   0x8004746dUL
+#define TIOCSTART  0x2000746e
+#define TIOCSTOP   0x2000746f
+#define TIOCPKT    0x80047470UL
+#define TIOCNOTTY  0x20007471
+#define TIOCSTI    0x80017472UL
+#define TIOCOUTQ   0x40047473UL
+#define TIOCSPGRP  0x80047476UL
+#define TIOCGPGRP  0x40047477UL
+#define TIOCCDTR   0x20007478
+#define TIOCSDTR   0x20007479
+#define TIOCCBRK   0x2000747a
+#define TIOCSBRK   0x2000747b
+
+#define TIOCM_LE  0001
+#define TIOCM_DTR 0002
+#define TIOCM_RTS 0004
+#define TIOCM_ST  0010
+#define TIOCM_SR  0020
+#define TIOCM_CTS 0040
+#define TIOCM_CAR 0100
+#define TIOCM_CD  TIOCM_CAR
+#define TIOCM_RNG 0200
+#define TIOCM_RI  TIOCM_RNG
+#define TIOCM_DSR 0400
+
+#define TIOCPKT_DATA       0x00
+#define TIOCPKT_FLUSHREAD  0x01
+#define TIOCPKT_FLUSHWRITE 0x02
+#define TIOCPKT_STOP       0x04
+#define TIOCPKT_START      0x08
+#define TIOCPKT_NOSTOP     0x10
+#define TIOCPKT_DOSTOP     0x20
+#define TIOCPKT_IOCTL      0x40
+
+#endif
