@@ -12,8 +12,14 @@ wcc: $(OBJS)
 $(OBJS): wcc.h njvm.h cache.h embed.h
 
 test: wcc
-	cd $(CURDIR) && ./test/test.sh
-	cd $(CURDIR) && ./test/dump-test.sh
+	cd $(CURDIR) && ./test/escape.sh
+	cd $(CURDIR) && ./test/deps-test.sh
+	cd $(CURDIR) && ./test/cache.sh
+	cd $(CURDIR) && ./test/libc-parse.sh
+	cd $(CURDIR) && ./test/e2e.sh || [ $$? -eq 77 ]
+	cd $(CURDIR) && ./test/init-large.sh || [ $$? -eq 77 ]
+	cd $(CURDIR) && ./test/test.sh || [ $$? -eq 77 ]
+	cd $(CURDIR) && ./test/dump-test.sh || [ $$? -eq 77 ]
 	cd $(CURDIR) && ./test/target-layout.sh
 	cd $(CURDIR) && ./test/linux-headers.sh
 	cd $(CURDIR) && ./test/njvm-v2-codegen.sh

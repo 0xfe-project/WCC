@@ -1,0 +1,52 @@
+((long)-1)/(unsigned)100	42949672
+((unsigned long)-100)%9	3
+((unsigned long)-100)/2	2147483598
+(long)2e15	-2147483648
+({ _Alignas(long) char x, y; &y-&x; })	4
+({ char (*x)[3]; sizeof(x); })	4
+({ char *x[3]; sizeof(x); })	12
+({ char n=10; int (*x)[n][n+2]; sizeof(x); })	4
+({ int *x; sizeof(x); })	4
+({ int long x; sizeof(x); })	4
+({ int x; typeof(&x) y; sizeof(y); })	4
+({ long int x; sizeof(x); })	4
+({ long x; sizeof(x); })	4
+({ struct foo *bar; sizeof(bar); })	4
+({ struct {char a; long b;} x; sizeof(x); })	8
+_Alignof(long)	4
+_Alignof(struct {char a; long b;}[2])	4
+sizeof((long)-10 * 5)	4
+sizeof((long)-10 + 5)	4
+sizeof((long)-10 - 5)	4
+sizeof((long)-10 / 5)	4
+sizeof((long)1)	4
+sizeof(-10 * (long)5)	4
+sizeof(-10 + (long)5)	4
+sizeof(-10 - (long)5)	4
+sizeof(-10 / (long)5)	4
+sizeof(0?(long)1:(long)2)	4
+sizeof(0L)	4
+sizeof(0LU)	4
+sizeof(0UL)	4
+sizeof(0b0L)	4
+sizeof(0l)	4
+sizeof(0x0L)	4
+sizeof(1?(long)2:(char)3)	4
+sizeof(2.0L)	8
+sizeof(5.l)	8
+sizeof(char *)	4
+sizeof(int *)	4
+sizeof(int **)	4
+sizeof(int(*)[10])	4
+sizeof(int(*)[4])	4
+sizeof(int(*)[][10])	4
+sizeof(int*[4])	16
+sizeof(long *)	4
+sizeof(long double)	8
+sizeof(long int)	4
+sizeof(long)	4
+sizeof(signed long int)	4
+sizeof(signed long)	4
+sizeof(struct {long x:1; })	4
+sizeof(unsigned long int)	4
+sizeof(unsigned long)	4

@@ -1,31 +1,12 @@
 #!/bin/bash
-# How much of njvm-cc-libc (the trimmed wasi-libc) can njvm-cc get through?
-#
-#   test/libc-parse.sh            count, then one line per file that fails
-#   test/libc-parse.sh -v         every file, pass or fail
-#
-# Preprocesses and parses each .c with the include paths wasi-libc's own build
-# uses, and reports the first error of each file. chibicc stops at the first
-# error, so each line is one cause, not the only one.
 
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-libc="$root/njvm-cc-libc"
-cc="$root/njvm-cc/wcc"
-work=${TMPDIR:-/tmp}/njvm-cc-libc-parse
-mkdir -p "$work" || exit 1
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-make -C "$root/njvm-cc" >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
-
-# No include paths and no definitions here: wcc knows the libc it targets, which
-# sits beside it, and it knows the target has no mmap. What is left on the
-# command line is the file.
-
-# Files this frontend will not take, each with the reason it will not. They are
-# listed on every run and counted apart from the pass rate: a file that cannot be
-# compiled must never quietly leave the denominator.
 skip_reason() {
   case "$1" in
     src/__init_tls.c)
@@ -52,17 +33,13 @@ for src in $(cd "$libc" && find . -name '*.c' | sort); do
   fi
   total=$((total + 1))
   log="$work/${name//\//_}.log"
-  if $cc --dump-ast "$libc/$src" > /dev/null 2> "$log"; then
+  if "$wcc" --dump-ast "$libc/$src" > /dev/null 2> "$log"; then
     pass=$((pass + 1))
     [ $verbose -eq 1 ] && echo "[ok]   $name"
   else
-    # chibicc prints the source line, then a caret, then the message on the
-    # caret's line; a #error has no caret and prints "file:line: error: ...".
     first=$(grep -m1 -e '^ *\^ ' "$log" | sed 's/^ *\^ //')
     [ -z "$first" ] && first=$(grep -m1 -e ' error: ' "$log" | sed 's/^[^:]*:[0-9]*: *//')
     [ -z "$first" ] && first=$(head -1 "$log")
-    # Where it happened: the "file:line:" line chibicc prints above the source.
-    # chibicc prints "file:line: <source line>" right above the caret.
     where=$(grep -m1 -B1 -e '^ *\^ ' "$log" | head -1 | sed -E 's/^([^:]*:[0-9]*):.*/\1/')
     where=$name"  ("$where")"
     echo "[fail] $where: $first" >> "$work/fails"
@@ -76,3 +53,4 @@ if [ $verbose -eq 0 ]; then
   echo
   cat "$work/fails"
 fi
+[ $pass -eq $total ]

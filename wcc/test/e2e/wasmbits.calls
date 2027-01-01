@@ -1,9 +1,5 @@
 pages_positive
 grow_one
-grow_zero
-wait32_mismatch
-wait32_timeout
-wait64_mismatch
-wait64_timeout
-notify_none
-page_writable
+grow_zero_keeps_size
+notify_without_waiters
+last_byte_of_first_page_writable

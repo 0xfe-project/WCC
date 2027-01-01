@@ -1,17 +1,10 @@
 #!/bin/bash
-# Target data model parameterization tests: ILP32 (--target=wasm) vs
-# LP64 (--target=njvm, --target=native, linux-x86_64, linux-arm64, darwin-arm64, ios-arm64).
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-cc="$root/wcc/wcc"
-runner="$root/target/debug/njvm-cli"
-work=${TMPDIR:-/tmp}/njvm-cc-target-layout
-rm -rf "$work"
-mkdir -p "$work" || exit 1
-
-make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 pass=0
 fail=0
@@ -170,7 +163,7 @@ EOF
 
 run_static() {
   local label="$1"; shift
-  if "$cc" --dump-ast "$@" "$work/layout.c" > /dev/null 2>"$work/err.log"; then
+  if "$wcc" --dump-ast "$@" "$work/layout.c" > /dev/null 2>"$work/err.log"; then
     ok "$label"
   else
     bad "$label"
@@ -196,29 +189,29 @@ cat > "$work/prefix.c" <<'EOF'
 #define S(x) S2(x)
 const char *p = S(__USER_LABEL_PREFIX__);
 EOF
-if "$cc" -E --target=linux-x86_64 "$work/prefix.c" | grep -q '""'; then
+if "$wcc" -E --target=linux-x86_64 "$work/prefix.c" | grep -q '""'; then
   ok "linux-x86_64 __USER_LABEL_PREFIX__ is empty"
 else
   bad "linux-x86_64 __USER_LABEL_PREFIX__"
 fi
-if "$cc" -E --target=darwin-arm64 "$work/prefix.c" | grep -q '"_"'; then
+if "$wcc" -E --target=darwin-arm64 "$work/prefix.c" | grep -q '"_"'; then
   ok "darwin-arm64 __USER_LABEL_PREFIX__ is _"
 else
   bad "darwin-arm64 __USER_LABEL_PREFIX__"
 fi
 
-if "$cc" --target=bogus -E "$work/prefix.c" >/dev/null 2>&1; then
+if "$wcc" --target=bogus -E "$work/prefix.c" >/dev/null 2>&1; then
   bad "--target=bogus should fail"
 else
   ok "--target=bogus rejected"
 fi
 
-if [ -x "$runner" ]; then
-  if "$cc" --target=wasm -DEXPECT_ILP32 -o "$work/layout.nir" "$work/layout.c" 2>"$work/err.log"; then
+if have_njvm_runner; then
+  if "$wcc" --target=wasm -DEXPECT_ILP32 -o "$work/layout.nir" "$work/layout.c" 2>"$work/err.log"; then
     echo "check_runtime" > "$work/layout.calls"
-    out=$("$runner" run "$work/layout.nir" --batch "$work/layout.calls" 2>"$work/err.log")
+    out=$(njvm_run "$work/layout.nir" --batch "$work/layout.calls" 2>"$work/err.log")
     if [ "$out" = "check_runtime -> 0" ]; then
-      ok "--target=wasm runtime execution via njvm-cli"
+      ok "--target=wasm runtime execution"
     else
       bad "--target=wasm runtime execution: got '$out'"
     fi
@@ -226,6 +219,8 @@ if [ -x "$runner" ]; then
     bad "--target=wasm compile failed"
     head -5 "$work/err.log" | sed 's/^/  /'
   fi
+else
+  echo "[NOT RUN] --target=wasm runtime execution: needs node and NJVM=<njvm binary>"
 fi
 
 echo ""

@@ -1,0 +1,5 @@
+wait32_mismatch -> 1
+wait32_timeout -> 2
+wait64_mismatch -> 1
+wait64_timeout -> 2
+notify_without_waiters -> 0
