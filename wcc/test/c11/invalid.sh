@@ -31,6 +31,15 @@ int x = TEXT;"
 reject "unclosed string literal" 'char *s = "abc;'
 reject "empty char literal" "int x = '';"
 
+reject "unclosed attribute" "int x __attribute__((unused"
+reject "unclosed attribute" "int x __attribute__((unused,"
+reject "expected ')'" "int f(void) { int x __attribute__((aligned(4"
+reject "macro name" "#ifdef"
+reject "macro name" "#ifndef
+#endif"
+reject "expected a filename" "#define HEADER HEADER
+#include HEADER"
+
 reject "array size" "typedef char assertion[(1 == 2) ? 1 : -1];"
 reject "array size" "extern char check[1 - 2 * (sizeof(int) != 8)];"
 reject "variable length array" "int n; int a[n];"
@@ -48,6 +57,7 @@ reject "incomplete type" "struct Unknown x;"
 reject "incomplete type" "struct Unknown x = {1};"
 reject "incomplete type" "struct S { struct Unknown x; int y; };"
 reject "incomplete type" "struct S { int a[]; int y; };"
+reject "incomplete type" "int f(void) { int a[2][] = {{1}, {2}}; return a[0][0]; }"
 reject "incomplete type" "struct Unknown *p; int f(void) { return p->a; }"
 
 reject "duplicate case" "int f(int x) { switch (x) { case 1: case 2: case 1: return 1; } return 0; }"

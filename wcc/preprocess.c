@@ -137,6 +137,13 @@ static bool is_hash(Token *tok) {
   return tok->at_bol && equal(tok, "#");
 }
 
+static Token *macro_name(Token *directive) {
+  Token *name = directive->next;
+  if (name->kind != TK_IDENT || name->at_bol)
+    error_tok(directive, "macro name must be an identifier");
+  return name;
+}
+
 // Some preprocessor directives such as #include allow extraneous
 // tokens before newline. This function skips such tokens.
 static Token *skip_line(Token *tok) {
@@ -940,6 +947,8 @@ static char *read_include_filename(Token **rest, Token *tok, bool *is_dquote) {
   // a single string token or a sequence of "<" ... ">".
   if (tok->kind == TK_IDENT) {
     Token *tok2 = preprocess2(copy_line(rest, tok));
+    if (tok2->kind == TK_IDENT)
+      error_tok(tok, "expected a filename");
     return read_include_filename(&tok2, tok2, is_dquote);
   }
 
@@ -1127,9 +1136,7 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "undef")) {
-      tok = tok->next;
-      if (tok->kind != TK_IDENT)
-        error_tok(tok, "macro name must be an identifier");
+      tok = macro_name(tok);
       undef_macro(strndup(tok->loc, tok->len));
       tok = skip_line(tok->next);
       continue;
@@ -1144,7 +1151,7 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "ifdef")) {
-      bool defined = find_macro(tok->next);
+      bool defined = find_macro(macro_name(tok));
       push_cond_incl(tok, defined);
       tok = skip_line(tok->next->next);
       if (!defined)
@@ -1153,7 +1160,7 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "ifndef")) {
-      bool defined = find_macro(tok->next);
+      bool defined = find_macro(macro_name(tok));
       push_cond_incl(tok, !defined);
       tok = skip_line(tok->next->next);
       if (defined)

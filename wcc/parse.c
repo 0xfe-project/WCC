@@ -802,6 +802,13 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   return ty;
 }
 
+static Type *element_type(Token **rest, Token *tok, Type *ty) {
+  ty = type_suffix(rest, tok, ty);
+  if (ty->size < 0)
+    error_tok(tok, "array element has incomplete type");
+  return ty;
+}
+
 // array-dimensions = ("static" | type-qualifier)* ("*" | const-expr)? "]" type-suffix
 static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
   while (equal(tok, "static") || equal(tok, "restrict") || equal(tok, "__restrict") ||
@@ -811,13 +818,13 @@ static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
     tok = tok->next;
 
   if (equal(tok, "]")) {
-    ty = type_suffix(rest, tok->next, ty);
+    ty = element_type(rest, tok->next, ty);
     return array_of(ty, -1);
   }
 
   Node *expr = conditional(&tok, tok);
   tok = skip(tok, "]");
-  ty = type_suffix(rest, tok, ty);
+  ty = element_type(rest, tok, ty);
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
     return vla_of(ty, expr);
@@ -2583,14 +2590,25 @@ static int64_t eval_shift(Node *node) {
   return node->ty->is_unsigned ? (int64_t)((uint64_t)lhs >> count) : lhs >> count;
 }
 
+static int64_t saturate_to_int64(double val) {
+  if (val >= 9223372036854775808.0)
+    return INT64_MAX;
+  return val >= -9223372036854775808.0 ? (int64_t)val : val < 0 ? INT64_MIN : 0;
+}
+
+static uint64_t saturate_to_uint64(double val) {
+  if (val >= 18446744073709551616.0)
+    return UINT64_MAX;
+  return val >= 9223372036854775808.0 ? (uint64_t)val : (uint64_t)saturate_to_int64(val);
+}
+
 static int64_t eval_cast(Node *node, char ***label) {
   if (is_flonum(node->lhs->ty)) {
     double val = eval_double(node->lhs);
     if (node->ty->kind == TY_BOOL)
       return val != 0;
-    if (node->ty->is_unsigned && node->ty->size == 8 && val >= 9223372036854775808.0)
-      return (int64_t)(uint64_t)val;
-    return wrap_to_type((uint64_t)(int64_t)val, node->ty);
+    bool is_wide_unsigned = node->ty->is_unsigned && node->ty->size == 8;
+    return wrap_to_type(is_wide_unsigned ? saturate_to_uint64(val) : (uint64_t)saturate_to_int64(val), node->ty);
   }
   if (node->ty->kind == TY_BOOL)
     return eval_truth(node->lhs);
@@ -3481,6 +3499,8 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       // __attribute__((__nothrow__, __leaf__)) and __attribute__((__nothrow__ __leaf__)),
       // and wasi-libc's headers use both.
       consume(&tok, tok, ",");
+      if (tok->kind == TK_EOF)
+        error_tok(tok, "unclosed attribute");
 
       if (attr_is(tok, "packed")) {
         if (!ty)
@@ -5452,28 +5472,8 @@ static bool is_function(Token *tok, Type *basety) {
   if (equal(tok, ";"))
     return false;
 
-  // The declarator is parsed with the declaration's own base type, because a
-  // base type can already be a function type: musl's weak_alias expands to
-  // `extern __typeof(f) g __attribute__((__alias__("f")))`, and a declarator on a
-  // function base type is a function declaration even with no `(` after the name.
   Type dummy = {};
-  Type *ty = declarator(&tok, tok, basety ? basety : &dummy);
-  // What follows the declarator decides whether there is a body, so a trailing
-  // attribute list has to be stepped over: musl writes
-  //   extern __typeof(x) y __attribute__((__alias__("x")));
-  // and reading the attribute as the start of the body reported "expected '{'".
-  while (equal(tok, "__attribute__")) {
-    int depth = 0;
-    for (; tok; tok = tok->next) {
-      if (equal(tok, "("))
-        depth++;
-      else if (equal(tok, ")") && --depth == 0) {
-        tok = tok->next;
-        break;
-      }
-    }
-  }
-  return ty->kind == TY_FUNC;
+  return declarator(&tok, tok, basety ? basety : &dummy)->kind == TY_FUNC;
 }
 
 static void scan_globals(void) {
