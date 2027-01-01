@@ -61,6 +61,8 @@
 #define NIR_DATA_SYM_WEAK      (1u << 2)
 #define NIR_DATA_SYM_IS_LOCAL  (1u << 3)
 
+#define NIR_EXTERN_FUNC_NORETURN (1u << 0)
+
 // Expr opcodes (0x0001..0x00FF)
 #define NIR_EXPR_CONST              0x0001u
 #define NIR_EXPR_BINARY             0x0002u

@@ -197,6 +197,38 @@ if [ -x "$cli" ]; then
   fi
 fi
 
+# 5. _Noreturn and __attribute__((noreturn)) emit ExternFunc noreturn flag and Op::Unreachable.
+cat > "$work/noreturn_ir.c" <<'EOF'
+__attribute__((noreturn)) extern void ext_die_attr(int code);
+_Noreturn extern void ext_die_c11(int code);
+extern void ext_normal(int code);
+
+int test_nr(int x) {
+  if (x == 1) {
+    ext_die_attr(1);
+    return 10;
+  }
+  if (x == 2) {
+    ext_die_c11(2);
+    return 20;
+  }
+  ext_normal(x);
+  return 0;
+}
+EOF
+
+if "$cc" --target=linux-x86_64 "$work/noreturn_ir.c" -o "$work/noreturn_ir.nir" 2>"$work/err.log" && "$dump" "$work/noreturn_ir.nir" > "$work/noreturn_ir.txt" 2>"$work/ver.log"; then
+  if grep -q 'extern_func .* "ext_die_attr": sig .* noreturn' "$work/noreturn_ir.txt" && grep -q 'extern_func .* "ext_die_c11": sig .* noreturn' "$work/noreturn_ir.txt" && grep -q 'extern_func .* "ext_normal": sig [0-9]*$' "$work/noreturn_ir.txt" && [ "$(grep -c '^  unreachable$' "$work/noreturn_ir.txt")" -ge 2 ]; then
+    ok "noreturn_ir.c (_Noreturn + __attribute__((noreturn)) emit extern_func noreturn and unreachable)"
+  else
+    bad "noreturn_ir.c missing expected noreturn flag or unreachable ops"
+    cat "$work/noreturn_ir.txt" | sed 's/^/  /'
+  fi
+else
+  bad "noreturn_ir.c compile or verify failed"
+  cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
+fi
+
 echo ""
 echo "njvm-v2-codegen: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

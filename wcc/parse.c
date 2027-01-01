@@ -52,6 +52,7 @@ typedef struct {
   bool is_used;
   bool is_weak;
   bool is_noinline;
+  bool is_noreturn;
   bool is_musttail;
   bool is_statement;
   bool is_gpu_kernel;
@@ -287,6 +288,22 @@ static Node *new_ulong(long val, Token *tok) {
   return node;
 }
 
+static Node *new_ptr_scale(int64_t val, Token *tok) {
+  Node *node = new_num(val, tok);
+  if (target.ptr_size == 8)
+    node->ty = target.long_size == 8 ? ty_long : ty_llong;
+  return node;
+}
+
+static Node *widen_ptr_index(Node *rhs) {
+  if (target.ptr_size != 8 || rhs->ty->size >= 8)
+    return rhs;
+  Type *wide_s = target.long_size == 8 ? ty_long : ty_llong;
+  Type *wide_u = target.long_size == 8 ? ty_ulong : ty_ullong;
+  bool is_u = rhs->ty->size >= 4 && rhs->ty->is_unsigned;
+  return new_cast(rhs, is_u ? wide_u : wide_s);
+}
+
 static Node *new_var_node(Obj *var, Token *tok) {
   Node *node = new_node(ND_VAR, tok);
   node->var = var;
@@ -501,10 +518,16 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     }
 
     // These keywords are recognized but ignored.
+    if (consume(&tok, tok, "_Noreturn")) {
+      if (attr)
+        attr->is_noreturn = true;
+      continue;
+    }
+
     if (consume(&tok, tok, "const") || consume(&tok, tok, "volatile") ||
         consume(&tok, tok, "auto") || consume(&tok, tok, "register") ||
         consume(&tok, tok, "restrict") || consume(&tok, tok, "__restrict") ||
-        consume(&tok, tok, "__restrict__") || consume(&tok, tok, "_Noreturn"))
+        consume(&tok, tok, "__restrict__"))
       continue;
 
     if (equal(tok, "_Atomic")) {
@@ -922,11 +945,17 @@ static Node *compute_vla_size(Type *ty, Token *tok) {
   if (ty->base->kind == TY_VLA)
     base_sz = new_var_node(ty->base->vla_size, tok);
   else
-    base_sz = new_num(ty->base->size, tok);
+    base_sz = new_ptr_scale(ty->base->size, tok);
 
-  ty->vla_size = new_lvar("", ty_ulong);
+  Type *size_ty = target.ptr_size == 8 ? (target.long_size == 8 ? ty_ulong : ty_ullong) : ty_ulong;
+  ty->vla_size = new_lvar("", size_ty);
+  Node *vla_len = ty->vla_len;
+  if (target.ptr_size == 8) {
+    add_type(vla_len);
+    vla_len = widen_ptr_index(vla_len);
+  }
   Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla_size, tok),
-                          new_binary(ND_MUL, ty->vla_len, base_sz, tok),
+                          new_binary(ND_MUL, vla_len, base_sz, tok),
                           tok);
   return new_binary(ND_COMMA, node, expr, tok);
 }
@@ -2842,18 +2871,19 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
     rhs = tmp;
   }
 
+  rhs = widen_ptr_index(rhs);
+
   if (lhs->ty->base->kind == TY_VLA) {
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     return new_binary(ND_ADD, lhs, rhs, tok);
   }
 
   // ptr + num
-  // The scale stays an `int`, not a `long`: it is multiplied by the index, and
-  // an index that is already 32 bits has no business widening to 64 first --
-  // the elements of an array are addressed inside a 32-bit linear memory. When
-  // the index is wider the usual arithmetic conversions widen the product
-  // anyway, so nothing that needs 64 bits loses it.
-  rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
+  // On 32-bit targets (wasm32), keep the 32-bit stride so 32-bit indices do not
+  // pay for 64-bit widening inside a 32-bit linear memory. On 64-bit targets,
+  // widen `rhs` by signedness and scale in 64 bits so offsets past 2 GiB do not
+  // truncate in 32-bit multiplication.
+  rhs = new_binary(ND_MUL, rhs, new_ptr_scale(lhs->ty->base->size, tok), tok);
   return new_binary(ND_ADD, lhs, rhs, tok);
 }
 
@@ -2865,7 +2895,8 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_SUB, lhs, rhs, tok);
 
-  if (lhs->ty->base->kind == TY_VLA) {
+  if (lhs->ty->base && lhs->ty->base->kind == TY_VLA && is_integer(rhs->ty)) {
+    rhs = widen_ptr_index(rhs);
     rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
     add_type(rhs);
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
@@ -2874,7 +2905,8 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   }
 
   if (lhs->ty->base && is_integer(rhs->ty)) {
-    rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
+    rhs = widen_ptr_index(rhs);
+    rhs = new_binary(ND_MUL, rhs, new_ptr_scale(lhs->ty->base->size, tok), tok);
     add_type(rhs);
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = lhs->ty;
@@ -2883,8 +2915,8 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
 
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
-    node->ty = ty_long;
-    return new_binary(ND_DIV, node, new_num(lhs->ty->base->size, tok), tok);
+    node->ty = target.ptr_size == 8 ? (target.long_size == 8 ? ty_long : ty_llong) : ty_long;
+    return new_binary(ND_DIV, node, new_ptr_scale(lhs->ty->base->size, tok), tok);
   }
 
   error_tok(tok, "invalid operands");
@@ -3087,7 +3119,7 @@ static bool attr_among(Token *tok, char **names, int count) {
 static char *annotation_attrs[] = {
   "always_inline", "artificial", "assume_aligned", "alloc_align", "alloc_size", "cold",
   "const", "deprecated", "fallthrough", "flatten", "format", "format_arg", "hot", "leaf",
-  "malloc", "may_alias", "maybe_unused", "nodebug", "nonnull", "nonstring", "noreturn",
+  "malloc", "may_alias", "maybe_unused", "nodebug", "nonnull", "nonstring",
   "nothrow", "pure", "returns_nonnull", "returns_twice", "sentinel", "tls_model", "unused",
   "visibility", "warn_unused_result",
 };
@@ -3251,6 +3283,19 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       if (attr_is(tok, "noinline")) {
         if (attr)
           attr->is_noinline = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (attr_is(tok, "noreturn") || equal(tok, "_Noreturn")) {
+        if (attr)
+          attr->is_noreturn = true;
+        if (ty) {
+          if (ty->kind == TY_FUNC)
+            ty->is_noreturn = true;
+          else if (ty->kind == TY_PTR && ty->base && ty->base->kind == TY_FUNC)
+            ty->base->is_noreturn = true;
+        }
         tok = tok->next;
         continue;
       }
@@ -4624,6 +4669,11 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     record_weak_symbol(name_str);
   if (attr->is_noinline)
     fn->is_noinline = true;
+  if (attr->is_noreturn || (ty && ty->is_noreturn)) {
+    fn->is_noreturn = true;
+    if (fn->ty && fn->ty->kind == TY_FUNC)
+      fn->ty->is_noreturn = true;
+  }
   if (!attr->is_inline || attr->is_extern)
     fn->is_externally_defined = true;
 

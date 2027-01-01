@@ -135,6 +135,7 @@ fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
         m.extern_funcs.push(ExternFunc {
             name: "_Exit".into(),
             sig: exit_sig,
+            noreturn: true,
         });
         let trap_func_idx = m.functions.len() as u32;
         m.functions.push(Function {
@@ -216,6 +217,7 @@ fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
             m.extern_funcs.push(ExternFunc {
                 name: name.into(),
                 sig,
+                noreturn: false,
             });
             *op = Op::CallC {
                 func_idx,

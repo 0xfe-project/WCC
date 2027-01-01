@@ -210,6 +210,7 @@ typedef struct {
 typedef struct {
   const char *name;
   uint32_t sig;
+  bool is_noreturn;
 } ExternFuncEnt;
 
 typedef struct {
@@ -938,10 +939,13 @@ static uint32_t intern_call_c_sig(const AbiTypeVal *params, int nparams, AbiType
   return (uint32_t)ncall_c_sigs++;
 }
 
-static uint32_t intern_extern_func(const char *name, Type *fnty) {
+static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noreturn) {
   for (int i = 0; i < nextern_funcs; i++)
-    if (!strcmp(extern_funcs[i].name, name))
+    if (!strcmp(extern_funcs[i].name, name)) {
+      if (is_noreturn)
+        extern_funcs[i].is_noreturn = true;
       return (uint32_t)i;
+    }
   int np = 0;
   for (Type *p = fnty ? fnty->params : NULL; p; p = p->next)
     np++;
@@ -964,6 +968,7 @@ static uint32_t intern_extern_func(const char *name, Type *fnty) {
   }
   extern_funcs[nextern_funcs].name = name;
   extern_funcs[nextern_funcs].sig = sig;
+  extern_funcs[nextern_funcs].is_noreturn = is_noreturn;
   return (uint32_t)nextern_funcs++;
 }
 
@@ -2389,7 +2394,8 @@ static E *gen_alloca(Node *node) {
 
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
-  uint32_t ef_idx = intern_extern_func(fn->name, fnty);
+  bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
+  uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
   uint32_t base_sig = extern_funcs[ef_idx].sig;
 
   Obj *rb = is_aggregate(node->ty) ? node->ret_buffer : NULL;
@@ -2465,6 +2471,8 @@ static E *gen_call_c(Node *node, Obj *fn) {
     E *raw = e_local((uint32_t)t, local_ty[t]);
     result = is_aggregate(node->ty) ? raw : to_narrow(raw, node->ty);
   }
+  if (!node->is_tail_call && is_noreturn)
+    OP(nj_op_unreachable(out));
 
   for (int j = 0; j < i; j++)
     e_free(args[j]);
@@ -2548,6 +2556,13 @@ static E *gen_call_c_indirect(Node *node) {
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, NULL, t));
     E *raw = e_local((uint32_t)t, local_ty[t]);
     result = is_aggregate(node->ty) ? raw : to_narrow(raw, node->ty);
+  }
+  {
+    bool is_nr = (fnty && fnty->is_noreturn) ||
+                 (callee->kind == ND_VAR && callee->var->is_function &&
+                  (callee->var->is_noreturn || definition_of(callee->var)->is_noreturn));
+    if (!node->is_tail_call && is_nr)
+      OP(nj_op_unreachable(out));
   }
 
   for (int j = 0; j < i; j++)
@@ -2707,6 +2722,10 @@ static E *gen_call(Node *node) {
     E *raw = e_local(t, local_ty[t]);
     result = is_aggregate(node->ty) ? raw : to_narrow(raw, node->ty);
   }
+  if (!node->is_tail_call &&
+      ((fnty && fnty->is_noreturn) ||
+       (direct && (callee->var->is_noreturn || definition_of(callee->var)->is_noreturn))))
+    OP(nj_op_unreachable(out));
   for (size_t j = 0; j < narg; j++)
     e_free(args[j]);
   free(args);
@@ -4366,6 +4385,7 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   for (int i = 0; i < nextern_funcs; i++) {
     nir_push(&sec_abi, nir_strtab_intern(&strtab, extern_funcs[i].name));
     nir_push(&sec_abi, extern_funcs[i].sig);
+    nir_push(&sec_abi, extern_funcs[i].is_noreturn ? NIR_EXTERN_FUNC_NORETURN : 0u);
   }
   nir_push(&sec_abi, (uint32_t)nextern_globals);
   for (int i = 0; i < nextern_globals; i++) {
