@@ -27,7 +27,7 @@ typedef enum {
 #define kill_dependency(x) (x)
 #define atomic_thread_fence(order) __c11_atomic_thread_fence(order)
 #define atomic_signal_fence(order) __c11_atomic_signal_fence(order)
-#define atomic_is_lock_free(object) __c11_atomic_is_lock_free(sizeof(*(object)))
+#define atomic_is_lock_free(object) __atomic_is_lock_free(sizeof(*(object)), (object))
 
 #define atomic_load_explicit(object, order) __c11_atomic_load((object), (order))
 #define atomic_store_explicit(object, value, order) \

@@ -438,6 +438,7 @@ struct Node {
 
   Obj *atomic_addr;
   Node *atomic_expr;
+  Obj *atomic_storage;
 
   Obj *var;
 
@@ -482,6 +483,13 @@ typedef enum {
   TY_LLONG,
   TY_INT128,
 } TypeKind;
+
+typedef enum {
+  ATOMIC_UNSUPPORTED,
+  ATOMIC_WORD,
+  ATOMIC_PAIR,
+  ATOMIC_LIBRARY,
+} AtomicAccess;
 
 struct Type {
   TypeKind kind;
@@ -576,6 +584,9 @@ bool is_numeric(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
 void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
+Type *atomic_type(Type *ty);
+Type *without_atomic(Type *ty);
+AtomicAccess atomic_access(Type *object);
 void complete_copies(Type *ty);
 Type *qualify(Type *ty, bool is_const, bool is_volatile);
 Type *pointer_to(Type *base);

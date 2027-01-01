@@ -91,6 +91,10 @@ reject "compile-time constant" "int x; char a[2]; int f(int y) { switch (y) { ca
 reject "compile-time constant" "int f(void) { int a[2]; static int *p = a; return *p; }"
 reject "compile-time constant" "int f(void) { static const int t[] = {&&a - &&b}; a: b: return t[0]; }"
 
+target=wasm32-wasi
+reject "an atomic object" "_Atomic __int128 x; int main(void) { x = 3; return (int)x; }"
+reject "an atomic object" "_Atomic struct { long long a, b; } x, y; int main(void) { __c11_atomic_store(&x, y, 5); return 0; }"
+
 target=linux-x86_64
 long_double="long double passed between wcc and other C code"
 reject "$long_double" "int printf(const char *, ...); void f(long double x) { printf(\"%Lg\", x); }"

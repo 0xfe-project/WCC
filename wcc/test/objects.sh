@@ -62,7 +62,7 @@ if [ "$(uname)" = Linux ]; then
   libraries+=(-latomic)
   "$host_cc" -dM -E -x c /dev/null | grep -q __clang__ && shapes=(-DHOST_LAYS_OUT_ODD_SIZES_ITS_OWN_WAY)
 fi
-for shared in "aligned_structs -DDEFINES_VARIADIC"; do
+for shared in "wide_atomics" "aligned_structs -DDEFINES_VARIADIC"; do
   read -r unit host_only <<<"$shared"
   source=test/objects/$unit.c
   ours=(-w ${shapes[@]+"${shapes[@]}"} -DSIDE=ours -DOTHER=theirs -DCHECKS_ALIGNMENT)

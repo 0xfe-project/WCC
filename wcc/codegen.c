@@ -2321,26 +2321,6 @@ static const char *atomic_word_ty(int width) {
   return width == 8 ? "I64" : "I32";
 }
 
-// The IR's narrow atomics read and compare zero-extended words, so an object of
-// any C type crosses an atomic as its bits, zero-extended, and is given its
-// signedness back afterwards.
-static E *atomic_word(E *v, Type *ty) {
-  const char *word = atomic_word_ty(ty->size);
-  if (is_flonum(ty))
-    return e_bitcast(v->ty, word, v);
-  v = as_type(v, word);
-  if (ty->size > 2)
-    return v;
-  const char *narrow = ty->size == 1 ? "U8" : "U16";
-  return e_convert(narrow, word, e_convert(word, narrow, v));
-}
-
-static E *atomic_value(E *word, Type *ty) {
-  if (is_flonum(ty))
-    return e_bitcast(word->ty, ir_ty(ty), word);
-  return to_narrow(word, ty);
-}
-
 static const char *atomic_word_mem(int width) {
   switch (width) {
   case 1: return "U8";
@@ -2356,35 +2336,194 @@ static E *load_atomic_word(E *addr, int width) {
   return as_type(e_load(mem, addr, 0, 0), word);
 }
 
-static int atomic_object_width(Token *tok, Type *ty) {
-  if (is_aggregate(ty) || (ty->size != 1 && ty->size != 2 && ty->size != 4 && ty->size != 8))
+static E *atomic_slot(Node *node, Type *object, int index) {
+  return to_temp(frame_addr(node->atomic_storage->offset + index * object->size));
+}
+
+static E *hold_atomic_operand(Node *node, Type *object, E *val, int index) {
+  Type *value = without_atomic(object);
+  E *slot = atomic_slot(node, object, index);
+  if (value->size < object->size)
+    OP(nj_op_memoryfill(out, slot, e_i32(0), e_i32(object->size)));
+  if (is_aggregate(object))
+    OP(nj_op_memorycopy(out, slot, as_type(val, PTR_TY), e_i32(value->size)));
+  else
+    OP(nj_op_store(out, mem_ty(object), slot, store_value(val, mem_ty(object)), 0, 0));
+  return slot;
+}
+
+static E *held_atomic_value(Node *node, Type *object, E *slot) {
+  return is_aggregate(object) ? slot : gen_load(node, without_atomic(object), slot);
+}
+
+static E *atomic_word(Node *node, E *v, Type *ty) {
+  const char *word = atomic_word_ty(ty->size);
+  if (is_aggregate(ty))
+    return load_atomic_word(hold_atomic_operand(node, ty, v, 0), ty->size);
+  if (is_flonum(ty))
+    return e_bitcast(v->ty, word, v);
+  v = as_type(v, word);
+  if (ty->size > 2)
+    return v;
+  const char *narrow = ty->size == 1 ? "U8" : "U16";
+  return e_convert(narrow, word, e_convert(word, narrow, v));
+}
+
+static E *atomic_value(Node *node, E *word, Type *ty) {
+  if (is_aggregate(ty)) {
+    const char *mem = atomic_word_mem(ty->size);
+    E *slot = atomic_slot(node, ty, 1);
+    OP(nj_op_store(out, mem, slot, store_value(word, mem), 0, 0));
+    return slot;
+  }
+  if (is_flonum(ty))
+    return e_bitcast(word->ty, ir_ty(ty), word);
+  return to_narrow(word, ty);
+}
+
+static AtomicAccess require_atomic_access(Token *tok, Type *object) {
+  AtomicAccess access = atomic_access(object);
+  if (access == ATOMIC_UNSUPPORTED)
     unsupported(tok, "an atomic object that is not a 1-, 2-, 4- or 8-byte scalar");
-  return ty->size;
+  return access;
 }
 
-static E *gen_atomic_load(Token *tok, Type *ty, E *addr) {
-  int width = atomic_object_width(tok, ty);
-  int word = new_temp(atomic_word_ty(width));
-  OP(nj_op_atomic(out, "Load", (uint32_t)width, 0, addr, NULL, NULL, word));
-  return atomic_value(e_local((uint32_t)word, atomic_word_ty(width)), ty);
+#define SEQ_CST 5
+
+static E *call_atomic_library(const char *name, Type *answer, Type *object, E **addresses,
+                              int naddresses, int norders) {
+  Type *fnty = func_type(answer);
+  Type **param = &fnty->params;
+  E *args[6] = {as_type(e_i64(object->size), abi_type_ir_name(c_type_to_abi(ty_ulong)))};
+  int nargs = 1;
+  *param = copy_type(ty_ulong);
+  for (int i = 0; i < naddresses; i++) {
+    param = &(*param)->next;
+    *param = pointer_to(ty_void);
+    args[nargs++] = addresses[i];
+  }
+  for (int i = 0; i < norders; i++) {
+    param = &(*param)->next;
+    *param = copy_type(ty_int);
+    args[nargs++] = e_i32(SEQ_CST);
+  }
+  uint32_t callee = intern_extern_func(name, fnty, false);
+  int result = answer->kind == TY_VOID ? -1 : new_temp(abi_type_ir_name(c_type_to_abi(answer)));
+  OP(nj_op_callc(out, callee, -1, args, (size_t)nargs, NULL, result));
+  return result < 0 ? NULL : to_narrow(e_local((uint32_t)result, local_ty[result]), answer);
 }
 
-static void gen_atomic_store(Token *tok, Type *ty, E *addr, E *val) {
-  int width = atomic_object_width(tok, ty);
-  OP(nj_op_atomic(out, "Store", (uint32_t)width, 0, addr, atomic_word(val, ty), NULL, -1));
+static void copy_from_atomic(AtomicAccess access, Type *object, E *addr, E *slot) {
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Load", 16, 0, addr, slot, NULL, -1));
+  else
+    call_atomic_library("__atomic_load", ty_void, object, (E *[]){addr, slot}, 2, 1);
 }
 
-static E *gen_atomic_rmw(Token *tok, const char *op, Type *ty, E *addr, E *val, bool yields_new) {
-  int width = atomic_object_width(tok, ty);
+static E *exchange_if_equal(AtomicAccess access, Type *object, E *addr, E *expected, E *desired) {
+  int exchanged = new_temp("I32");
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Cmpxchg", 16, 0, addr, expected, desired, exchanged));
+  else
+    set_local((uint32_t)exchanged,
+              as_type(call_atomic_library("__atomic_compare_exchange", ty_bool, object,
+                                          (E *[]){addr, expected, desired}, 3, 2), "I32"));
+  return e_local((uint32_t)exchanged, "I32");
+}
+
+static E *gen_atomic_load(Node *node, Type *ty, E *addr) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access != ATOMIC_WORD) {
+    E *slot = atomic_slot(node, ty, 0);
+    copy_from_atomic(access, ty, to_temp(addr), slot);
+    return held_atomic_value(node, ty, slot);
+  }
+  int word = new_temp(atomic_word_ty(ty->size));
+  OP(nj_op_atomic(out, "Load", (uint32_t)ty->size, 0, addr, NULL, NULL, word));
+  return atomic_value(node, e_local((uint32_t)word, atomic_word_ty(ty->size)), ty);
+}
+
+static void gen_atomic_store(Node *node, Type *ty, E *addr, E *val) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access == ATOMIC_WORD) {
+    OP(nj_op_atomic(out, "Store", (uint32_t)ty->size, 0, addr, atomic_word(node, val, ty), NULL, -1));
+    return;
+  }
+  E *slot = hold_atomic_operand(node, ty, val, 0);
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Store", 16, 0, addr, slot, NULL, -1));
+  else
+    call_atomic_library("__atomic_store", ty_void, ty, (E *[]){addr, slot}, 2, 1);
+}
+
+static E *gen_atomic_exchange(Node *node, AtomicAccess access, Type *ty, E *addr, E *val) {
+  E *desired = hold_atomic_operand(node, ty, val, 0);
+  E *old = atomic_slot(node, ty, 1);
+  if (access == ATOMIC_PAIR) {
+    uint32_t retry = fresh_label(), done = fresh_label();
+    copy_from_atomic(access, ty, addr, old);
+    OP(nj_op_label(out, retry));
+    OP(nj_op_jmpif(out, exchange_if_equal(access, ty, addr, old, desired), done));
+    OP(nj_op_jmp(out, retry));
+    OP(nj_op_label(out, done));
+  } else {
+    call_atomic_library("__atomic_exchange", ty_void, ty, (E *[]){addr, desired, old}, 3, 1);
+  }
+  return held_atomic_value(node, ty, old);
+}
+
+static E *gen_atomic_rmw(Node *node, const char *op, Type *ty, E *addr, E *val, bool yields_new) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access != ATOMIC_WORD) {
+    if (strcmp(op, "Xchg"))
+      unsupported(node->tok, "an atomic read-modify-write of an object aligned below its size");
+    return gen_atomic_exchange(node, access, ty, addr, val);
+  }
+  int width = ty->size;
   const char *word = atomic_word_ty(width);
   int operand = new_temp(word);
-  set_local((uint32_t)operand, atomic_word(val, ty));
+  set_local((uint32_t)operand, atomic_word(node, val, ty));
   int old = new_temp(word);
   OP(nj_op_atomic(out, op, (uint32_t)width, 0, addr, e_local((uint32_t)operand, word), NULL, old));
   E *result = e_local((uint32_t)old, word);
   if (yields_new)
     result = e_binary(op, word, result, e_local((uint32_t)operand, word));
-  return atomic_value(result, ty);
+  return atomic_value(node, result, ty);
+}
+
+static E *gen_compare_exchange(Node *node, Type *ty, E *object, E *expected_ptr, E *desired) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  Type *value = without_atomic(ty);
+  E *exchanged, *seen;
+  if (access == ATOMIC_WORD) {
+    const char *word = atomic_word_ty(ty->size);
+    int wanted = new_temp(word);
+    set_local((uint32_t)wanted, atomic_word(node, desired, ty));
+    E *contents = is_aggregate(ty) ? expected_ptr : gen_load(node, value, expected_ptr);
+    int expected = new_temp(word);
+    set_local((uint32_t)expected, atomic_word(node, contents, ty));
+    int old = new_temp(word);
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)ty->size, 0, object,
+                    e_local((uint32_t)expected, word), e_local((uint32_t)wanted, word), old));
+    exchanged = to_temp(cmp_("Eq", word, e_local((uint32_t)old, word),
+                             e_local((uint32_t)expected, word)));
+    seen = e_local((uint32_t)old, word);
+  } else {
+    E *replacement = hold_atomic_operand(node, ty, desired, 0);
+    E *contents = is_aggregate(ty) ? expected_ptr : gen_load(node, value, expected_ptr);
+    seen = hold_atomic_operand(node, ty, contents, 1);
+    exchanged = exchange_if_equal(access, ty, object, seen, replacement);
+  }
+  uint32_t done = fresh_label();
+  OP(nj_op_jmpif(out, exchanged, done));
+  E *observed = access == ATOMIC_WORD ? atomic_value(node, seen, ty)
+                                      : held_atomic_value(node, ty, seen);
+  if (is_aggregate(ty))
+    OP(nj_op_memorycopy(out, expected_ptr, observed, e_i32(value->size)));
+  else
+    OP(nj_op_store(out, mem_ty(value), expected_ptr, store_value(observed, mem_ty(value)), 0, 0));
+  OP(nj_op_label(out, done));
+  return exchanged;
 }
 
 static E *swap_adjacent_groups(int x, const char *ty, uint64_t mask, int width) {
@@ -2479,6 +2618,7 @@ static uint32_t func_index(Obj *fn) {
 // there before: this frontend printed its own --dump-ast data bytes as 5b904f
 // instead of 4f for exactly that reason.
 static Type *vararg_promoted(Type *ty) {
+  ty = without_atomic(ty);
   if (ty->kind == TY_FLOAT)
     return ty_double;
   if (is_integer(ty) && ty->size < 4)
@@ -3324,58 +3464,44 @@ static E *gen_expr(Node *node) {
     return gen_bswap(gen_expr(node->lhs), node->lhs->ty->size);
 
   case ND_CAS: {
-    Type *ty = node->cas_addr->ty->base;
-    int w = atomic_object_width(node->tok, ty);
-    const char *word = atomic_word_ty(w);
-    const char *mem = atomic_word_mem(w);
-    int object = new_temp(PTR_TY);
-    set_local((uint32_t)object, as_type(gen_expr(node->cas_addr), PTR_TY));
-    int expected_ptr = new_temp(PTR_TY);
-    set_local((uint32_t)expected_ptr, as_type(gen_expr(node->cas_old), PTR_TY));
-    int desired = new_temp(word);
-    set_local((uint32_t)desired, atomic_word(gen_expr(node->cas_new), ty));
-    int expected = new_temp(word);
-    set_local((uint32_t)expected, load_atomic_word(e_local((uint32_t)expected_ptr, PTR_TY), w));
-    int old = new_temp(word);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
-                    e_local((uint32_t)expected, word), e_local((uint32_t)desired, word), old));
-    int ok = new_temp("I32");
-    set_local((uint32_t)ok, cmp_("Eq", word, e_local((uint32_t)old, word),
-                                 e_local((uint32_t)expected, word)));
-    uint32_t l_done = fresh_label();
-    OP(nj_op_jmpif(out, e_local((uint32_t)ok, "I32"), l_done));
-    OP(nj_op_store(out, mem, e_local((uint32_t)expected_ptr, PTR_TY),
-                   store_value(e_local((uint32_t)old, word), mem), 0, 0));
-    OP(nj_op_label(out, l_done));
-    return as_type(e_local((uint32_t)ok, "I32"), ir_ty(node->ty));
+    E *object = to_temp(as_type(gen_expr(node->cas_addr), PTR_TY));
+    E *expected = to_temp(as_type(gen_expr(node->cas_old), PTR_TY));
+    return as_type(gen_compare_exchange(node, node->cas_addr->ty->base, object, expected,
+                                        gen_expr(node->cas_new)), ir_ty(node->ty));
   }
 
   case ND_ATOMIC_CAS:
   case ND_ATOMIC_CAS_BOOL: {
     Type *ty = node->lhs->ty->base;
-    int w = atomic_object_width(node->tok, ty);
-    const char *word = atomic_word_ty(w);
-    int object = new_temp(PTR_TY);
-    set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
+    bool yields_old = node->kind == ND_ATOMIC_CAS;
+    AtomicAccess access = require_atomic_access(node->tok, ty);
+    E *object = to_temp(as_type(gen_expr(node->lhs), PTR_TY));
+    if (access != ATOMIC_WORD) {
+      E *seen = hold_atomic_operand(node, ty, gen_expr(node->rhs), 1);
+      E *desired = hold_atomic_operand(node, ty, gen_expr(node->cond), 0);
+      E *exchanged = exchange_if_equal(access, ty, object, seen, desired);
+      return yields_old ? held_atomic_value(node, ty, seen) : exchanged;
+    }
+    const char *word = atomic_word_ty(ty->size);
     int expected = new_temp(word);
-    set_local((uint32_t)expected, atomic_word(gen_expr(node->rhs), ty));
-    E *desired = atomic_word(gen_expr(node->cond), ty);
+    set_local((uint32_t)expected, atomic_word(node, gen_expr(node->rhs), ty));
+    E *desired = atomic_word(node, gen_expr(node->cond), ty);
     int old = new_temp(word);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)ty->size, 0, object,
                     e_local((uint32_t)expected, word), desired, old));
-    if (node->kind == ND_ATOMIC_CAS)
-      return atomic_value(e_local((uint32_t)old, word), ty);
+    if (yields_old)
+      return atomic_value(node, e_local((uint32_t)old, word), ty);
     return cmp_("Eq", word, e_local((uint32_t)old, word), e_local((uint32_t)expected, word));
   }
 
   case ND_ATOMIC_LOAD:
-    return gen_atomic_load(node->tok, node->ty, as_type(gen_expr(node->lhs), PTR_TY));
+    return gen_atomic_load(node, node->lhs->ty->base, as_type(gen_expr(node->lhs), PTR_TY));
 
   case ND_ATOMIC_STORE: {
     int object = new_temp(PTR_TY);
     set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
     E *val = gen_expr(node->rhs);
-    gen_atomic_store(node->tok, node->lhs->ty->base, e_local((uint32_t)object, PTR_TY), val);
+    gen_atomic_store(node, node->lhs->ty->base, e_local((uint32_t)object, PTR_TY), val);
     return e_i32(0);
   }
 
@@ -3385,7 +3511,7 @@ static E *gen_expr(Node *node) {
     set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
     E *val = gen_expr(node->rhs);
     const char *op = node->kind == ND_EXCH ? "Xchg" : node->atomic_op;
-    return gen_atomic_rmw(node->tok, op, node->lhs->ty->base,
+    return gen_atomic_rmw(node, op, node->lhs->ty->base,
                           e_local((uint32_t)object, PTR_TY), val, node->yields_new);
   }
 
@@ -3461,7 +3587,7 @@ static E *gen_expr(Node *node) {
       return e_local((uint32_t)node->var->promoted, local_ty[node->var->promoted]);
     E *addr = gen_addr(node);
     if (node->ty->is_atomic)
-      return gen_atomic_load(node->tok, node->ty, addr);
+      return gen_atomic_load(node, node->ty, addr);
     if (is_addr_value(node->ty))
       return addr; // an array, struct or function is its address
     if (node->kind == ND_MEMBER && node->member->is_bitfield)
@@ -3480,7 +3606,7 @@ static E *gen_expr(Node *node) {
       E *val = gen_expr(node->rhs);
       int stored = new_temp(val->ty);
       set_local((uint32_t)stored, val);
-      gen_atomic_store(node->tok, node->lhs->ty, object, e_local((uint32_t)stored, local_ty[stored]));
+      gen_atomic_store(node, node->lhs->ty, object, e_local((uint32_t)stored, local_ty[stored]));
       return e_local((uint32_t)stored, local_ty[stored]);
     }
     if (is_aggregate(node->lhs->ty)) {
@@ -3580,7 +3706,7 @@ static E *gen_expr(Node *node) {
       // is a no-op. Upstream chibicc wraps the right side of every union
       // assignment in one; keeping that shape keeps the AST dump identical to
       // chibicc's, which test/dump-test.sh compares.
-      if (node->lhs->ty->kind != node->ty->kind || node->lhs->ty->size != node->ty->size)
+      if (node->lhs->ty->kind != node->ty->kind || without_atomic(node->lhs->ty)->size != without_atomic(node->ty)->size)
         unsupported(node->tok, "a cast between two different struct or union types");
       return gen_expr(node->lhs);
     }

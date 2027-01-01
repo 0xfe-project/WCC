@@ -129,6 +129,67 @@ Type *copy_type(Type *ty) {
   return ret;
 }
 
+static bool is_darwin(void) {
+  return target.kind == TGT_DARWIN_ARM64 || target.kind == TGT_DARWIN_X86_64 ||
+         target.kind == TGT_IOS_ARM64;
+}
+
+static bool is_linux(void) {
+  return target.kind == TGT_LINUX_ARM64 || target.kind == TGT_LINUX_X86_64;
+}
+
+static int power_of_two_at_least(int size) {
+  int power = 1;
+  while (power < size)
+    power *= 2;
+  return power;
+}
+
+static void lay_out_atomic(Type *ty) {
+  if (ty->size < 0 || ty->size > 16)
+    return;
+  int width = power_of_two_at_least(ty->size);
+  if (is_darwin())
+    ty->size = ty->align = width;
+  else if (is_linux() && ty->size == width)
+    ty->align = MAX(ty->align, width);
+}
+
+Type *atomic_type(Type *ty) {
+  if (ty->is_atomic)
+    return ty;
+  Type *atomic = copy_type(ty);
+  atomic->is_atomic = true;
+  lay_out_atomic(atomic);
+  return atomic;
+}
+
+Type *without_atomic(Type *ty) {
+  while (ty->is_atomic && ty->origin)
+    ty = ty->origin;
+  if (!ty->is_atomic)
+    return ty;
+  Type *value = copy_type(ty);
+  value->is_atomic = false;
+  return value;
+}
+
+AtomicAccess atomic_access(Type *object) {
+  int size = object->size;
+  bool is_word = size == 1 || size == 2 || size == 4 || size == 8;
+  bool is_whole = object->kind == TY_STRUCT || object->kind == TY_UNION || object->kind == TY_INT128;
+  if (object->kind == TY_LDOUBLE && !is_word)
+    return ATOMIC_UNSUPPORTED;
+  if (native_link && is_linux())
+    return is_word ? ATOMIC_WORD : ATOMIC_LIBRARY;
+  if (native_link && target.kind == TGT_DARWIN_ARM64) {
+    if (object->align < size)
+      return ATOMIC_LIBRARY;
+    return is_word ? ATOMIC_WORD : size == 16 ? ATOMIC_PAIR : ATOMIC_LIBRARY;
+  }
+  return is_word && !is_whole ? ATOMIC_WORD : ATOMIC_UNSUPPORTED;
+}
+
 void complete_copies(Type *ty) {
   for (Type *copy = ty->incomplete_copies; copy; copy = copy->next_copy) {
     copy->kind = ty->kind;
@@ -139,6 +200,8 @@ void complete_copies(Type *ty) {
     copy->members = ty->members;
     copy->is_flexible = ty->is_flexible;
     copy->is_packed = ty->is_packed;
+    if (copy->is_atomic && !ty->is_atomic)
+      lay_out_atomic(copy);
     complete_copies(copy);
   }
   ty->incomplete_copies = NULL;
@@ -314,11 +377,7 @@ static void require_operand(Node *node, Node *operand, bool (*accepts)(Type *)) 
 static Type *atomic_value_type(Node *object) {
   if (object->ty->kind != TY_PTR)
     error_tok(object->tok, "pointer expected");
-  if (!object->ty->base->is_atomic)
-    return object->ty->base;
-  Type *value = copy_type(object->ty->base);
-  value->is_atomic = false;
-  return value;
+  return without_atomic(object->ty->base);
 }
 
 static Node *atomic_operand(Node *value, Node *object) {
