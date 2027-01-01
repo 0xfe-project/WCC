@@ -31,6 +31,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets
+      - name: Check the embedded libc tables
+        run: python3 tools/scripts/gen_libc_embed.py --check
 
   unit-linux:
     name: Unit (Linux)
@@ -177,6 +179,9 @@ jobs:
           bash wcc/test/gpu-builtins.sh
           bash wcc/test/objects.sh
           bash wcc/test/fuzz.sh 1 50
+          bash wcc/test/c11.sh
+          bash wcc/test/driver-cache.sh
+          bash wcc/test/driver.sh
       - name: Run Linux headers and native ELF E2E tests
         run: |
           set -euo pipefail
@@ -235,6 +240,10 @@ jobs:
           bash wcc/test/gpu-builtins.sh
           bash wcc/test/objects.sh
           bash wcc/test/fuzz.sh 1 50
+          bash wcc/test/c11.sh
+          bash wcc/test/driver-cache.sh
+          bash wcc/test/driver.sh
+          bash wcc/test/darwin-headers.sh
       - name: Run macOS native AOT E2E smoke
         run: |
           set -euo pipefail
