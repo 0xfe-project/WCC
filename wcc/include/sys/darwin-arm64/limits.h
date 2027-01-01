@@ -34,4 +34,15 @@
 #define LINE_MAX   2048
 #define IOV_MAX    1024
 
+#define ARG_MAX     1048576
+#define CHILD_MAX   266
+#define OPEN_MAX    10240
+#define LINK_MAX    32767
+#define NGROUPS_MAX 16
+#define MAX_CANON   1024
+#define MAX_INPUT   1024
+#define LONG_BIT    64
+#define WORD_BIT    32
+#define SIZE_T_MAX  ULONG_MAX
+
 #endif
