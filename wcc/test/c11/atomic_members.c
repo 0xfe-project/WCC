@@ -1,4 +1,3 @@
-int main(void) { return 0; }
 int printf(const char *, ...);
 int pthread_create(void **, const void *, void *(*)(void *), void *);
 int pthread_join(void *, void **);
