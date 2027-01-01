@@ -535,10 +535,13 @@ struct Member {
   int idx;
   int align;
   int offset;
+  int explicit_align;
+  bool is_packed;
 
   bool is_bitfield;
   int bit_offset;
   int bit_width;
+  Type *bit_unit;
 };
 
 extern Type *ty_void;

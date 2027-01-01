@@ -128,6 +128,14 @@ struct Hideset {
 static HashMap macros;
 static CondIncl *cond_incl;
 static HashMap pragma_once;
+
+typedef struct PackLevel PackLevel;
+struct PackLevel {
+  PackLevel *outer;
+  int align;
+};
+static PackLevel *pushed_packs;
+static int pack_align;
 static bool in_condition;
 
 static Token *preprocess2(Token *tok);
@@ -1000,6 +1008,8 @@ void dep_begin_unit(void) {
   unit_deps.len = 0;
   unit_missing.len = 0;
   pragma_once = (HashMap){};
+  pushed_packs = NULL;
+  pack_align = 0;
 }
 
 static bool first_in_unit(HashMap *seen, char *key) {
@@ -1077,6 +1087,46 @@ static Token *pragma_operator(Token *tok) {
   char *line = format("#pragma %s\n", text->str);
   Token *produced = preprocess2(tokenize(new_file(tok->file->name, tok->file->file_no, line)));
   return append(produced, skip(text->next, ")"));
+}
+
+static void push_pack(void) {
+  PackLevel *level = calloc(1, sizeof(PackLevel));
+  if (!level)
+    error("out of memory");
+  level->outer = pushed_packs;
+  level->align = pack_align;
+  pushed_packs = level;
+}
+
+static void pop_pack(Token *tok) {
+  if (!pushed_packs) {
+    warn_tok(tok, "#pragma pack(pop) without a matching push");
+    return;
+  }
+  pack_align = pushed_packs->align;
+  pushed_packs = pushed_packs->outer;
+}
+
+static void update_pack(Token *tok) {
+  if (tok->at_bol || !equal(tok, "("))
+    return;
+  tok = tok->next;
+  if (!tok->at_bol && equal(tok, ")"))
+    pack_align = 0;
+
+  for (; !tok->at_bol && !equal(tok, ")"); tok = tok->next) {
+    if (equal(tok, "push")) {
+      push_pack();
+    } else if (equal(tok, "pop")) {
+      pop_pack(tok);
+    } else if (tok->kind == TK_PP_NUM) {
+      int align = strtol(strndup(tok->loc, tok->len), NULL, 0);
+      if (align < 0 || align > 16 || (align & (align - 1)))
+        warn_tok(tok, "#pragma pack takes 1, 2, 4, 8 or 16");
+      else
+        pack_align = align;
+    }
+  }
 }
 
 static Token *preprocess2(Token *tok) {
@@ -1240,38 +1290,13 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "pragma") && equal(tok->next, "pack")) {
-      Token *t = tok->next->next;
-      int pack_val = -1;
-      bool is_pop = false;
-      if (!t->at_bol && equal(t, "(")) {
-        t = t->next;
-        if (!t->at_bol && equal(t, "push")) {
-          t = t->next;
-          if (!t->at_bol && equal(t, ",")) {
-            t = t->next;
-            if (!t->at_bol && t->kind == TK_PP_NUM)
-              pack_val = strtol(strndup(t->loc, t->len), NULL, 10);
-          }
-        } else if (!t->at_bol && equal(t, "pop")) {
-          is_pop = true;
-        } else if (!t->at_bol && t->kind == TK_PP_NUM) {
-          pack_val = strtol(strndup(t->loc, t->len), NULL, 10);
-        } else if (!t->at_bol && equal(t, ")")) {
-          is_pop = true;
-        }
-      }
-      if (is_pop) {
-        Token *pt = tokenize(new_file("<pragma>", 1, "__wcc_pragma_pack_pop__"));
-        pt->next = NULL;
-        cur = cur->next = pt;
-      } else if (pack_val == 1) {
-        Token *pt = tokenize(new_file("<pragma>", 1, "__wcc_pragma_pack_1__"));
-        pt->next = NULL;
-        cur = cur->next = pt;
-      }
-      while (!t->at_bol)
-        t = t->next;
-      tok = t;
+      tok = tok->next->next;
+      update_pack(tok);
+      Token *value = tokenize(new_file("<pragma>", 1, format("__wcc_pragma_pack__ %d", pack_align)));
+      cur = cur->next = value;
+      cur = cur->next = value->next;
+      while (!tok->at_bol)
+        tok = tok->next;
       continue;
     }
 
