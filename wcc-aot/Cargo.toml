@@ -5,11 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", rev = "b60c082c26e581b9abce3052179940ef94ef18da" }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", rev = "b60c082c26e581b9abce3052179940ef94ef18da" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", rev = "b60c082c26e581b9abce3052179940ef94ef18da" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "b60c082c26e581b9abce3052179940ef94ef18da" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "b60c082c26e581b9abce3052179940ef94ef18da" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 mold-elf = "3.1.0"
