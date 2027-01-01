@@ -2535,8 +2535,16 @@ static bool eval_truth(Node *node) {
   return label || val != 0;
 }
 
+static Node *first_address_of_label(Node *node) {
+  Node *first = node;
+  for (Node *other = gotos; other; other = other->goto_next)
+    if (other->kind == ND_LABEL_VAL && !strcmp(other->label, node->label))
+      first = other;
+  return first;
+}
+
 static bool names_same_object(char **a, char **b) {
-  return a == b || (a && b && !strcmp(*a, *b));
+  return a == b || (a && b && *a && *b && !strcmp(*a, *b));
 }
 
 static bool eval_comparison(Node *node) {
@@ -2683,7 +2691,7 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_LABEL_VAL:
     if (!label)
       error_tok(node->tok, "not a compile-time constant");
-    *label = &node->unique_label;
+    *label = &first_address_of_label(node)->unique_label;
     eval_gave_label = true;
     return 0;
   case ND_DEREF:
