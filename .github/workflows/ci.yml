@@ -46,11 +46,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and test aot_rt
         run: make -C aot_rt check
-      - name: Build wcc frontend and run target-layout tests
+      - name: Build wcc frontend and run frontend tests
         run: |
           set -euo pipefail
           make -C wcc wcc
           bash wcc/test/target-layout.sh
+          bash wcc/test/escape.sh
+          bash wcc/test/deps-test.sh
+          bash wcc/test/cache.sh
+          bash wcc/test/libc-parse.sh
       - name: Run wcc-aot unit tests
         run: cargo test --workspace
 
@@ -73,11 +77,15 @@ jobs:
           cc -Os -std=c11 aot_rt/smoke.c aot_rt/target/libaot_rt.a -o aot_rt/target/smoke
           rc=0; aot_rt/target/smoke ok || rc=$?; test "$rc" -eq 42
           rc=0; aot_rt/target/smoke trap || rc=$?; test "$rc" -eq 125
-      - name: Build wcc frontend and run target-layout tests
+      - name: Build wcc frontend and run frontend tests
         run: |
           set -euo pipefail
           make -C wcc wcc
           bash wcc/test/target-layout.sh
+          bash wcc/test/escape.sh
+          bash wcc/test/deps-test.sh
+          bash wcc/test/cache.sh
+          bash wcc/test/libc-parse.sh
       - name: Run wcc-aot unit tests
         run: cargo test --workspace
 
@@ -133,6 +141,14 @@ jobs:
           repository: 0xfe-project/NJVM
           ref: master
           path: _njvm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/checkout@v4
+        with:
+          repository: rui314/chibicc
+          ref: 90d1f7f199cc55b13c7fdb5839d1409806633fdb
+          path: vendor/chibicc
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build njvm-dump for IR verification
@@ -145,6 +161,22 @@ jobs:
           export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump"
           bash wcc/test/target-layout.sh
           bash wcc/test/njvm-v2-codegen.sh
+      - name: Run wasm lowering tests
+        run: |
+          set -euo pipefail
+          cargo build --locked -p njvm-io --bin njvm
+          export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
+          bash wcc/test/target-layout.sh
+          bash wcc/test/e2e.sh
+          bash wcc/test/init-large.sh
+      - name: Compare the preprocessor with chibicc
+        run: bash wcc/test/test.sh
+      - name: Run native programs against the host compiler
+        run: |
+          set -euo pipefail
+          bash wcc/test/gpu-builtins.sh
+          bash wcc/test/objects.sh
+          bash wcc/test/fuzz.sh 1 50
       - name: Run Linux headers and native ELF E2E tests
         run: |
           set -euo pipefail
@@ -167,6 +199,14 @@ jobs:
           repository: 0xfe-project/NJVM
           ref: master
           path: _njvm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/checkout@v4
+        with:
+          repository: rui314/chibicc
+          ref: 90d1f7f199cc55b13c7fdb5839d1409806633fdb
+          path: vendor/chibicc
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build njvm-dump for IR verification
@@ -179,6 +219,22 @@ jobs:
           export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump"
           bash wcc/test/target-layout.sh
           bash wcc/test/njvm-v2-codegen.sh
+      - name: Run wasm lowering tests
+        run: |
+          set -euo pipefail
+          cargo build --locked -p njvm-io --bin njvm
+          export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
+          bash wcc/test/target-layout.sh
+          bash wcc/test/e2e.sh
+          bash wcc/test/init-large.sh
+      - name: Compare the preprocessor with chibicc
+        run: bash wcc/test/test.sh
+      - name: Run native programs against the host compiler
+        run: |
+          set -euo pipefail
+          bash wcc/test/gpu-builtins.sh
+          bash wcc/test/objects.sh
+          bash wcc/test/fuzz.sh 1 50
       - name: Run macOS native AOT E2E smoke
         run: |
           set -euo pipefail
