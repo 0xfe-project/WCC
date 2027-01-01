@@ -44,6 +44,8 @@
 
 #define NIR_SEG_PASSIVE        0u
 #define NIR_SEG_ACTIVE         1u
+#define NIR_INLINE_NEVER       0u
+#define NIR_INLINE_ALWAYS      1u
 
 #define NIR_CONST_I32          0u
 #define NIR_CONST_I64          1u

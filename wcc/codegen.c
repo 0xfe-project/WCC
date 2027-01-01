@@ -4952,6 +4952,16 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
+  size_t hint_count_pos = sec_meta.len;
+  nir_push(&sec_meta, 0);
+  for (Obj *fn = prog; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_definition || (!fn->is_noinline && !fn->is_always_inline))
+      continue;
+    nir_push(&sec_meta, func_index(fn));
+    nir_push(&sec_meta, fn->is_noinline ? NIR_INLINE_NEVER : NIR_INLINE_ALWAYS);
+    sec_meta.words[hint_count_pos]++;
+  }
+
   // 4. ABI_INFO section.
   NirBuf sec_abi;
   nir_buf_init(&sec_abi);
