@@ -1422,8 +1422,10 @@ void init_macros(void) {
   define_macro("__SHRT_MAX__", "32767");
   define_macro("__INT_MAX__", "2147483647");
   define_macro("__LONG_LONG_MAX__", "9223372036854775807LL");
-  define_macro("__WCHAR_MAX__", "4294967295U");
-  define_macro("__WCHAR_MIN__", "0U");
+  bool is_apple = target.kind == TGT_DARWIN_X86_64 || target.kind == TGT_DARWIN_ARM64 ||
+                  target.kind == TGT_IOS_ARM64;
+  define_macro("__WCHAR_MAX__", is_apple ? "2147483647" : "4294967295U");
+  define_macro("__WCHAR_MIN__", is_apple ? "(-2147483647-1)" : "0U");
   define_macro("__WINT_MAX__", "4294967295U");
   define_macro("__WINT_MIN__", "0U");
 
@@ -1532,7 +1534,7 @@ void init_macros(void) {
     define_macro("__LP64__", "1");
     break;
   }
-  define_macro("__WCHAR_TYPE__", "unsigned int");
+  define_macro("__WCHAR_TYPE__", is_apple ? "int" : "unsigned int");
   define_macro("__WINT_TYPE__", "unsigned int");
   define_macro("__CHAR16_TYPE__", "unsigned short");
   define_macro("__CHAR32_TYPE__", "unsigned int");

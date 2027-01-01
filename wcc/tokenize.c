@@ -338,6 +338,10 @@ static Token *read_utf32_string_literal(char *start, char *quote, Type *ty) {
   return tok;
 }
 
+static Type *wide_char_type(void) {
+  return target.kind == TGT_LINUX_ARM64 ? ty_uint : ty_int;
+}
+
 static Token *read_char_literal(char *start, char *quote, Type *ty) {
   char *end = closing_quote(quote);
   if (end == quote + 1)
@@ -657,7 +661,7 @@ Token *tokenize(File *file) {
 
     // Wide string literal
     if (starts_literal(p, "L\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_int);
+      cur = cur->next = read_utf32_string_literal(p, p + 1, wide_char_type());
       p += cur->len;
       continue;
     }
@@ -683,9 +687,8 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    // Wide character literal
     if (starts_literal(p, "L'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_int);
+      cur = cur->next = read_char_literal(p, p + 1, wide_char_type());
       p += cur->len;
       continue;
     }
