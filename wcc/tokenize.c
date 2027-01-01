@@ -393,7 +393,7 @@ static bool convert_pp_int(Token *tok) {
     base = 8;
   }
 
-  int64_t val = strtoul(p, &p, base);
+  int64_t val = strtoull(p, &p, base);
 
   bool l = false;
   bool ll = false;
