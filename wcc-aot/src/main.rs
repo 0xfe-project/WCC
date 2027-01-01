@@ -1502,10 +1502,24 @@ mod tests {
 
     #[test]
     fn linux_default_links_gpu_rt_before_libc() {
+        let args = parse_link_args(&os(&["-shared", "prog.o"])).unwrap();
+        let rt = Path::new("/tmp/libnjvm_gpu_rt.a");
+        let argv =
+            linux_x86_64_linker_argv(Path::new("libprog.so"), &args, None, Some(rt)).unwrap();
+        let at = |a: &str| argv.iter().position(|x| x == a);
+        assert!(at("--gc-sections").is_some());
+        assert!(at("prog.o") < at("/tmp/libnjvm_gpu_rt.a"));
+        assert!(at("/tmp/libnjvm_gpu_rt.a") < at("-lc"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_executable_links_gpu_rt_before_libc() {
         let args = parse_link_args(&os(&["prog.o"])).unwrap();
         let rt = Path::new("/tmp/libnjvm_gpu_rt.a");
         let argv = linux_x86_64_linker_argv(Path::new("prog"), &args, None, Some(rt)).unwrap();
         let at = |a: &str| argv.iter().position(|x| x == a);
+        assert!(at("-pie").is_some());
         assert!(at("--gc-sections").is_some());
         assert!(at("prog.o") < at("/tmp/libnjvm_gpu_rt.a"));
         assert!(at("/tmp/libnjvm_gpu_rt.a") < at("-lc"));

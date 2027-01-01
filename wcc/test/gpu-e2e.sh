@@ -296,8 +296,8 @@ cp "$WCC" "$AOT" "$TMP/no_rt/"
 "$WCC" --target=native -O2 "$TMP/pure_cpu.c" -o "$TMP/cpu_with_rt"
 "$TMP/no_rt/wcc" --target=native -O2 "$TMP/pure_cpu.c" -o "$TMP/cpu_no_rt"
 
-size_with=$(wc -c < "$TMP/cpu_with_rt")
-size_no=$(wc -c < "$TMP/cpu_no_rt")
+size_with=$(wc -c < "$TMP/cpu_with_rt" | tr -d '[:space:]')
+size_no=$(wc -c < "$TMP/cpu_no_rt" | tr -d '[:space:]')
 if [ "$size_with" -ne "$size_no" ]; then
   echo "FAIL: pure CPU binary grew with libnjvm_gpu_rt.a ($size_no -> $size_with bytes)" >&2
   exit 1
