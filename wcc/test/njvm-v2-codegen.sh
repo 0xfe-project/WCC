@@ -56,7 +56,7 @@ for tgt in $linux_tgts; do
     bad "hello.c --target=$tgt expected only export main, got $export_count"
     continue
   fi
-  if grep -q '__stdio_exit|__main_void|__wasm_call_ctors|__vfprintf' "$txt"; then
+  if grep -qE '__stdio_exit|__main_void|__wasm_call_ctors|__vfprintf' "$txt"; then
     bad "hello.c --target=$tgt unexpectedly contains embedded musl/wasm symbols"
     continue
   fi
