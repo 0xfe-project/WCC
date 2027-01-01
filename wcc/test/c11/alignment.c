@@ -19,6 +19,11 @@ static char more_zero;
 static _Alignas(4096) char zero_page;
 char *pointers[] = {&page, &zero_page};
 
+#ifdef __APPLE__
+#define LOADER_ALIGNS_THREAD_LOCALS_TO 16
+#else
+#define LOADER_ALIGNS_THREAD_LOCALS_TO 64
+#endif
 static _Thread_local char odd_local = 6;
 static _Thread_local _Alignas(64) char local_line = 7;
 static _Thread_local char odd_local_zero;
@@ -100,7 +105,7 @@ int main(void) {
   printf("%d %d %d\n", OFF(zero_line, 64), OFF(shared_zero_page, 4096), OFF(zero_page, 4096));
   printf("%d %d %d\n", OFF(constant_line, 128), OFF(constant_page, 2048), odd_constant + constant_line[0] + constant_page);
   printf("%d %d\n", OFF(*pointers[0], 4096), OFF(*pointers[1], 4096));
-  printf("%d %d\n", OFF(local_line, 64), OFF(local_zero_line, 64));
+  printf("%d %d\n", OFF(local_line, LOADER_ALIGNS_THREAD_LOCALS_TO), OFF(local_zero_line, LOADER_ALIGNS_THREAD_LOCALS_TO));
   printf("%d %d %d %d %d\n", odd_data, cache_line, shared_page, more_data, page);
   printf("%d %d %d\n", odd_local, local_line, odd_zero + more_zero + odd_local_zero);
   printf("%d\n", automatic(9));
