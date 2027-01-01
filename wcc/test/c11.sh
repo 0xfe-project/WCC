@@ -4,12 +4,16 @@ export LC_ALL=C
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-host_cc=${CC:-cc}
+host_cc=${CC:-$(command -v clang || echo cc)}
 fail=0
 
 for src in ${1:-test/c11/*.c}; do
   name=$(basename "$src" .c)
-  "$host_cc" -std=gnu11 -w -O1 "$src" -o "$work/$name.host"
+  if ! "$host_cc" -std=gnu11 -w -O1 "$src" -o "$work/$name.host"; then
+    echo "[FAIL] $name: $host_cc does not compile it"
+    fail=1
+    continue
+  fi
   expected=0
   "$work/$name.host" >"$work/$name.expected" || expected=$?
   for level in 0 1 2; do

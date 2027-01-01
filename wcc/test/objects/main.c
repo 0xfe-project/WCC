@@ -1,11 +1,14 @@
 #include "shared.h"
 int printf(const char *, ...);
 
+ALIGNED_OBJECTS(program)
+
 int replaceable(void) { return 2; }
 static int twice(int x) { return x + 1000; }
 
 int main(void) {
-  printf("%d %d %d\n", increment(2), counter, twice(1));
+  int incremented = increment(2);
+  printf("%d %d %d\n", incremented, counter, twice(1));
   printf("%s %s %s %d %d\n", names[0], names[1], names[2], table[0](21), table[1](21));
   printf("%d\n", narrow(250, -1, 300, 1));
   struct pair p = make_pair(3, -4);
@@ -21,5 +24,6 @@ int main(void) {
   printf("%d\n", variadic());
   printf("%d %s\n", replaceable(), file_static());
   printf("%d %d\n", emitted_once(5), either_copy(5));
+  printf("%d %d %d\n", MISALIGNMENT(program), MISALIGNMENT(library), library_misalignment());
   return 0;
 }

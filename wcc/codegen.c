@@ -2479,17 +2479,18 @@ static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
 // the frame base downwards. Locals are addressed upwards from the frame base, so
 // moving the stack pointer down cannot disturb one, and every Return puts it back.
 static E *gen_alloca(Node *node) {
+  int align = node->alloca_align > 16 ? node->alloca_align : 16;
   if (native_link) {
     E *size = as_type(gen_expr(node->args), "U64");
     int t = new_temp(PTR_TY);
-    OP(nj_op_alloca(out, size, 16, (uint32_t)t));
+    OP(nj_op_alloca(out, size, (uint32_t)align, (uint32_t)t));
     return e_local((uint32_t)t, PTR_TY);
   }
   const char *sty = sp_ir_ty();
   E *size = as_type(gen_expr(node->args), sty);
-  // Down, then 16-byte aligned. Rounding down leaves the region strictly below the
+  // Rounding down leaves the region strictly below the
   // stack pointer, which is what keeps it from overlapping anything live.
-  E *mask = !strcmp(sty, PTR_TY) ? e_ptr(-16) : e_i32(-16);
+  E *mask = !strcmp(sty, PTR_TY) ? e_ptr(-align) : e_i32(-align);
   E *p = e_binary("And", sty,
                   e_binary("Sub", sty, e_global((uint32_t)sp_global, sty), size),
                   mask);
@@ -3961,6 +3962,15 @@ static void collect_data_segments(Obj *prog) {
 
 // ───────────────────────── module ─────────────────────────
 
+static int zero_data_align(Obj *prog) {
+  int align = 16;
+  for (Obj *var = prog; var; var = var->next)
+    if (!var->is_function && var->is_definition && !var->is_tls && !var->init_data &&
+        var->align > align)
+      align = var->align;
+  return align;
+}
+
 // Every object with a static extent gets one address in the data area. The
 // thread-local ones come first, so that they form one contiguous block whose base
 // and size are known; the rest follow in definition order. One that is never
@@ -4028,7 +4038,7 @@ static void assign_global_offsets(Obj *prog) {
     if (pass == 0)
       tls_size = top - tls_base;
     if (pass == 1) {
-      top = align_to(top, 16);
+      top = align_to(top, zero_data_align(prog));
       bss_base = top;
     }
   }
@@ -4118,6 +4128,16 @@ static FrameRegion *place_of(FrameRegion *region) {
   return region;
 }
 
+#define NATIVE_STACK_ALIGN 16
+
+static int frame_align(Obj *fn) {
+  int align = NATIVE_STACK_ALIGN;
+  for (Obj *var = fn->locals; var; var = var->next)
+    if ((!native_link || var->in_frame) && var->align > align)
+      align = var->align;
+  return align;
+}
+
 static void assign_lvar_offsets(Obj *prog) {
   for (Obj *fn = prog; fn; fn = fn->next) {
     if (!fn->is_function || !fn->is_definition)
@@ -4148,15 +4168,13 @@ static void assign_lvar_offsets(Obj *prog) {
       continue;
     }
 
-    int align_max = 16;
+    int align_max = frame_align(fn);
     for (Obj *var = fn->locals; var; var = var->next) {
       if (native_link && !var->in_frame)
         continue;
       int align = var->align < 1 ? 1 : var->align;
       if (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && align < 16)
         align = 16;
-      if (align > align_max)
-        align_max = align;
       FrameRegion *region = var->region = place_of(var->region);
       region->size = align_to(region->size + var->ty->size, align);
       var->offset = region->size; // from the top of its region, for now
@@ -4276,10 +4294,17 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
   if (native_link && frame_size) {
-    Obj frame = {.name = format("__wcc_frame_%d", frame_size), .align = 16};
+    int align = frame_align(fn);
+    int reserved = frame_size + align - NATIVE_STACK_ALIGN;
+    Obj frame = {.name = format("__wcc_frame_%d", reserved), .align = NATIVE_STACK_ALIGN};
     uint32_t id = intern_extern_global(&frame);
-    extern_globals[id].size = frame_size;
+    extern_globals[id].size = reserved;
     set_local(fp_local, e_extern_global_addr(id));
+    if (align > NATIVE_STACK_ALIGN) {
+      E *lowest = e_convert(PTR_TY, "I64", e_local((uint32_t)fp_local, PTR_TY));
+      E *aligned = e_binary("And", "I64", e_binary("Add", "I64", lowest, e_i64(align - 1)), e_i64(-align));
+      set_local(fp_local, e_convert("I64", PTR_TY, aligned));
+    }
   } else if (frame_size) {
     const char *sty = sp_ir_ty();
     E *fsize = !strcmp(sty, PTR_TY) ? e_ptr(frame_size) : e_i32(frame_size);
@@ -4829,8 +4854,6 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     uint32_t ndsyms = 0;
     for (Obj *var = prog; var; var = var->next) {
       if (var->is_function || !var->is_definition || var->is_provided)
-        continue;
-      if (var->is_static && !var->data_bind_name)
         continue;
       bool in_bss = var->is_tls
                         ? !var->init_data

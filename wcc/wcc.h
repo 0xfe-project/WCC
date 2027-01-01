@@ -407,6 +407,7 @@ struct Node {
   bool pass_by_stack;
   Obj *ret_buffer;
   bool is_tail_call;
+  int alloca_align;
   // A variadic call marshals its "..." arguments into this local buffer and
   // passes its address as one more argument. NULL when the call passes nothing
   // through "...". See parse.c:funcall and codegen.c:gen_call.

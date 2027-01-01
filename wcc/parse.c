@@ -1075,6 +1075,15 @@ static Node *new_alloca(Node *sz) {
   return node;
 }
 
+static Node *new_vla_storage(Type *ty, Token *tok) {
+  Type *element = ty;
+  while (element->kind == TY_VLA)
+    element = element->base;
+  Node *storage = new_alloca(new_var_node(ty->vla_size, tok));
+  storage->alloca_align = element->align;
+  return storage;
+}
+
 // declaration = declspec (declarator ("=" expr)? ("," declarator ("=" expr)?)*)? ";"
 static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared_attr) {
   Node head = {};
@@ -1133,7 +1142,7 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared
       Obj *var = new_lvar(get_ident(ty->name), ty);
       Token *tok = ty->name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, tok),
-                              new_alloca(new_var_node(ty->vla_size, tok)),
+                              new_vla_storage(ty, tok),
                               tok);
 
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, tok);

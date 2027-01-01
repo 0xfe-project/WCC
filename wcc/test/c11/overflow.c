@@ -49,6 +49,7 @@ int main(void) {
   CHECK(unsigned short, unsigned short, unsigned short);
   CHECK(long, long, long);
   CHECK(unsigned long, unsigned long, unsigned long);
-  printf("%d %llx\n", named_forms(), digest);
+  int bits = named_forms();
+  printf("%d %llx\n", bits, digest);
   return 0;
 }
