@@ -3,6 +3,7 @@ name = "wcc-aot"
 version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
+rust-version = "1.95"
 
 [dependencies]
 njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }

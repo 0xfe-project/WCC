@@ -49,6 +49,8 @@
 
 ## Building
 
+`wcc-aot` needs Rust 1.95 or newer.
+
 ```bash
 # Build the C frontend
 make -C wcc
