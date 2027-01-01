@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,7 @@ static void show_arriving(const char *what, int fd) {
 }
 
 static int run_in_a_session_of(const char *terminal, int started) {
+  signal(SIGINT, SIG_DFL);
   setsid();
   int fd = open(terminal, O_RDWR);
   if (ioctl(fd, TIOCSCTTY, 0) != 0) return 2;
