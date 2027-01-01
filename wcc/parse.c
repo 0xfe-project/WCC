@@ -4111,7 +4111,8 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
         continue;
       }
       nextra++;
-      bytes += 16 + align_to(arg->ty->size, 8);
+      int slot = 16 + align_to(arg->ty->size, 8);
+      bytes += va_class(arg->ty) == VA_BY_REFERENCE ? 2 * slot : slot;
     }
     if (nextra) {
       node->va_buf = new_lvar("__va_args__", array_of(ty_char, bytes));
@@ -4476,11 +4477,7 @@ static Node *builtin_call(Token **rest, Token *tok) {
     Type *ty = typename(&tok, tok);
     *rest = skip(tok, ")");
 
-    if (is_integer(ty) || ty->kind == TY_PTR)
-      return new_num(0, start);
-    if (is_flonum(ty))
-      return new_num(1, start);
-    return new_num(2, start);
+    return new_num(va_class(ty) | va_register_layout(ty) << 3, start);
   }
 
   // Builtins that reduce to an operation this backend already has. The spellings

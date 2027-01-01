@@ -2936,6 +2936,7 @@ static E *gen_call_holding_arguments(Node *node) {
   Obj *vb = variadic ? node->va_buf : NULL;
   Type *declared = fnty ? fnty->params : NULL;
   int slot = 0;
+  int copies = vb ? vb->ty->size : 0;
 
   int i = 0;
   if (rb)
@@ -2963,6 +2964,13 @@ static E *gen_call_holding_arguments(Node *node) {
     Type *pty = vararg_promoted(arg->ty);
     val = promote_vararg(val, arg->ty);
     int align = pty->align > 8 ? 16 : 8;
+    if (va_class(pty) == VA_BY_REFERENCE) {
+      copies = (copies - pty->size) / 16 * 16;
+      OP(nj_op_memorycopy(out, frame_addr(vb->offset + copies), val, e_i32(pty->size)));
+      store_va_arg(vb, slot, pointer_to(pty), frame_addr(vb->offset + copies));
+      slot += 8;
+      continue;
+    }
     slot = align_to(slot, align);
     store_va_arg(vb, slot, pty, val);
     slot += align_to(pty->size, 8);

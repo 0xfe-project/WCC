@@ -54,6 +54,118 @@ bool is_numeric(Type *ty) {
   return is_integer(ty) || is_flonum(ty);
 }
 
+static bool is_record(Type *ty) {
+  return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+bool is_wide_long_double(Type *ty) {
+  return ty->kind == TY_LDOUBLE && target.ldouble_format != LDOUBLE_BINARY64;
+}
+
+typedef enum { CLASS_NONE, CLASS_INTEGER, CLASS_SSE, CLASS_X87, CLASS_MEMORY } SysvClass;
+
+typedef struct {
+  SysvClass eightbyte[2];
+} SysvClasses;
+
+static SysvClass merge_classes(SysvClass a, SysvClass b) {
+  if (a == b || b == CLASS_NONE)
+    return a;
+  if (a == CLASS_NONE)
+    return b;
+  if (a != CLASS_MEMORY && b != CLASS_MEMORY && (a == CLASS_INTEGER || b == CLASS_INTEGER))
+    return CLASS_INTEGER;
+  return CLASS_MEMORY;
+}
+
+static SysvClasses merge_eightbytes(SysvClasses a, SysvClasses b) {
+  for (int i = 0; i < 2; i++)
+    a.eightbyte[i] = merge_classes(a.eightbyte[i], b.eightbyte[i]);
+  return a;
+}
+
+static SysvClasses classify_bytes(SysvClass class, int first, int size) {
+  SysvClasses classes = {{CLASS_NONE, CLASS_NONE}};
+  for (int i = first / 8; i <= (first + size - 1) / 8 && i < 2; i++)
+    classes.eightbyte[i] = class;
+  return classes;
+}
+
+static SysvClasses classify_sysv(Type *ty, int offset) {
+  SysvClasses classes = {{CLASS_NONE, CLASS_NONE}};
+  if (ty->kind == TY_ARRAY) {
+    for (int i = 0; i < ty->array_len; i++)
+      classes = merge_eightbytes(classes, classify_sysv(ty->base, offset + i * ty->base->size));
+    return classes;
+  }
+  if (!is_record(ty)) {
+    SysvClass class = ty->kind == TY_LDOUBLE ? CLASS_X87 : is_flonum(ty) ? CLASS_SSE : CLASS_INTEGER;
+    return classify_bytes(offset % ty->size ? CLASS_MEMORY : class, offset, ty->size);
+  }
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    if (mem->is_bitfield && !mem->name)
+      continue;
+    int at = offset + mem->offset;
+    classes = merge_eightbytes(classes, mem->is_bitfield
+                                            ? classify_bytes(CLASS_INTEGER, at + mem->bit_offset / 8,
+                                                             (mem->bit_offset % 8 + mem->bit_width + 7) / 8)
+                                            : classify_sysv(mem->ty, at));
+  }
+  bool second_half_alone = classes.eightbyte[1] == CLASS_X87 && classes.eightbyte[0] != CLASS_X87;
+  if (second_half_alone || classes.eightbyte[0] == CLASS_MEMORY || classes.eightbyte[1] == CLASS_MEMORY)
+    return (SysvClasses){{CLASS_MEMORY, CLASS_MEMORY}};
+  return classes;
+}
+
+static bool is_sysv_register_record(Type *ty) {
+  if (target.ldouble_format != LDOUBLE_X87 || !is_record(ty) || ty->size <= 0 || ty->size > 16)
+    return false;
+  SysvClass first = classify_sysv(ty, 0).eightbyte[0];
+  return first == CLASS_INTEGER || first == CLASS_SSE;
+}
+
+static Type *homogeneous_element(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return homogeneous_element(ty->base);
+  if (!is_record(ty))
+    return is_flonum(ty) ? ty : NULL;
+  Type *common = NULL;
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    Type *element = mem->is_bitfield ? NULL : homogeneous_element(mem->ty);
+    if (!element || (common && common->kind != element->kind))
+      return NULL;
+    common = element;
+  }
+  return common;
+}
+
+static VaClass aapcs64_va_class(Type *ty) {
+  enum { MAX_HOMOGENEOUS_ELEMENTS = 4 };
+  Type *element = homogeneous_element(ty);
+  if (element && ty->size <= MAX_HOMOGENEOUS_ELEMENTS * element->size)
+    return is_record(ty) && element->kind != TY_LDOUBLE ? VA_GATHERED : VA_FLOATING;
+  return is_record(ty) && ty->size > 16 ? VA_BY_REFERENCE : VA_GENERAL;
+}
+
+VaClass va_class(Type *ty) {
+  if (target.kind == TGT_LINUX_ARM64)
+    return aapcs64_va_class(ty);
+  if (is_integer(ty) || ty->kind == TY_PTR)
+    return VA_GENERAL;
+  if (is_flonum(ty) && !is_wide_long_double(ty))
+    return VA_FLOATING;
+  return is_sysv_register_record(ty) ? VA_GATHERED : VA_IN_MEMORY;
+}
+
+int va_register_layout(Type *ty) {
+  if (va_class(ty) != VA_GATHERED)
+    return 0;
+  if (target.kind == TGT_LINUX_ARM64)
+    return homogeneous_element(ty)->size;
+  SysvClasses classes = classify_sysv(ty, 0);
+  return classes.eightbyte[0] | classes.eightbyte[1] << 2;
+}
+
 static bool same_qualifiers(Type *t1, Type *t2) {
   return t1->is_const == t2->is_const && t1->is_volatile == t2->is_volatile &&
          t1->is_atomic == t2->is_atomic;

@@ -568,9 +568,14 @@ extern Type *ty_ldouble;
 
 void init_types(void);
 
+typedef enum { VA_GENERAL, VA_FLOATING, VA_IN_MEMORY, VA_BY_REFERENCE, VA_GATHERED } VaClass;
+
 bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
+bool is_wide_long_double(Type *ty);
+VaClass va_class(Type *ty);
+int va_register_layout(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
 void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
@@ -649,6 +654,8 @@ typedef enum {
   TGT_GPU64,
 } TargetKind;
 
+typedef enum { LDOUBLE_BINARY64, LDOUBLE_X87, LDOUBLE_BINARY128 } LongDoubleFormat;
+
 typedef struct {
   TargetKind kind;
   const char *ir_target_name;
@@ -658,6 +665,7 @@ typedef struct {
   int long_align;
   int ldouble_size;
   int ldouble_align;
+  LongDoubleFormat ldouble_format;
   bool link_embedded_libc;
   const char *sys_include_subdir;
   const char *user_label_prefix;
