@@ -2434,6 +2434,121 @@ static E *gen_alloca(Node *node) {
 
 static E *gen_call_holding_arguments(Node *node);
 
+typedef struct VlaScope VlaScope;
+struct VlaScope {
+  VlaScope *outer;
+  uint32_t sp_before;
+};
+static VlaScope *vla_scope;
+
+typedef struct ScopedLabel ScopedLabel;
+struct ScopedLabel {
+  ScopedLabel *next;
+  uint32_t id;
+  VlaScope *scope;
+};
+static ScopedLabel *scoped_labels;
+
+typedef struct ScopeExit ScopeExit;
+struct ScopeExit {
+  ScopeExit *next;
+  uint32_t entry;
+  uint32_t target;
+  VlaScope *from;
+};
+static ScopeExit *scope_exits;
+
+static void *vla_record(size_t size) {
+  void *record = calloc(1, size);
+  if (!record)
+    error("out of memory");
+  return record;
+}
+
+static void enter_vla_scope(void) {
+  VlaScope *scope = vla_record(sizeof *scope);
+  scope->outer = vla_scope;
+  scope->sp_before = (uint32_t)add_local(native_link ? PTR_TY : sp_ir_ty());
+  if (native_link)
+    OP(nj_op_stack_save(out, scope->sp_before));
+  else
+    set_local(scope->sp_before, e_global((uint32_t)sp_global, sp_ir_ty()));
+  vla_scope = scope;
+}
+
+static void release_vlas(VlaScope *from, VlaScope *to) {
+  if (from == to)
+    return;
+  while (from->outer != to)
+    from = from->outer;
+  E *sp = e_local(from->sp_before, local_ty[from->sp_before]);
+  if (native_link)
+    OP(nj_op_stack_restore(out, sp));
+  else
+    OP(nj_op_globalset(out, (uint32_t)sp_global, sp));
+}
+
+static void leave_vla_scopes(VlaScope *to) {
+  release_vlas(vla_scope, to);
+  vla_scope = to;
+}
+
+static void place_label(uint32_t id) {
+  OP(nj_op_label(out, id));
+  if (!emitting_fn->uses_alloca)
+    return;
+  ScopedLabel *label = vla_record(sizeof *label);
+  label->next = scoped_labels;
+  label->id = id;
+  label->scope = vla_scope;
+  scoped_labels = label;
+}
+
+static void gen_goto(uint32_t target) {
+  if (!vla_scope) {
+    OP(nj_op_jmp(out, target));
+    return;
+  }
+  ScopeExit *leaving = vla_record(sizeof *leaving);
+  leaving->next = scope_exits;
+  leaving->entry = fresh_label();
+  leaving->target = target;
+  leaving->from = vla_scope;
+  scope_exits = leaving;
+  OP(nj_op_jmp(out, leaving->entry));
+}
+
+static VlaScope *innermost_common_scope(VlaScope *a, VlaScope *b) {
+  for (; a; a = a->outer)
+    for (VlaScope *around = b; around; around = around->outer)
+      if (a == around)
+        return a;
+  return NULL;
+}
+
+static void emit_scope_exits(void) {
+  for (ScopeExit *leaving = scope_exits; leaving; leaving = leaving->next) {
+    ScopedLabel *label = scoped_labels;
+    while (label && label->id != leaving->target)
+      label = label->next;
+    OP(nj_op_label(out, leaving->entry));
+    release_vlas(leaving->from,
+                 innermost_common_scope(leaving->from, label ? label->scope : NULL));
+    OP(nj_op_jmp(out, leaving->target));
+  }
+}
+
+static bool is_vla_allocation(Node *node) {
+  return node->kind == ND_ASSIGN && node->lhs->kind == ND_VLA_PTR;
+}
+
+static bool declares_vla(Node *block) {
+  for (Node *n = block->body; n; n = n->next)
+    if (n->kind == ND_EXPR_STMT && n->lhs && is_vla_allocation(n->lhs))
+      return true;
+  return false;
+}
+
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
@@ -3170,6 +3285,8 @@ static E *gen_expr(Node *node) {
     return gen_addr(node->lhs);
 
   case ND_ASSIGN: {
+    if (is_vla_allocation(node))
+      enter_vla_scope();
     if (node->lhs->ty->is_atomic) {
       E *object = to_temp(gen_addr(node->lhs));
       E *val = gen_expr(node->rhs);
@@ -3323,6 +3440,7 @@ static E *gen_expr(Node *node) {
     return gen_call(node);
 
   case ND_STMT_EXPR: {
+    VlaScope *around = vla_scope;
     for (Node *n = node->body; n && n->next; n = n->next)
       gen_stmt(n);
     Node *last = node->body;
@@ -3331,7 +3449,13 @@ static E *gen_expr(Node *node) {
     if (!last)
       return e_i32(0);
     E *value = gen_expr(last->lhs);
-    return native_link && is_scalar(last->lhs->ty) ? to_temp(value) : value;
+    bool keeps_value = is_scalar(last->lhs->ty);
+    if (keeps_value && (native_link || vla_scope != around))
+      value = to_temp(value);
+    if (keeps_value)
+      leave_vla_scopes(around);
+    vla_scope = around;
+    return value;
   }
 
   case ND_LABEL_VAL:
@@ -3395,10 +3519,14 @@ static void gen_stmt_inner(Node *node) {
     return;
   }
 
-  case ND_BLOCK:
+  case ND_BLOCK: {
+    VlaScope *around = vla_scope;
     for (Node *n = node->body; n; n = n->next)
       gen_stmt(n);
+    if (!declares_vla(node))
+      leave_vla_scopes(around);
     return;
+  }
 
   case ND_RETURN: {
     if (node->lhs && node->lhs->is_tail_call) {
@@ -3449,16 +3577,18 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_begin = fresh_label();
     uint32_t l_cont = label_id(node->cont_label);
     uint32_t l_end = label_id(node->brk_label);
+    VlaScope *around = vla_scope;
     gen_stmt(node->init);
     OP(nj_op_label(out, l_begin));
     if (node->cond) {
       OP(nj_op_jmpif(out, gen_falsy_node(node->cond), l_end));
     }
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_cont));
+    place_label(l_cont);
     gen_stmt(node->inc);
     OP(nj_op_jmp(out, l_begin));
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
+    leave_vla_scopes(around);
     return;
   }
 
@@ -3468,12 +3598,12 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_end = label_id(node->brk_label);
     OP(nj_op_label(out, l_begin));
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_cont));
+    place_label(l_cont);
     {
       E *c = gen_expr(node->cond);
       OP(nj_op_jmpif(out, truthy(c), l_begin));
     }
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
     return;
   }
 
@@ -3508,7 +3638,7 @@ static void gen_stmt_inner(Node *node) {
     OP(nj_op_jmp(out, l_no_case));
 
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
     return;
   }
 
@@ -3518,10 +3648,10 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_GOTO:
-      if (!node->unique_label)
+    if (!node->unique_label)
       unsupported(node->tok, "a jump to a label the function does not name");
-    OP(nj_op_jmp(out, label_id(node->unique_label)));
-      return;
+    gen_goto(label_id(node->unique_label));
+    return;
 
   case ND_GOTO_EXPR:
     // The selector is a label number in an i32, whichever pointer type the C
@@ -3531,7 +3661,7 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_LABEL:
-    OP(nj_op_label(out, label_id(node->unique_label)));
+    place_label(label_id(node->unique_label));
     gen_stmt(node->lhs);
     return;
 
@@ -3867,6 +3997,9 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   i128_scratch_base = frame_size >= I128_SCRATCH_SLOTS * 16 ? frame_size - I128_SCRATCH_SLOTS * 16 : 0;
   i128_scratch_cursor = 0;
   i128_held_slots = 0;
+  vla_scope = NULL;
+  scoped_labels = NULL;
+  scope_exits = NULL;
   // A frame is worth taking only when something lives on the stack: a variable
   // that could not be promoted to a wasm local, or alloca, which moves the stack
   // pointer itself. Otherwise every local made it into a wasm local, and the
@@ -4058,6 +4191,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     OP(nj_op_return_void(out));
   else
     OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  emit_scope_exits();
 
   uint32_t start_word = (uint32_t)func_bodies->len;
   emit_type_array(func_bodies, local_ty, nparams);
