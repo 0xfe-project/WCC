@@ -732,6 +732,9 @@ static char *read_file(char *path) {
     // By convention, read from stdin if a given filename is "-".
     fp = stdin;
   } else {
+    struct stat st;
+    if (stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+      error("%s: cannot read file: %s", path, strerror(EISDIR));
     fp = fopen(path, "r");
     if (!fp)
       return NULL;
@@ -756,8 +759,6 @@ static char *read_file(char *path) {
     buflen += n;
   }
 
-  if (ferror(fp))
-    error("%s: cannot read file: %s", path, strerror(errno));
   if (fp != stdin)
     fclose(fp);
 
