@@ -1951,21 +1951,6 @@ static Token *synth_ident(char *name) {
   return tok;
 }
 
-// __builtin_va_list, spelled as a pointer into the register save area a variadic
-// call leaves behind: two counters into that area, then the two pointers va_arg
-// walks. The layout is the one include/stdarg.h used to write out by hand.
-//
-// The type lives in the compiler because it has to mean one thing. wasi-libc's
-// <bits/alltypes.h> says "typedef __builtin_va_list va_list;" and this frontend's
-// own <stdarg.h> says the same; if the two were different types, a function
-// compiled against one could not be called with a va_list built by the other, and
-// the diagnostic would be about struct assignment rather than about anything real.
-//
-// A pointer rather than the array GCC uses, because what va_list denotes here is
-// a position in a save area, not an object to copy: va_start points it at the
-// area, va_copy copies the pointer, and the va_arg helpers in the header walk it.
-// GCC's array spelling exists so that va_list decays to a pointer at a call
-// boundary, which a pointer already does.
 static Type *builtin_va_list_type(void) {
   static Type *ty;
   if (ty)
@@ -2019,17 +2004,8 @@ static Type *builtin_va_list_type(void) {
   elem->size = align_to(cur->offset + cur->ty->size, va_align);
   elem->align = va_align;
 
-  // The type is the struct, not a pointer to it: "va_list ap;" has to be
-  // storage for a cursor, so that va_copy is a struct copy with an independent
-  // position. musl's vfprintf copies its va_list to walk the format twice, and
-  // a pointer would make both copies share one position.
-  ty = elem;
+  ty = target.kind == TGT_LINUX_ARM64 ? elem : array_of(elem, 1);
   return ty;
-}
-
-static bool is_va_list_array(Type *ty) {
-  return ty->kind == TY_STRUCT && target.kind != TGT_LINUX_ARM64 &&
-         is_compatible(ty, builtin_va_list_type());
 }
 
 static bool is_typename(Token *tok) {
@@ -4095,9 +4071,6 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
       error_tok(tok, "too many arguments");
 
     if (param_ty) {
-      if (param_ty->kind == TY_PTR && is_va_list_array(arg->ty))
-        arg = new_unary(ND_ADDR, arg, arg->tok);
-      add_type(arg);
       require_assignable(param_ty, arg);
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);

@@ -106,6 +106,26 @@ grep -q '^target: LinuxArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_l
 grep -q '^target: DarwinArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_darwin-arm64.txt"   && ok "TargetLayout DarwinArm64" || bad "TargetLayout DarwinArm64"
 grep -q '^target: IosArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_ios-arm64.txt"   && ok "TargetLayout IosArm64" || bad "TargetLayout IosArm64"
 
+cat > "$work/forward.c" <<'EOF'
+#include <stdarg.h>
+int vprintf(const char *, va_list);
+int take(int, ...);
+static int print(const char *format, ...) {
+  va_list ap;
+  va_start(ap, format);
+  return vprintf(format, ap) + take(1, ap);
+}
+int main(void) { return print("%d", 1); }
+EOF
+"$wcc" --target=linux-x86_64 "$work/forward.c" -o "$work/forward.nir" && "$dump" "$work/forward.nir" > "$work/forward.txt"
+if grep -q '^  sig [0-9]*: (ptr, ptr) -> i32$' "$work/forward.txt" &&
+   grep -q '^  sig [0-9]*: (i32, ptr) -> i32 fixed=1$' "$work/forward.txt"; then
+  ok "a va_list is a pointer to the C functions of x86-64"
+else
+  bad "a va_list is a pointer to the C functions of x86-64"
+  grep '^  sig' "$work/forward.txt" | sed 's/^/  /'
+fi
+
 cat > "$work/callc_abi.c" <<'EOF'
 #include <stddef.h>
 #include <string.h>
