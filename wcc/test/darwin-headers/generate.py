@@ -96,7 +96,7 @@ for value in values:
         f'  printf("{value} %d %d ", (int)sizeof({value}), _Generic(({value}), float: 3, double: 3, long double: 3, '
         f"char *: 2, const char *: 2, default: 1));\n"
         f'  _Generic(({value}), float: show_real, double: show_real, long double: show_real, char *: show_text, '
-        f"const char *: show_text, void *: show_pointer, void (*)(int): show_handler, const fenv_t *: show_environment, "
+        f"const char *: show_text, void *: show_pointer, sem_t *: show_pointer, void (*)(int): show_handler, const fenv_t *: show_environment, "
         f"default: show_integer)({value});\n"
     )
 for scalar in scalars:

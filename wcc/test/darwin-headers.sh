@@ -58,7 +58,7 @@ same "values and layouts" layout.expected layout.actual
 xcrun nm -u symbols.host.o | sort >symbols.expected
 xcrun nm -u symbols.wcc.o | sort >symbols.actual
 same "symbols" symbols.expected symbols.actual
-"$wcc" --target=native symbols.c -o symbols
+"$wcc" --target=native symbols.c -liconv -o symbols
 
 cp "$wcc" detached-wcc
 cp "$(dirname "$wcc")/wcc-aot" "$(dirname "$wcc")/libaot_rt.a" .
