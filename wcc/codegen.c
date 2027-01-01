@@ -3358,6 +3358,17 @@ static void gen_stmt(Node *node) {
   temp_release(mark);
 }
 
+static E *gen_i128_selector(E *value, uint32_t l_no_case) {
+  int lo, hi;
+  i128_load_pair(value, &lo, &hi);
+  int selector = new_temp("I64");
+  set_local((uint32_t)selector, as_type(e_local((uint32_t)lo, "U64"), "I64"));
+  E *label_range_hi = e_binary("Shr", "I64", e_local((uint32_t)selector, "I64"), e_i64(63));
+  OP(nj_op_jmpif(out, cmp_("Ne", "I64", as_type(e_local((uint32_t)hi, "U64"), "I64"), label_range_hi),
+                 l_no_case));
+  return e_local((uint32_t)selector, "I64");
+}
+
 static void gen_stmt_inner(Node *node) {
   if (!node)
     return;
@@ -3470,20 +3481,17 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_end = label_id(node->brk_label);
     if (!is_integer(node->cond->ty))
       unsupported(node->tok, "a switch on a non-integer");
-    E *sv = to_temp(gen_expr(node->cond));
-    int s_local = (int)sv->idx;
-    // The comparisons are made in the discriminant's own type. A switch on a
-    // 64-bit value would otherwise read the temp as an i32 and compare a
-    // truncated case label.
-    const char *sty = sv->ty;
-    e_free(sv);
-
-    // Each case arm gets a label; dispatch is a comparison chain, so arms stay
-    // flat and may fall through into the next one.
     for (Node *n = node->case_next; n; n = n->case_next)
       add_case(n, fresh_label());
     if (node->default_case)
       add_case(node->default_case, fresh_label());
+    uint32_t l_no_case = node->default_case ? case_id(node->default_case) : l_end;
+
+    E *sv = gen_expr(node->cond);
+    sv = is_int128(node->cond->ty) ? gen_i128_selector(sv, l_no_case) : to_temp(sv);
+    int s_local = (int)sv->idx;
+    const char *sty = sv->ty;
+    e_free(sv);
 
     for (Node *n = node->case_next; n; n = n->case_next) {
       uint32_t id = case_id(n);
@@ -3497,7 +3505,7 @@ static void gen_stmt_inner(Node *node) {
         OP(nj_op_jmpif(out, e_binary("And", "I32", ge, le), id));
       }
     }
-    OP(nj_op_jmp(out, node->default_case ? case_id(node->default_case) : l_end));
+    OP(nj_op_jmp(out, l_no_case));
 
     gen_stmt(node->then);
     OP(nj_op_label(out, l_end));
