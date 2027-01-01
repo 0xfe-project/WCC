@@ -55,6 +55,7 @@ typedef struct {
   bool is_weak;
   bool is_noinline;
   bool is_always_inline;
+  bool is_cold;
   bool is_noreturn;
   bool is_musttail;
   bool is_statement;
@@ -3454,7 +3455,7 @@ static bool attr_among(Token *tok, char **names, int count) {
 }
 
 static char *annotation_attrs[] = {
-  "artificial", "assume_aligned", "alloc_align", "alloc_size", "cold",
+  "artificial", "assume_aligned", "alloc_align", "alloc_size",
   "const", "deprecated", "fallthrough", "flatten", "format", "format_arg", "hot", "leaf",
   "malloc", "may_alias", "maybe_unused", "nodebug", "nonnull", "nonstring",
   "nothrow", "pure", "returns_nonnull", "returns_twice", "sentinel", "tls_model", "unused",
@@ -3629,6 +3630,13 @@ static Token *attribute_list(Token *tok, Type *ty, VarAttr *attr) {
       if (attr_is(tok, "always_inline")) {
         if (attr)
           attr->is_always_inline = true;
+        tok = tok->next;
+        continue;
+      }
+
+      if (attr_is(tok, "cold")) {
+        if (attr)
+          attr->is_cold = true;
         tok = tok->next;
         continue;
       }
@@ -5254,6 +5262,8 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) 
     fn->is_noinline = true;
   if (attr->is_always_inline)
     fn->is_always_inline = true;
+  if (attr->is_cold)
+    fn->is_cold = true;
   if (attr->is_noreturn || (ty && ty->is_noreturn)) {
     fn->is_noreturn = true;
     if (fn->ty && fn->ty->kind == TY_FUNC)
