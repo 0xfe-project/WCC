@@ -733,7 +733,7 @@ static char *read_file(char *path) {
     fp = stdin;
   } else {
     struct stat st;
-    if (stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
       error("%s: cannot read file: %s", path, strerror(EISDIR));
     fp = fopen(path, "r");
     if (!fp)
