@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdio.h>
 
 static unsigned long long seen;
@@ -64,6 +65,37 @@ static void body_starts_with_a_condition_on_the_counter(void) {
   printf("left at %d\n", i);
 }
 
+static int sum_of(int n, ...) {
+  va_list args;
+  int sum = 0;
+  va_start(args, n);
+  for (int i = 0; i < n; i++)
+    sum = sum * 3 + va_arg(args, int);
+  va_end(args);
+  return sum;
+}
+
+static inline __attribute__((always_inline)) int noted_unless_impossible(unsigned b) {
+  unsigned char v = 4;
+  switch (b & 3) {
+  case 7:
+    v ^= v;
+  }
+  note(v);
+  return 1;
+}
+
+static void values_made_from_each_other_in_a_loop(void) {
+  for (int i = 0; i < 12; i++)
+    for (int j = 0; j < 12; j += 5) {
+      int six = 6;
+      switch (sum_of(3, six, i, j) & 7) {
+      default:
+        note(noted_unless_impossible(six));
+      }
+    }
+}
+
 int main(void) {
   int a[] = {5, 6, 7, 8};
   for (int x = 4; x < 10; x++)
@@ -73,4 +105,6 @@ int main(void) {
   left_on_the_first_trip(7);
   printf("%llu\n", seen);
   body_starts_with_a_condition_on_the_counter();
+  values_made_from_each_other_in_a_loop();
+  printf("%llu\n", seen);
 }
