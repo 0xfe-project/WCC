@@ -655,6 +655,7 @@ void init_target(const char *spec);
 //
 
 bool file_exists(char *path);
+bool stream_failed(FILE *f);
 
 extern StringArray include_paths;
 
@@ -666,10 +667,11 @@ extern StringArray include_paths;
 // per-unit cache (a header changing must invalidate the cached unit) and the
 // link step (a unit's dependencies are what has to exist before it).
 extern StringArray deps;
-// The dependencies of the unit being preprocessed, in the order it read them.
 extern StringArray unit_deps;
+extern StringArray unit_missing;
 void dep_begin_unit(void);
 void record_dep(char *path);
+const char *collapse_path(const char *path);
 extern bool opt_no_warnings;
 extern bool opt_fpic;
 extern bool opt_data_sections;

@@ -33,7 +33,7 @@
 // symbolic links would take readlink, which this program links against its own
 // libc to get and does not have; two spellings that differ only by a link cost
 // one extra line in the list, not a wrong answer.
-static const char *collapse_path(const char *path) {
+const char *collapse_path(const char *path) {
   static char out[4096];
   size_t n = 0;
   bool absolute = path[0] == '/';
@@ -795,10 +795,13 @@ static bool expand_macro(Token **rest, Token *tok) {
   return true;
 }
 
-// A file the include search can answer: one on disk, or one this compiler
-// carries (see embed.h). The two are the same answer to the unit that asked.
+static void record_missing(char *path);
+
 static bool source_exists(char *path) {
-  return file_exists(path) || embed_lookup(path) != NULL;
+  if (file_exists(path))
+    return true;
+  record_missing(path);
+  return embed_lookup(path) != NULL;
 }
 
 // The tokens of that file. A path nothing on disk answers to is read out of the
@@ -819,8 +822,15 @@ char *search_include_paths(char *filename) {
 
   static HashMap cache;
   char *cached = hashmap_get(&cache, filename);
-  if (cached)
+  if (cached) {
+    for (int i = 0; i < include_paths.len; i++) {
+      char *path = format("%s/%s", include_paths.data[i], filename);
+      if (!strcmp(path, cached))
+        break;
+      record_missing(path);
+    }
     return cached;
+  }
 
   for (int i = 0; i < include_paths.len; i++) {
     char *path = format("%s/%s", include_paths.data[i], filename);
@@ -920,46 +930,41 @@ static char *detect_include_guard(Token *tok) {
   return NULL;
 }
 
-// The files one unit read, for the cache entry that will stand for it. Starting
-// a unit bumps dep_unit, so a mark an earlier unit left no longer matches and
-// nothing has to be cleared.
 static HashMap unit_seen;
+static HashMap unit_missing_seen;
 static int dep_unit = 1;
 
 void dep_begin_unit(void) {
   dep_unit++;
   unit_deps.len = 0;
+  unit_missing.len = 0;
+  pragma_once = (HashMap){};
 }
 
-// Record a file this run and this unit depend on, once each, in the order the
-// preprocessor reached it. include_file calls this before it consults
-// "#pragma once" or an include guard: a header skipped because its guard was
-// already defined is still a dependency, since the guard is what decided the
-// skip. The same header is reached under more than one spelling, because a musl
-// wrapper is "#include_next <stdio.h>" and the search path that reaches it
-// spells the way there differently. One file must appear once, so both lists
-// hold collapsed paths.
+static bool first_in_unit(HashMap *seen, char *key) {
+  if (hashmap_get(seen, key) == (void *)(long)dep_unit)
+    return false;
+  hashmap_put(seen, key, (void *)(long)dep_unit);
+  return true;
+}
+
 void record_dep(char *path) {
   static HashMap seen;
   if (path[0] == '\0')
     return;
 
-  // The path is kept the way the search path spelled it, only collapsed. Making
-  // it absolute would take getcwd, and the compiler built by itself runs against
-  // a libc whose getcwd has never been exercised -- it is one more thing that can
-  // be wrong, to buy a prefix every reader already knows.
-  char *key = (char *)collapse_path(path);
-  if (hashmap_get(&seen, key))
-    return;
-  hashmap_put(&seen, format("%s", key), (void *)1);
-  strarray_push(&deps, format("%s", key));
-
-  // The same set again, per unit: two units that read the same header each have
-  // to record it, and the map above is about the whole run.
-  if (hashmap_get(&unit_seen, key) != (void *)(long)dep_unit) {
-    hashmap_put(&unit_seen, format("%s", key), (void *)(long)dep_unit);
-    strarray_push(&unit_deps, format("%s", key));
+  char *key = strdup(collapse_path(path));
+  if (!hashmap_get(&seen, key)) {
+    hashmap_put(&seen, key, (void *)1);
+    strarray_push(&deps, key);
   }
+  if (first_in_unit(&unit_seen, key))
+    strarray_push(&unit_deps, key);
+}
+
+static void record_missing(char *path) {
+  if (first_in_unit(&unit_missing_seen, path))
+    strarray_push(&unit_missing, path);
 }
 
 static Token *include_file(Token *tok, char *path, Token *filename_tok) {

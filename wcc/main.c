@@ -1,4 +1,3 @@
-// njvm-cc: C front-end for WNJR (modes: -E, --dump-ast, --emit-njvm)
 // Based on chibicc by Rui Ueyama (MIT license, see LICENSE)
 
 #include "wcc.h"
@@ -7,15 +6,22 @@
 #include "cache.h"
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
-#elif defined(_WIN32)
-#include <windows.h>
-#include <process.h>
-#include <io.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/wait.h>
+#define HOSTS_NATIVE_DRIVER 1
+#else
+#define HOSTS_NATIVE_DRIVER 0
+#endif
+
+#ifndef WCC_VERSION
+#define WCC_VERSION "unknown"
 #endif
 
 StringArray include_paths;
 StringArray deps;
 StringArray unit_deps;
+StringArray unit_missing;
 bool opt_fcommon = true;
 bool opt_fpic;
 char *base_file;
@@ -34,6 +40,18 @@ static char *opt_level;
 bool opt_data_sections;
 int pragma_pack_align = 0;
 
+static bool opt_M;
+static bool opt_MD;
+static bool opt_MM;
+static bool opt_MP;
+static char *opt_MF;
+static StringArray dep_targets;
+
+static bool opt_shared;
+static StringArray link_args;
+static int linked_files;
+static int user_include_paths;
+
 static StringArray weak_syms;
 
 void record_weak_symbol(const char *name) {
@@ -50,27 +68,34 @@ bool is_weak_symbol(const char *name) {
   return false;
 }
 static bool opt_deps;
-// Print, for every local variable of the unit, whether its address escapes. That
-// answer is the only thing the escape analysis produces, so printing it is how
-// the analysis is tested; codegen reads the same field.
 static bool opt_dump_escapes;
 bool opt_import_memory;
 bool opt_shared_memory;
 
 static void usage(int status) {
   fprintf(stderr,
-          "njvm-cc <file>... [-o <path>] [--target=<spec>] [-I<dir>] [-D<m>] [-U<m>]\n"
+          "wcc <file>... [-o <path>] [--target=<spec>] [-I<dir>] [-D<m>] [-U<m>]\n"
           "  A file that has a main and no _start is a whole program: the libc\n"
           "  this compiler carries is linked into it, and the result is written\n"
           "  to <file>.nir unless -o says otherwise.\n"
           "  -E, --dump-ast, --deps and --dump-escapes take one file and report\n"
-          "  what it became.\n");
+          "  what it became.\n"
+          "  -c, or an object, library or -shared on the command line, selects\n"
+          "  the native target.\n");
   exit(status);
 }
 
 bool file_exists(char *path) {
   struct stat st;
   return !stat(path, &st);
+}
+
+bool stream_failed(FILE *f) {
+#ifdef __wasi__
+  return fflush(f) != 0;
+#else
+  return fflush(f) != 0 || ferror(f);
+#endif
 }
 
 // The headers this compiler reads without being told: its own, then the libc it
@@ -118,18 +143,40 @@ static void add_default_include_paths(char *argv0) {
   add_include_path(strdup("/usr/include"), NULL);
 }
 
+static char *unfinished_output;
+
+static void remove_unfinished_output(void) {
+  struct stat st;
+  if (unfinished_output && !stat(unfinished_output, &st) && S_ISREG(st.st_mode))
+    unlink(unfinished_output);
+}
+
 static FILE *open_file(char *path) {
   if (!path || strcmp(path, "-") == 0)
     return stdout;
 
-  FILE *out = fopen(path, "w");
+  FILE *out = fopen(path, "wb");
   if (!out)
     error("cannot open output file: %s: %s", path, strerror(errno));
+#ifndef __wasi__
+  static bool registered;
+  if (!registered)
+    atexit(remove_unfinished_output);
+  registered = true;
+#endif
+  unfinished_output = path;
   return out;
 }
 
-// -E prints the tokens the unit became: one line per source line, a space
-// wherever the source had one.
+static void close_file(FILE *out, char *path) {
+  bool failed = stream_failed(out);
+  if (out != stdout)
+    failed = fclose(out) != 0 || failed;
+  if (failed)
+    error("cannot write output file: %s: %s", path ? path : "-", strerror(errno));
+  unfinished_output = NULL;
+}
+
 static void print_tokens(Token *tok) {
   FILE *out = open_file(opt_o);
 
@@ -143,15 +190,11 @@ static void print_tokens(Token *tok) {
     line++;
   }
   fprintf(out, "\n");
-  if (out != stdout)
-    fclose(out);
+  close_file(out, opt_o);
 }
 
-// The macros given on the command line and the ones it undefines, in the order
-// they were written. Every translation unit starts from the same set, so both
-// are replayed before each one.
-static StringArray cmdline_defs;
-static StringArray cmdline_undefs;
+static StringArray cmdline_macros;
+static StringArray forced_includes;
 
 static void apply_define(char *str) {
   char *eq = strchr(str, '=');
@@ -161,46 +204,45 @@ static void apply_define(char *str) {
     define_macro(str, "1");
 }
 
-static void define(char *str) {
-  strarray_push(&cmdline_defs, str);
+static void record_macro(char action, char *str) {
+  strarray_push(&cmdline_macros, format("%c%s", action, str));
 }
 
-// What every unit begins with: the predefined macros, then the command line.
-// config_only takes only the names that begin with an underscore: the libc is
-// compiled with those from the command line, because that is what a libc is
-// configured by (_REENTRANT, _GNU_SOURCE, _FILE_OFFSET_BITS). A program's own
-// -DFOO must not reach libc source, where FOO is an ordinary identifier.
+static bool is_config_macro(char *macro) {
+  return macro[1] == '_';
+}
+
 static void start_unit_filtered(bool config_only) {
   dep_begin_unit();
   init_macros();
-  for (int i = 0; i < cmdline_defs.len; i++)
-    if (!config_only || cmdline_defs.data[i][0] == '_')
-      apply_define(cmdline_defs.data[i]);
-  for (int i = 0; i < cmdline_undefs.len; i++)
-    if (!config_only || cmdline_undefs.data[i][0] == '_')
-      undef_macro(cmdline_undefs.data[i]);
+  for (int i = 0; i < cmdline_macros.len; i++) {
+    char *macro = cmdline_macros.data[i];
+    if (config_only && !is_config_macro(macro))
+      continue;
+    if (macro[0] == 'D')
+      apply_define(macro + 1);
+    else
+      undef_macro(macro + 1);
+  }
 }
 
 static void start_unit(void) {
   start_unit_filtered(false);
 }
 
-// The command line as the cache keys on it: every -D and -U in order, in the
-// form "D:name=val;U:name;". config_only keeps the names that begin with an
-// underscore, which is the set the libc units are compiled with.
 static char *serialize_cmdline_defines(bool config_only) {
   char *result = strdup("");
-  for (int i = 0; i < cmdline_defs.len; i++)
-    if (!config_only || cmdline_defs.data[i][0] == '_')
-      result = format("%sD:%s;", result, cmdline_defs.data[i]);
-  for (int i = 0; i < cmdline_undefs.len; i++)
-    if (!config_only || cmdline_undefs.data[i][0] == '_')
-      result = format("%sU:%s;", result, cmdline_undefs.data[i]);
+  for (int i = 0; i < cmdline_macros.len; i++) {
+    char *macro = cmdline_macros.data[i];
+    if (!config_only || is_config_macro(macro))
+      result = format("%s%d:%s", result, (int)strlen(macro), macro);
+  }
+  for (int i = 0; !config_only && i < forced_includes.len; i++)
+    result = format("%sI%d:%s", result, (int)strlen(forced_includes.data[i]),
+                    forced_includes.data[i]);
   return result;
 }
 
-// Every .c on the command line is one translation unit of one program. A single
-// unit is the common case; the wasi C library is a few hundred.
 static StringArray inputs;
 
 static char *backend_level(char *flag) {
@@ -218,22 +260,173 @@ static char *backend_level(char *flag) {
   error("unknown optimization level: %s", flag);
 }
 
+static char *make_escaped(char *path) {
+  char *out = calloc(2, strlen(path) + 1);
+  char *q = out;
+  for (char *p = path; *p; p++) {
+    if (*p == '$')
+      *q++ = '$';
+    else if (*p == ' ' || *p == '\t' || *p == '#')
+      *q++ = '\\';
+    *q++ = *p;
+  }
+  return out;
+}
+
+static char *flag_value(int argc, char **argv, int *i, char *flag) {
+  size_t len = strlen(flag);
+  if (strncmp(argv[*i], flag, len))
+    return NULL;
+  if (argv[*i][len])
+    return argv[*i] + len;
+  if (*i + 1 >= argc)
+    error("%s requires an argument", flag);
+  return argv[++*i];
+}
+
+static bool has_suffix(char *path, char *suffix) {
+  size_t len = strlen(path), suffix_len = strlen(suffix);
+  return len > suffix_len && !strcmp(path + len - suffix_len, suffix);
+}
+
+static bool has_any_suffix(char *path, char **suffixes) {
+  for (; *suffixes; suffixes++)
+    if (has_suffix(path, *suffixes))
+      return true;
+  return false;
+}
+
+static bool is_linker_input(char *path) {
+  static char *suffixes[] = {".o", ".obj", ".lo", ".a", ".lib", ".so", ".dylib", ".tbd", NULL};
+  char *version = strstr(path, ".so.");
+  return has_any_suffix(path, suffixes) || (version && isdigit(version[4]));
+}
+
+static void add_input(char *path, bool is_c) {
+  static char *other_languages[] = {".nir", ".njvm", ".s", ".S", ".cc", ".cpp", ".cxx", NULL};
+  if (!is_c && is_linker_input(path)) {
+    strarray_push(&link_args, path);
+    linked_files++;
+    return;
+  }
+  if (!is_c && has_any_suffix(path, other_languages))
+    error("%s: wcc compiles C, not this kind of file", path);
+  strarray_push(&inputs, path);
+}
+
+static void refuse_meaningful_flag(char *flag) {
+  static char *prefixes[] = {
+    "-m32", "-mx32", "-fsanitize", "-fopenmp", "-fshort-enums", "-fshort-wchar",
+    "-funsigned-char", "-fpack-struct", "-fprofile-", "-fcoverage-",
+    "-fplugin", "-finstrument-functions", "-Wa,", "-Wp,", NULL,
+  };
+  for (char **prefix = prefixes; *prefix; prefix++)
+    if (!strncmp(flag, *prefix, strlen(*prefix)))
+      error("unsupported argument: %s", flag);
+}
+
+static bool parse_dependency_flag(int argc, char **argv, int *i) {
+  char *flag = argv[*i];
+  char *value;
+  if (!strcmp(flag, "-M") || !strcmp(flag, "-MM")) {
+    opt_M = true;
+    opt_MM = opt_MM || flag[2];
+  } else if (!strcmp(flag, "-MD") || !strcmp(flag, "-MMD")) {
+    opt_MD = true;
+    opt_MM = opt_MM || flag[2] == 'M';
+  } else if (!strcmp(flag, "-MP")) {
+    opt_MP = true;
+  } else if ((value = flag_value(argc, argv, i, "-MF"))) {
+    opt_MF = value;
+  } else if ((value = flag_value(argc, argv, i, "-MT"))) {
+    strarray_push(&dep_targets, value);
+  } else if ((value = flag_value(argc, argv, i, "-MQ"))) {
+    strarray_push(&dep_targets, make_escaped(value));
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parse_linker_flag(int argc, char **argv, int *i) {
+  char *flag = argv[*i];
+  char *value;
+  if (!strcmp(flag, "-shared") || !strcmp(flag, "-dynamiclib")) {
+    opt_shared = true;
+    strarray_push(&link_args, "-shared");
+  } else if (!strncmp(flag, "-Wl,", 4) || !strcmp(flag, "-rdynamic") ||
+             !strcmp(flag, "-s")) {
+    strarray_push(&link_args, flag);
+  } else if (!strcmp(flag, "-Xlinker") || !strcmp(flag, "-framework")) {
+    value = flag_value(argc, argv, i, flag);
+    strarray_push(&link_args, flag);
+    strarray_push(&link_args, value);
+  } else if (!strcmp(flag, "-pthread")) {
+    record_macro('D', "_REENTRANT");
+    strarray_push(&link_args, "-lpthread");
+  } else if ((value = flag_value(argc, argv, i, "-l"))) {
+    strarray_push(&link_args, format("-l%s", value));
+  } else if ((value = flag_value(argc, argv, i, "-L"))) {
+    strarray_push(&link_args, format("-L%s", value));
+  } else {
+    return false;
+  }
+  return true;
+}
+
 static void parse_args(int argc, char **argv) {
+  bool is_c = false;
+  bool asked_version = false;
+  char *value;
+
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--help"))
       usage(0);
 
-    if (!strcmp(argv[i], "-o")) {
-      if (i + 1 >= argc)
-        usage(1);
-      opt_o = argv[++i];
+    if (!strcmp(argv[i], "--version")) {
+      printf("wcc %s\n", WCC_VERSION);
+      exit(0);
+    }
+
+    if (!strcmp(argv[i], "-v")) {
+      fprintf(stderr, "wcc version %s\n", WCC_VERSION);
+      asked_version = true;
       continue;
     }
 
-    if (!strncmp(argv[i], "-o", 2)) {
-      opt_o = argv[i] + 2;
+    if ((value = flag_value(argc, argv, &i, "-o"))) {
+      opt_o = value;
       continue;
     }
+
+    if (!strcmp(argv[i], "-S"))
+      error("-S is not supported: wcc writes objects with -c and NJVM IR with --emit-njvm");
+
+    if ((value = flag_value(argc, argv, &i, "-x"))) {
+      if (strcmp(value, "c") && strcmp(value, "none"))
+        error("unsupported language: %s", value);
+      is_c = !strcmp(value, "c");
+      continue;
+    }
+
+    if (!strcmp(argv[i], "-include")) {
+      strarray_push(&forced_includes, flag_value(argc, argv, &i, "-include"));
+      continue;
+    }
+
+    if (parse_dependency_flag(argc, argv, &i) || parse_linker_flag(argc, argv, &i))
+      continue;
+
+    if (!strcmp(argv[i], "-arch")) {
+      opt_target = format("darwin-%s", flag_value(argc, argv, &i, "-arch"));
+      continue;
+    }
+
+    if (!strcmp(argv[i], "-pedantic") || !strcmp(argv[i], "-pedantic-errors") ||
+        !strcmp(argv[i], "-ansi") || !strcmp(argv[i], "-P"))
+      continue;
+
+    refuse_meaningful_flag(argv[i]);
 
     if (!strcmp(argv[i], "-E")) {
       opt_E = true;
@@ -250,7 +443,6 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
-    // Standard GCC/Clang driver compatibility flags accepted as no-ops (or handled by backend).
     if (!strcmp(argv[i], "-w") || !strcmp(argv[i], "-pipe") ||
         !strcmp(argv[i], "-fPIC") || !strcmp(argv[i], "-fpic") ||
         !strcmp(argv[i], "-fPIE") || !strcmp(argv[i], "-fpie") ||
@@ -281,7 +473,6 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
-    // The third way to stop early: say which files this unit depended on.
     if (!strcmp(argv[i], "--deps")) {
       opt_deps = true;
       continue;
@@ -314,7 +505,6 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
-
     if (!strcmp(argv[i], "-I")) {
       if (i + 1 >= argc)
         usage(1);
@@ -330,24 +520,24 @@ static void parse_args(int argc, char **argv) {
     if (!strcmp(argv[i], "-D")) {
       if (i + 1 >= argc)
         usage(1);
-      define(argv[++i]);
+      record_macro('D', argv[++i]);
       continue;
     }
 
     if (!strncmp(argv[i], "-D", 2)) {
-      define(argv[i] + 2);
+      record_macro('D', argv[i] + 2);
       continue;
     }
 
     if (!strcmp(argv[i], "-U")) {
       if (i + 1 >= argc)
         usage(1);
-      strarray_push(&cmdline_undefs, argv[++i]);
+      record_macro('U', argv[++i]);
       continue;
     }
 
     if (!strncmp(argv[i], "-U", 2)) {
-      strarray_push(&cmdline_undefs, argv[i] + 2);
+      record_macro('U', argv[i] + 2);
       continue;
     }
 
@@ -361,35 +551,42 @@ static void parse_args(int argc, char **argv) {
     if (argv[i][0] == '-' && argv[i][1] != '\0')
       error("unknown argument: %s", argv[i]);
 
-    strarray_push(&inputs, argv[i]);
+    add_input(argv[i], is_c);
   }
 
-  if (inputs.len == 0)
+  if (asked_version && !inputs.len && !linked_files)
+    exit(0);
+  if (opt_c || opt_E || opt_M) {
+    for (int i = 0; i < link_args.len; i++)
+      if (link_args.data[i][0] != '-' && !opt_no_warnings)
+        fprintf(stderr, "wcc: warning: linker input unused: %s\n", link_args.data[i]);
+    link_args.len = linked_files = 0;
+    opt_shared = false;
+  }
+  if (!inputs.len && !linked_files)
     error("no input files");
-  // Emitting the module is what a compiler does; -E and --dump-ast are the two
-  // ways to ask it to stop early instead. So a bare "wcc a.c -o a.bin" needs no
-  // mode word, and --emit-njvm is still accepted for a reader who wants to say
-  // it out loud.
+  for (int i = 0; opt_o && i < inputs.len; i++)
+    if (!strcmp(opt_o, inputs.data[i]))
+      error("%s: the output would replace this input", opt_o);
+  for (int i = 0; opt_o && i < link_args.len; i++)
+    if (!strcmp(opt_o, link_args.data[i]))
+      error("%s: the output would replace this input", opt_o);
+  if (opt_M) {
+    if (inputs.len > 1)
+      error("-M and -MM take one file; %d were given", inputs.len);
+    return;
+  }
   if (!opt_E && !opt_dump_ast && !opt_deps && !opt_dump_escapes)
     opt_emit_njvm = true;
   if ((int)opt_E + (int)opt_dump_ast + (int)opt_deps + (int)opt_dump_escapes +
         (int)opt_emit_njvm != 1)
     error("exactly one of -E, --dump-ast, --deps, --dump-escapes or --emit-njvm"
           " is required");
-  // The inspection modes show what one file became; there is nothing to show for
-  // a program made of several.
   if ((opt_E || opt_dump_ast || opt_deps || opt_dump_escapes) && inputs.len > 1)
     error("-E, --dump-ast, --deps and --dump-escapes take one file; %d were"
           " given", inputs.len);
 }
 
-// The escape answer for every local variable of every function in the unit. A
-// variable that says "value" is one whose address nothing took, so code
-// generation may hold it in a register instead of a frame slot; "escapes" is
-// everything else, including the objects the compiler puts in the frame itself.
-//
-// This is the analysis' only output, so this is what tests it: the names in the
-// list, and which side of that line each one lands on.
 static void dump_escapes(Obj *prog, FILE *out) {
   for (Obj *fn = prog; fn; fn = fn->next) {
     if (!fn->is_function || !fn->body)
@@ -401,10 +598,6 @@ static void dump_escapes(Obj *prog, FILE *out) {
   }
 }
 
-// Links a unit's object list after `tail` and returns the tail of the result, so
-// that the next unit follows this one. Order is the order the units were given
-// on the command line; nothing depends on it except the addresses in the data
-// area.
 static Obj *append_program(Obj *tail, Obj *unit) {
   if (!unit)
     return tail;
@@ -415,6 +608,143 @@ static Obj *append_program(Obj *tail, Obj *unit) {
   return unit;
 }
 
+static Token *read_unit(char *path) {
+  start_unit();
+  base_file = path;
+  record_dep(path);
+  Token *tok = tokenize_file(path);
+  if (!tok)
+    error("%s: cannot open file: %s", path, strerror(errno));
+  for (int i = forced_includes.len - 1; i >= 0; i--) {
+    Token *include = tokenize_text("<command-line>",
+                                   format("#include \"%s\"\n", forced_includes.data[i]));
+    Token *last = include;
+    while (last->next->kind != TK_EOF)
+      last = last->next;
+    last->next = tok;
+    tok = include;
+  }
+  return tok;
+}
+
+static bool is_under(char *path, char *dir) {
+  size_t len = strlen(dir);
+  return !strncmp(path, dir, len) && (path[len] == '/' || (len && dir[len - 1] == '/'));
+}
+
+static bool is_system_header(char *path) {
+  for (int i = 0; i < include_paths.len; i++)
+    if (is_under(path, (char *)collapse_path(include_paths.data[i])))
+      return i >= user_include_paths;
+  return false;
+}
+
+static char *replace_extension(char *path, char *extension) {
+  char *slash = strrchr(path, '/');
+  char *name = slash ? slash + 1 : path;
+  char *dot = strrchr(name, '.');
+  int len = dot && dot != name ? dot - path : strlen(path);
+  return format("%.*s%s", len, path, extension);
+}
+
+static char *default_object(char *source) {
+  return replace_extension(basename(strdup(source)), ".o");
+}
+
+static void write_dependencies(void) {
+  char *path = opt_MF;
+  if (!path && opt_MD)
+    path = replace_extension(opt_o && !opt_E ? opt_o : default_object(inputs.data[0]), ".d");
+  if (!path)
+    path = opt_o;
+  if (!dep_targets.len)
+    strarray_push(&dep_targets,
+                  make_escaped(opt_o && !opt_M && !opt_E ? opt_o : default_object(inputs.data[0])));
+
+  FILE *out = open_file(path);
+  for (int i = 0; i < dep_targets.len; i++)
+    fprintf(out, "%s%s", i ? " " : "", dep_targets.data[i]);
+  fprintf(out, ":");
+  StringArray headers = {};
+  for (int i = 0; i < deps.len; i++) {
+    char *dep = deps.data[i];
+    if (!file_exists(dep) || (opt_MM && is_system_header(dep)))
+      continue;
+    fprintf(out, " \\\n  %s", make_escaped(dep));
+    bool is_input = false;
+    for (int j = 0; j < inputs.len; j++)
+      is_input = is_input || !strcmp(dep, collapse_path(inputs.data[j]));
+    if (!is_input)
+      strarray_push(&headers, dep);
+  }
+  fprintf(out, "\n");
+  for (int i = 0; opt_MP && i < headers.len; i++)
+    fprintf(out, "\n%s:\n", make_escaped(headers.data[i]));
+  close_file(out, path);
+}
+
+#if HOSTS_NATIVE_DRIVER
+static void compile_each_input_in_a_child(void) {
+  StringArray sources = inputs;
+  bool failed = false;
+  for (int i = 0; i < sources.len; i++) {
+    pid_t child = fork();
+    if (child < 0)
+      error("cannot start a compilation: %s", strerror(errno));
+    if (child == 0) {
+      inputs = (StringArray){};
+      strarray_push(&inputs, sources.data[i]);
+      return;
+    }
+    int status;
+    if (waitpid(child, &status, 0) < 0)
+      error("cannot wait for a compilation: %s", strerror(errno));
+    failed = failed || !WIFEXITED(status) || WEXITSTATUS(status);
+  }
+  exit(failed);
+}
+
+static _Noreturn void run_native_driver(NirMod *mod) {
+  char path[4096];
+#if defined(__APPLE__)
+  uint32_t size = sizeof(path);
+  if (_NSGetExecutablePath(path, &size) != 0)
+    error("cannot locate wcc executable");
+#else
+  ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+  if (n < 0 || n == sizeof(path) - 1)
+    error("cannot locate wcc executable");
+  path[n] = 0;
+#endif
+  StringArray args = {};
+  strarray_push(&args, format("%s/wcc-aot", dirname(path)));
+  if (mod) {
+    FILE *ir = tmpfile();
+    if (!ir)
+      error("cannot create temporary IR: %s", strerror(errno));
+    nir_mod_write_file(mod, ir);
+    if (stream_failed(ir) || fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
+      error("cannot pass IR to wcc-aot: %s", strerror(errno));
+    if (opt_c)
+      strarray_push(&args, "-c");
+    if (opt_function_sections)
+      strarray_push(&args, "-ffunction-sections");
+    if (opt_level)
+      strarray_push(&args, opt_level);
+  } else {
+    strarray_push(&args, format("--link=%s", target.ir_target_name));
+  }
+  strarray_push(&args, opt_o[0] == '-' ? format("./%s", opt_o) : opt_o);
+  if (link_args.len)
+    strarray_push(&args, "--");
+  for (int i = 0; i < link_args.len; i++)
+    strarray_push(&args, link_args.data[i]);
+  strarray_push(&args, NULL);
+  execv(args.data[0], args.data);
+  error("cannot execute %s: %s (run make -C wcc native)", args.data[0], strerror(errno));
+}
+#endif
+
 static Obj *find_function(Obj *prog, char *name) {
   for (Obj *obj = prog; obj; obj = obj->next)
     if (obj->is_function && !strcmp(obj->name, name))
@@ -422,10 +752,6 @@ static Obj *find_function(Obj *prog, char *name) {
   return NULL;
 }
 
-// Whether the units named on the command line are the libc's own sources. A
-// build that names them has said what it wants, down to which crt it links and
-// what its entry point is called; adding this compiler's copy as well would
-// define every symbol twice.
 static bool inputs_include_libc(void) {
   for (int i = 0; i < inputs.len; i++)
     if (strstr(inputs.data[i], "wcc-libc/"))
@@ -436,104 +762,74 @@ static bool inputs_include_libc(void) {
 int main(int argc, char **argv) {
   cache_set_program_path(argv[0]);
   parse_args(argc, argv);
-  if (opt_c && !opt_target)
+  if ((opt_c || link_args.len) && !opt_target)
     opt_target = "native";
   init_target(opt_target);
-#if defined(__linux__) || defined(__APPLE__)
-  // Preserve the .nir and .njvm conventions used by IR consumers.
-  // Enable AOT linking for any Native64 target when not emitting raw IR.
+#if HOSTS_NATIVE_DRIVER
   bool is_native_target = target.kind != TGT_WASM32 && target.kind != TGT_GPU64 && opt_target && strcmp(opt_target, "njvm") != 0;
   native_link = opt_emit_njvm && !explicit_ir && is_native_target &&
-                !(opt_o && strlen(opt_o) >= 4 && !strcmp(opt_o + strlen(opt_o) - 4, ".nir")) &&
-                !(opt_o && strlen(opt_o) >= 5 && !strcmp(opt_o + strlen(opt_o) - 5, ".njvm"));
-  if (native_link && !opt_o) {
-    if (opt_c) {
-      char *name = inputs.data[0];
-      int len = strlen(name);
-      if (len > 2 && !strcmp(name + len - 2, ".c"))
-        len -= 2;
-      opt_o = format("%.*s.o", len, name);
-    } else {
-      opt_o = "a.out";
-    }
-  }
+                !(opt_o && (has_suffix(opt_o, ".nir") || has_suffix(opt_o, ".njvm")));
+  if (native_link && opt_c && !opt_o && inputs.len > 1)
+    compile_each_input_in_a_child();
+  if (native_link && !opt_o)
+    opt_o = opt_c ? default_object(inputs.data[0]) : "a.out";
 #endif
-  init_macros();
-  // The command line is replayed per unit by start_unit; what parse_args did is
-  // only for the modes that never reach a unit.
+  if ((linked_files || opt_shared) && !native_link)
+    error("linking needs a native target and a macOS or Linux host");
+#if HOSTS_NATIVE_DRIVER
+  if (native_link && !inputs.len)
+    run_native_driver(NULL);
+#endif
 
-
+  user_include_paths = include_paths.len;
   add_default_include_paths(argv[0]);
 
-  // What the cache keys on. The libc units see only the configuration macros.
   char *defines_str = serialize_cmdline_defines(false);
   char *defines_config = serialize_cmdline_defines(true);
   bool verify_cache = getenv("WNJR_CACHE_VERIFY") != NULL;
 
-  if (!base_file)
-    base_file = inputs.data[0];
-
-  // The two modes that show one file's preprocessing or syntax stop at the first
-  // (and only) unit.
-  if (opt_E || opt_dump_ast || opt_deps || opt_dump_escapes) {
-    start_unit();
-    base_file = inputs.data[0];
-    record_dep(inputs.data[0]);
-    Token *tok = tokenize_file(inputs.data[0]);
-    if (!tok)
-      error("%s: cannot open file: %s", inputs.data[0], strerror(errno));
-    tok = preprocess(tok);
+  if (opt_E || opt_M || opt_dump_ast || opt_deps || opt_dump_escapes) {
+    Token *tok = preprocess(read_unit(inputs.data[0]));
+    if (opt_M || opt_MD)
+      write_dependencies();
+    if (opt_M)
+      return 0;
     if (opt_deps) {
       FILE *out = open_file(opt_o);
       for (int i = 0; i < deps.len; i++)
         fprintf(out, "%s\n", deps.data[i]);
-      if (out != stdout)
-        fclose(out);
+      close_file(out, opt_o);
       return 0;
     }
     if (opt_E) {
-      if (opt_o && !freopen(opt_o, "w", stdout))
-        error("cannot open output file: %s: %s", opt_o, strerror(errno));
       print_tokens(tok);
       return 0;
     }
     if (opt_dump_escapes) {
       FILE *out = open_file(opt_o);
       dump_escapes(parse(tok, 0), out);
-      if (out != stdout)
-        fclose(out);
+      close_file(out, opt_o);
       return 0;
     }
     FILE *out = open_file(opt_o);
     dump_ast(parse(tok, 0), out);
-    if (out != stdout)
-      fclose(out);
+    close_file(out, opt_o);
     return 0;
   }
 
-  // Preprocess and parse every unit, splicing them into one program. The
-  // preprocessing state is per unit (macros are), so it runs per unit.
   Obj *prog = NULL;
   Obj *tail = NULL;
   for (int i = 0; i < inputs.len; i++) {
-    start_unit();
-    base_file = inputs.data[i];
-    record_dep(inputs.data[i]);
-    Token *tok = tokenize_file(inputs.data[i]);
-    if (!tok)
-      error("%s: cannot open file: %s", inputs.data[i], strerror(errno));
-
+    Token *tok = read_unit(inputs.data[i]);
     char *cached_pp = cache_read_pp(inputs.data[i], defines_str);
     if (cached_pp) {
+      Token *source = tok;
       tok = tokenize_text(inputs.data[i], cached_pp);
       convert_pp_tokens(tok);
       join_adjacent_string_literals(tok);
       if (verify_cache)
-        cache_verify(inputs.data[i], tok, inputs.data[i], NULL);
+        cache_verify(inputs.data[i], tok, source);
     } else {
-      // The cache holds the stream before adjacent string literals are joined:
-      // a joined token's text is not all in its loc, so writing it would lose the
-      // pieces after the first.
       tok = preprocess_to_join(tok);
       cache_write_pp(inputs.data[i], tok, defines_str);
       join_adjacent_string_literals(tok);
@@ -545,30 +841,14 @@ int main(int argc, char **argv) {
     tail = append_program(tail, unit);
   }
 
-  // A unit that defines main and no entry point is the ordinary case: one .c
-  // file with a main, compiled by a compiler that carries the libc. The crt
-  // links against __main_argc_argv — the name wasi-sdk builds get by passing
-  // -Dmain=__main_argc_argv — so that is the name it is given here.
-  //
-  // Renaming the object and not the token: this unit is already parsed, so its
-  // own calls to main are resolved to this object and do not need the name, and
-  // the preprocessor state of the next unit stays what it was.
   bool link_libc = false;
-  // The program's own main took no arguments, so the libc's __main_void.c — the
-  // thing that fetches argv and calls __main_argc_argv — is not part of it.
   bool main_void = false;
   if (opt_emit_njvm && target.link_embedded_libc && !inputs_include_libc()) {
     Obj *main_fn = find_function(prog, "main");
     if (main_fn && !find_function(prog, "_start")) {
-      // Two names, because there are two shapes: the crt calls __main_void(),
-      // and __main_void.c calls __main_argc_argv(argc, argv). A main that takes
-      // arguments is the second, and a main that takes none stands in for the
-      // first.
       main_void = main_fn->ty->params == NULL;
       main_fn->name = strdup(main_void ? "__main_void" : "__main_argc_argv");
 
-      // It keeps its name outside the module. A host that was calling "main"
-      // before the libc was linked in is calling the same function afterwards.
       if (!main_fn->export_name)
         main_fn->export_name = strdup("main");
 
@@ -576,9 +856,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  // The libc is C source, like the units named, and is parsed the same way: this
-  // front end is its own linker. It goes after them, so that a program's own
-  // symbols are the ones that are already in the table when it arrives.
   if (link_libc) {
     for (int i = 0; i < libc_units_len; i++) {
       if (main_void && !strcmp(libc_units[i].name, "src/__main_void.c"))
@@ -592,8 +869,8 @@ int main(int argc, char **argv) {
         convert_pp_tokens(tok);
         join_adjacent_string_literals(tok);
         if (verify_cache)
-          cache_verify(libc_units[i].name, tok, base_file,
-                       (char *)libc_units[i].text);
+          cache_verify(libc_units[i].name, tok,
+                       tokenize_text(base_file, (char *)libc_units[i].text));
       } else {
         tok = preprocess_to_join(tokenize_text(base_file, (char *)libc_units[i].text));
         cache_write_pp_named(libc_units[i].name, tok, defines_config);
@@ -603,8 +880,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  // No -o: the module is named after the first unit, so "wcc main.c" is a
-  // complete command. A ".c" becomes ".nir"; any other name gets ".nir" appended.
   if (opt_emit_njvm && !opt_o) {
     char *name = inputs.data[0];
     int len = strlen(name);
@@ -617,67 +892,16 @@ int main(int argc, char **argv) {
     NirMod mod;
     nir_mod_init(&mod);
     njvm_emit_module(prog, &mod);
-#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-    if (native_link) {
-      // Hand the IR to the sibling driver without a shell.
-      char path[4096];
-#if defined(__APPLE__)
-      uint32_t sz = sizeof(path);
-      if (_NSGetExecutablePath(path, &sz) != 0)
-        error("cannot locate wcc executable");
-      char *driver = format("%s/wcc-aot", dirname(path));
-#elif defined(_WIN32)
-      DWORD n = GetModuleFileNameA(NULL, path, (DWORD)(sizeof(path) - 1));
-      if (n == 0 || n >= sizeof(path) - 1)
-        error("cannot locate wcc executable");
-      path[n] = 0;
-      char *driver = format("%s/wcc-aot.exe", dirname(path));
-#else
-      ssize_t n = readlink("/proc/self/exe", path, sizeof(path)-1);
-      if (n < 0 || n == sizeof(path)-1)
-        error("cannot locate wcc executable");
-      path[n] = 0;
-      char *driver = format("%s/wcc-aot", dirname(path));
+    if (opt_MD)
+      write_dependencies();
+#if HOSTS_NATIVE_DRIVER
+    if (native_link)
+      run_native_driver(&mod);
 #endif
-      FILE *ir = tmpfile();
-      if (!ir)
-        error("cannot create temporary IR: %s", strerror(errno));
-      nir_mod_write_file(&mod, ir);
-      if (fseek(ir, 0, SEEK_SET) || dup2(fileno(ir), STDIN_FILENO) < 0)
-        error("cannot pass IR to wcc-aot: %s", strerror(errno));
-      const char *dargs[7];
-      int di = 0;
-      dargs[di++] = driver;
-      if (opt_c)
-        dargs[di++] = "-c";
-      if (opt_function_sections)
-        dargs[di++] = "-ffunction-sections";
-      if (opt_level)
-        dargs[di++] = opt_level;
-      dargs[di++] = opt_o;
-      dargs[di] = NULL;
-#if defined(_WIN32)
-      intptr_t rc = _spawnv(_P_WAIT, driver, (const char *const *)dargs);
-      if (rc < 0)
-        error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
-      return (int)rc;
-#else
-      execv(driver, (char *const *)dargs);
-      error("cannot execute %s: %s (run make -C wcc native)", driver, strerror(errno));
-#endif
-    }
-#endif
-    FILE *out = stdout;
-    if (opt_o) {
-      out = fopen(opt_o, "wb");
-      if (!out)
-        error("cannot open output file: %s: %s", opt_o, strerror(errno));
-    }
+    FILE *out = open_file(opt_o);
     nir_mod_write_file(&mod, out);
-    if (out != stdout)
-      fclose(out);
+    close_file(out, opt_o);
     nir_mod_free(&mod);
-    return 0;
   }
 
   return 0;
