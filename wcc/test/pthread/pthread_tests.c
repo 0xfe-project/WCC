@@ -53,3 +53,13 @@ int test_sequential(void) {
     }
     return seq_sum; /* 1+2+...+10 = 55 */
 }
+
+static void *return_arg(void *arg) { return arg; }
+
+int test_creator_stack_untouched(void) {
+    volatile int a = 1, b = 2, c = 3, d = 4;
+    pthread_t t;
+    if (pthread_create(&t, 0, return_arg, 0) != 0) return -1;
+    pthread_join(t, 0);
+    return a * 1000 + b * 100 + c * 10 + d; /* expect 1234 */
+}

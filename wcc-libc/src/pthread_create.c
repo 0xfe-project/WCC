@@ -114,6 +114,10 @@ static void __pthread_exit(void *result)
 #endif
 	}
 
+#ifndef __wasilibc_unmodified_upstream
+	__gc_thread_unregister();
+#endif
+
 	/* Access to target the exiting thread with syscalls that use
 	 * its kernel tid is controlled by killlock. For detached threads,
 	 * any use past this point would have undefined behavior, but for
@@ -205,7 +209,6 @@ static void __pthread_exit(void *result)
 		__unmapself(self->map_base, self->map_size);
 	}
 #else
-	__gc_thread_unregister();
 	if (state==DT_DETACHED && self->map_base) {
 		/* As we use malloc/free which is considerably more complex
 		 * than mmap/munmap to call and can even require a valid

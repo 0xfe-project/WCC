@@ -37,7 +37,7 @@ for name in $cases; do
         continue
     fi
     echo main >"$work/$name.calls"
-    njvm_run "$work/$name.nir" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
+    NODE_NO_WARNINGS=1 within_seconds 60 node "$test_dir/njvm-run.mjs" "$work/$name.nir" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
     rc=$?
     if [ "$rc" -eq 0 ] && [ "$(tail -1 "$work/$name.out")" = "main -> 0" ]; then
         echo "[pass] $name"
