@@ -1,35 +1,36 @@
-#!/bin/sh
-# pthread / wasi-threads end-to-end test.
-set -eu
+#!/bin/bash
+set -u
+
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../.." && pwd)
-libc=$root/njvm-cc-libc
-wcc=$root/njvm-cc/wcc
-cli=$root/target/debug/njvm-cli
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-srcs=$(cd "$libc" && find . -name '*.c' | LC_ALL=C sort | sed 's|^\./||' \
-  | grep -v 'src/__init_tls.c' \
-  | grep -v 'src/malloc.c' \
-  | grep -v 'src/crt1-command.c' \
-  | grep -v 'src/__main_void.c' \
-  | sed "s|^|$libc/|")
+. "$here/../prerequisites.sh"
+. "$here/../libc-units.sh"
+build_wcc
+require_njvm_runner
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+libc_units "$libc"
+units="$units $libc/src/pthread_create.c"
+
 fail=0
-for tfile in simple_thread multi_thread pthread_tests; do
-  "$wcc" -D_REENTRANT -I"$libc/src" --import-memory --shared-memory \
-    -o "$tmp/$tfile.nir" "$here/wasi_threads_stubs.c" $srcs "$here/$tfile.c" \
-    2>"$tmp/$tfile.err" || { echo "[FAIL] $tfile: compile"; cat "$tmp/$tfile.err"; fail=1; continue; }
-  while read -r name want; do
-    grep -qw "$name" "$here/$tfile.c" || continue
-    printf '%s\n' "$name" > "$tmp/calls.txt"
-    got=$(timeout 30 "$cli" run "$tmp/$tfile.nir" --batch "$tmp/calls.txt" 2>/dev/null \
-          | sed -n "s/^$name -> //p")
+for name in simple_thread multi_thread pthread_tests; do
+  if ! "$wcc" -D_REENTRANT -I"$libc/src" --import-memory --shared-memory \
+       -o "$work/$name.nir" "$here/wasi_threads_stubs.c" $units "$here/$name.c" 2>"$work/$name.err"; then
+    echo "[FAIL] $name: compile"
+    cat "$work/$name.err"
+    fail=1
+    continue
+  fi
+  while read -r function want; do
+    grep -qw "$function" "$here/$name.c" || continue
+    got=$(NODE_NO_WARNINGS=1 within_seconds 30 node "$test_dir/njvm-run.mjs" "$work/$name.nir" "$function" 2>"$work/$name.err")
     if [ "$got" = "$want" ]; then
-      printf '[PASS] %-30s = %s\n' "$name" "$got"
+      echo "[PASS] $function = $got"
     else
-      printf '[FAIL] %-30s want=%s got=%s\n' "$name" "$want" "$got"
+      echo "[FAIL] $function: want $want, got ${got:-nothing}"
+      head -5 "$work/$name.err"
       fail=1
     fi
-  done < "$here/expect.txt"
+  done <"$here/expect.txt"
 done
 exit $fail

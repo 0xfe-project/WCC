@@ -2,18 +2,11 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../.." && pwd)
-cc="$root/njvm-cc/wcc"
-runner="$root/target/debug/njvm-cli"
-work=${TMPDIR:-/tmp}/njvm-cc-gc
-rm -rf "$work"
-mkdir -p "$work" || exit 1
-
-make -C "$root/njvm-cc" >/dev/null || exit 1
-if ! cargo build --offline -q --manifest-path "$root/Cargo.toml" -p njvm-cli --bin njvm-cli 2>"$work/cargo.err"; then
-    cat "$work/cargo.err"
-    exit 1
-fi
+. "$here/../prerequisites.sh"
+build_wcc
+require_njvm_runner
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 if [ "$#" -gt 0 ]; then
     cases="$*"
@@ -27,15 +20,15 @@ fail=0
 for name in $cases; do
     src="$here/$name.c"
     if [[ "$name" == roots-thread || "$name" == thread-* ]]; then
-        libc_srcs=$(cd "$root/njvm-cc-libc" && find . -name '*.c' | LC_ALL=C sort | sed 's|^\./||' \
+        libc_srcs=$(cd "$libc" && find . -name '*.c' | LC_ALL=C sort | sed 's|^\./||' \
             | grep -v 'src/__init_tls.c' | grep -v 'src/malloc.c' \
             | grep -v 'src/crt1-command.c' | grep -v 'src/__main_void.c' \
-            | sed "s|^|$root/njvm-cc-libc/|")
-        WNJR_CACHE=0 "$cc" -DGC_TEST -D_REENTRANT --import-memory --shared-memory \
+            | sed "s|^|$libc/|")
+        WNJR_CACHE=0 "$wcc" -DGC_TEST -D_REENTRANT --import-memory --shared-memory \
             -o "$work/$name.nir" "$src" "$here/../pthread/wasi_threads_stubs.c" $libc_srcs \
             >"$work/$name.compile" 2>&1
     else
-        WNJR_CACHE=0 "$cc" -DGC_TEST -o "$work/$name.nir" "$src" >"$work/$name.compile" 2>&1
+        WNJR_CACHE=0 "$wcc" -DGC_TEST -o "$work/$name.nir" "$src" >"$work/$name.compile" 2>&1
     fi
     if [ "$?" -ne 0 ]; then
         echo "[FAIL] $name: compile"
@@ -44,7 +37,7 @@ for name in $cases; do
         continue
     fi
     echo main >"$work/$name.calls"
-    "$runner" run "$work/$name.nir" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
+    NODE_NO_WARNINGS=1 within_seconds 60 node "$test_dir/njvm-run.mjs" "$work/$name.nir" --batch "$work/$name.calls" >"$work/$name.out" 2>"$work/$name.err"
     rc=$?
     if [ "$rc" -eq 0 ] && [ "$(tail -1 "$work/$name.out")" = "main -> 0" ]; then
         echo "[pass] $name"
@@ -56,7 +49,6 @@ for name in $cases; do
         fail=$((fail + 1))
     fi
 done
-
 
 echo "gc: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

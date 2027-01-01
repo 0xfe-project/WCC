@@ -49,6 +49,8 @@
 
 ## Building
 
+`wcc-aot` needs Rust 1.95 or newer.
+
 ```bash
 # Build the C frontend
 make -C wcc
@@ -69,12 +71,24 @@ wcc/wcc --target=native prog.c -o prog
 make -C wcc check-native
 ```
 
-`wcc-aot` compiles NJVM-IR v2 via [NJVM](https://github.com/0xfe-project/NJVM)'s unified SSA + `regalloc2` pipeline, writes a relocatable ELF object with `aot-core`, and invokes host `cc` only to link the object with `libaot_rt.a` and system libc. The resulting executable needs no runtime installation.
+`wcc-aot` compiles NJVM-IR v2 via [NJVM](https://github.com/0xfe-project/NJVM)'s unified SSA + `regalloc2` pipeline, writes a relocatable object with `aot-core`, and links it with the system libc through the built-in mold linker on Linux x86_64 and macOS arm64, or through `zig cc` for any other target. The resulting executable needs no runtime installation.
 
-Use `--emit-njvm` or a `.nir` output filename to emit NJVM Binary IR directly (which can also be executed with `njvm-jit` from NJVM):
+`wcc` also works as the `CC` of a build. `-c`, or an object, library or linker flag on the command line, selects the native target; a source alone still becomes an NJVM module, so a build that compiles and links in one step passes `--target=native`:
+
+```bash
+make -j CC=/path/to/wcc/wcc
+make -j CC="/path/to/wcc/wcc --target=native"
+```
+
+Header dependencies (`-MD`, `-MMD`, `-MP`, `-MF`, `-MT`, `-MQ`) are written as GNU C writes them. Options that would change the program and are not implemented, such as `-m32` or `-fsanitize=`, are refused; `-g`, `-W*` and the other `-f*`/`-m*` options are accepted without effect.
+
+Use `--emit-njvm` or a `.nir` output filename to emit NJVM Binary IR directly. `--target=native` writes the module that `wcc-aot` compiles; `--target=njvm` writes a self-contained one, with its own stack and memory, for `njvm-jit` from NJVM:
 
 ```bash
 wcc/wcc --target=native prog.c --emit-njvm -o prog.nir
+wcc/wcc-aot -c prog.o < prog.nir
+
+wcc/wcc --target=njvm prog.c -o prog.nir
 njvm-jit prog.nir -O2
 ```
 
@@ -154,6 +168,14 @@ make -C wcc test
 make -C wcc check-native
 cargo test --workspace
 ```
+
+A suite whose prerequisite is absent prints `NOT RUN: <reason>` and exits with status 77.
+
+| Suites in `wcc/test` | Prerequisite |
+| --- | --- |
+| `test.sh`, `dump-test.sh`, `chibicc-test.sh`, `bootstrap-emit.sh` | `git clone https://github.com/rui314/chibicc.git vendor/chibicc` |
+| `e2e.sh`, `init-large.sh`, `libc-io.sh`, `gc/run.sh`, `pthread/run.sh`, `chibicc-test.sh --target=wasm`, `bootstrap.sh`, `bootstrap-emit.sh`, `self-compile.sh --run` | Node.js 26, and `njvm`, built from the revision in `Cargo.lock` unless `NJVM` names one |
+| `cache-wasi.sh` | `wasmtime` and `WCC_WASM=<wcc.wasm>` |
 
 ## License
 

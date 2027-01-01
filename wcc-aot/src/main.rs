@@ -4,9 +4,9 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read},
-    path::Path,
-    process::Command,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -20,15 +20,12 @@ fn parse_level(digit: &str) -> Option<njvm::OptimizationLevel> {
     }
 }
 
-/// The optimization level named by NJVM_OPT_LEVEL, O0 when unset.
 fn level_from_env() -> njvm::OptimizationLevel {
     parse_level(env::var("NJVM_OPT_LEVEL").unwrap_or_default().trim())
         .unwrap_or(njvm::OptimizationLevel::O0)
 }
 
 fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
-    // In native mode wcc records the total static extent in global 0 and the
-    // start of zero-initialized globals (bss_base) in immutable global 1.
     let (g, extra) = match m.globals.as_slice() {
         [g] => (g, None),
         [g, base] => (g, Some(*base)),
@@ -68,10 +65,6 @@ fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
     }
     m.stack_pointer = None;
     m.globals.clear();
-    // Rename user `main` -> `aot_main` and synthesize `main` wrapper + `aot_trap`
-    // directly in NJVM IR when linking a standalone WCC executable.
-    // For relocatable `-c` object files (e.g. linked by rustc/ld with other objects),
-    // keep the user's `main` and avoid colliding `aot_main`/`aot_trap` globals.
     let mut main_fn_idx = None;
     if !emit_obj_only {
         for e in &mut m.exports {
@@ -239,8 +232,22 @@ fn prepare(m: &mut Module, emit_obj_only: bool) -> Result<(Vec<u8>, u64)> {
     Ok((data, bss_size))
 }
 
-fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
-    match layout.target {
+fn target_named(name: &str) -> Result<TargetKind> {
+    Ok(match name {
+        "LinuxX86_64" => TargetKind::LinuxX86_64,
+        "LinuxArm64" => TargetKind::LinuxArm64,
+        "DarwinX86_64" => TargetKind::DarwinX86_64,
+        "DarwinArm64" => TargetKind::DarwinArm64,
+        "IosArm64" => TargetKind::IosArm64,
+        "WindowsX86_64" => TargetKind::WindowsX86_64,
+        "WindowsArm64" => TargetKind::WindowsArm64,
+        "Portable64" => TargetKind::Portable64,
+        _ => return Err(format!("unknown target: {name}").into()),
+    })
+}
+
+fn target_spec(kind: TargetKind) -> Result<TargetSpec> {
+    match kind {
         TargetKind::LinuxX86_64 => Ok(TargetSpec::linux_x86_64_native()),
         TargetKind::LinuxArm64 => Ok(TargetSpec::linux_arm64_native()),
         TargetKind::DarwinX86_64 => Ok(TargetSpec::darwin_x86_64_aot()),
@@ -280,34 +287,67 @@ fn target_spec_from_layout(layout: TargetLayout) -> Result<TargetSpec> {
     }
 }
 
+const MACHO_DATA_SECTIONS: usize = 200;
+
+fn bound_name(symbol: &DataSymbol) -> Option<&String> {
+    let referenced_by_own_name = symbol.weak && !symbol.is_local;
+    symbol
+        .bind_name
+        .as_ref()
+        .filter(|_| !referenced_by_own_name)
+}
+
+fn bindings_within(data_symbols: &[DataSymbol], is_bss: bool) -> Vec<(String, u64)> {
+    data_symbols
+        .iter()
+        .filter(|s| !s.is_tls && s.is_bss == is_bss)
+        .filter_map(|s| Some((bound_name(s)?.clone(), s.offset)))
+        .collect()
+}
+
+fn name_section_start(artifact: &mut CompiledArtifact, name: &str, section: SectionId) {
+    let symbols = &artifact.object.symbols;
+    if !symbols
+        .iter()
+        .any(|s| s.section == section && s.offset == 0)
+    {
+        artifact.define_data_symbol(name, section, 0, 0, SymbolLinkage::Local);
+    }
+}
+
 fn compile(
     input: &[u8],
     emit_obj_only: bool,
     function_sections: bool,
     level: njvm::OptimizationLevel,
-) -> Result<(TargetSpec, Vec<u8>)> {
-    let mut m = njvm_io::read_module(input)?;
+) -> Result<(TargetKind, Vec<u8>)> {
+    let decoded = njvm_io::decode_module(input)?;
+    let mut m = njvm_ir::computed_goto::lower_module(&decoded).map_err(|e| format!("{e:?}"))?;
+    njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
     let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
     let data_relocs = std::mem::take(&mut m.data_relocs);
     let data_symbols = std::mem::take(&mut m.data_symbols);
-    let weak_exports = std::mem::take(&mut m.weak_exports);
+    let weak_exports = m.weak_exports.clone();
     let tls_data = std::mem::take(&mut m.tls_data);
     let tls_bss_size = m.tls_bss_size;
-    njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
-    let target = target_spec_from_layout(m.target_layout)?;
+    njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
+    let target_kind = m.target_layout.target;
+    let target = target_spec(target_kind)?;
     let mut sections = Vec::new();
-    let split_data = data_symbols
+    let named_objects = data_symbols
         .iter()
-        .any(|s| !s.is_tls && s.bind_name.is_some())
-        && !matches!(target.os, TargetOs::Darwin | TargetOs::Ios);
+        .filter(|s| !s.is_tls && s.bind_name.is_some())
+        .count();
+    let split_data = named_objects > 0
+        && (named_objects <= MACHO_DATA_SECTIONS
+            || !matches!(target.os, TargetOs::Darwin | TargetOs::Ios));
 
-    // Track section order for O(1) lookup after attach_sections_batch.
     enum SecTag {
         MonolithicData,
         MonolithicBss,
         TlsData,
         TlsBss,
-        SplitObj(usize), // index into data_symbols
+        SplitObj(usize),
     }
     let mut sec_tags: Vec<SecTag> = Vec::new();
 
@@ -335,11 +375,7 @@ fn compile(
             } else {
                 format!(".data.{}", ds.name)
             };
-            let bind_opt = if !ds.is_local && ds.weak {
-                None
-            } else {
-                Some(bname.clone())
-            };
+            let bind_opt = bound_name(ds).cloned();
             if ds.is_bss {
                 sections.push(StaticDataInput::bss(sec_name, align, ds.size, bind_opt));
             } else {
@@ -353,7 +389,6 @@ fn compile(
             }
             sec_tags.push(SecTag::SplitObj(i));
         }
-        // Fallback monolithic sections only if code still explicitly references __wcc_data/__wcc_bss.
         if m.extern_globals.iter().any(|g| g.name == "__wcc_data") {
             sections.push(StaticDataInput::data(
                 ".data",
@@ -381,21 +416,16 @@ fn compile(
             || data_symbols.iter().any(|s| !s.is_tls && s.is_bss)
             || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
         if need_data {
-            sections.push(StaticDataInput::data(
-                ".data",
-                16,
-                data,
-                Some("__wcc_data".into()),
-            ));
+            let mut section = StaticDataInput::data(".data", 16, data, Some("__wcc_data".into()));
+            section.symbol_bindings = bindings_within(&data_symbols, false);
+            sections.push(section);
             sec_tags.push(SecTag::MonolithicData);
         }
         if need_bss {
-            sections.push(StaticDataInput::bss(
-                ".bss",
-                16,
-                bss_size.max(16),
-                Some("__wcc_bss".into()),
-            ));
+            let mut section =
+                StaticDataInput::bss(".bss", 16, bss_size.max(16), Some("__wcc_bss".into()));
+            section.symbol_bindings = bindings_within(&data_symbols, true);
+            sections.push(section);
             sec_tags.push(SecTag::MonolithicBss);
         }
     }
@@ -425,6 +455,21 @@ fn compile(
         sec_tags.push(SecTag::TlsBss);
     }
 
+    for (section, tag) in sections.iter_mut().zip(&sec_tags) {
+        let (is_tls, is_bss) = match tag {
+            SecTag::MonolithicData => (false, false),
+            SecTag::MonolithicBss => (false, true),
+            SecTag::TlsData => (true, false),
+            SecTag::TlsBss => (true, true),
+            SecTag::SplitObj(_) => continue,
+        };
+        section.align = data_symbols
+            .iter()
+            .filter(|s| (s.is_tls, s.is_bss) == (is_tls, is_bss))
+            .map(|s| s.align)
+            .fold(section.align, u32::max);
+    }
+
     let num_attached = sections.len();
     let mut artifact =
         njvm::compile_artifact_with_options(target, &m, level, sections, function_sections)
@@ -437,9 +482,8 @@ fn compile(
     let mut tbss_sec_id = None;
     let mut split_sec_by_ds: std::collections::HashMap<usize, SectionId> =
         std::collections::HashMap::new();
-    let mut bind_to_sec: std::collections::HashMap<String, SectionId> =
+    let mut bind_to_place: std::collections::HashMap<String, (SectionId, u64)> =
         std::collections::HashMap::new();
-    // Sorted ranges (start, end, sec_id) for non-BSS split data objects to map DataReloc.offset.
     let mut split_data_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
     let mut split_bss_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
 
@@ -454,7 +498,7 @@ fn compile(
                 split_sec_by_ds.insert(ds_idx, sid);
                 let ds = &data_symbols[ds_idx];
                 if let Some(ref bname) = ds.bind_name {
-                    bind_to_sec.insert(bname.clone(), sid);
+                    bind_to_place.insert(bname.clone(), (sid, 0));
                 }
                 if ds.size > 0 {
                     if ds.is_bss {
@@ -463,6 +507,14 @@ fn compile(
                         split_data_ranges.push((ds.offset, ds.offset + ds.size, sid));
                     }
                 }
+            }
+        }
+    }
+    if !split_data {
+        for (is_bss, section) in [(false, data_sec_id), (true, bss_sec_id)] {
+            let Some(section) = section else { continue };
+            for (name, offset) in bindings_within(&data_symbols, is_bss) {
+                bind_to_place.insert(name, (section, offset));
             }
         }
     }
@@ -482,7 +534,6 @@ fn compile(
         }
     };
 
-    // Apply static data relocations (local data/BSS pointers, local function pointers, extern symbols).
     for rel in data_relocs {
         let (owner_sec, owner_off) = if split_data {
             if let Some(hit) = find_range(&split_data_ranges, rel.offset) {
@@ -553,11 +604,8 @@ fn compile(
                 RelocTarget::LocalSymbol(sym_id)
             }
             DataRelocTarget::ExternSymbol(name) => {
-                if let Some(&tsec) = bind_to_sec.get(&name) {
-                    RelocTarget::SectionOffset {
-                        section: tsec,
-                        offset: 0,
-                    }
+                if let Some(&(section, offset)) = bind_to_place.get(&name) {
+                    RelocTarget::SectionOffset { section, offset }
                 } else {
                     let ext_id = artifact.intern_extern_symbol(&name, ExternSymbolKind::Data);
                     RelocTarget::ExternSymbol(ext_id)
@@ -567,7 +615,6 @@ fn compile(
         artifact.add_data_reloc(owner_sec, owner_off, target, rel.addend);
     }
 
-    // Export global data/BSS/TLS symbols for cross-TU linking.
     for (ds_idx, ds) in data_symbols.into_iter().enumerate() {
         if ds.is_local {
             continue;
@@ -596,24 +643,28 @@ fn compile(
         }
     }
 
+    if matches!(target.os, TargetOs::Darwin | TargetOs::Ios) {
+        for (name, section) in [("__wcc_data", data_sec_id), ("__wcc_bss", bss_sec_id)] {
+            if let Some(section) = section {
+                name_section_start(&mut artifact, name, section);
+            }
+        }
+    }
+
     for weak_name in &weak_exports {
         artifact.set_symbol_weak(weak_name);
     }
 
-    // Use ordinary local labels for non-exported C functions.
     for sym in &mut artifact.object.symbols {
         if sym.linkage == SymbolLinkage::Local && sym.kind == SymbolKind::Function {
             sym.name = format!(".Lfunc{}", sym.id.0);
         }
     }
     let obj = aot_core::emit_artifact_object(&artifact)?;
-    Ok((target, obj))
+    Ok((target_kind, obj))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::path::PathBuf;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| p.exists())
 }
@@ -642,16 +693,49 @@ fn find_gcc_crt_dir() -> Option<PathBuf> {
     None
 }
 
-/// Link a Linux x86_64 ELF executable in-process using embedded `mold-elf-x86_64`.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
-    let dyn_linker = find_first_existing(&[
-        "/lib64/ld-linux-x86-64.so.2",
-        "/usr/lib/ld-linux-x86-64.so.2",
-        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-    ])
-    .ok_or("cannot locate ld-linux-x86-64.so.2")?;
+#[derive(Clone, Debug, PartialEq)]
+enum LinkArg {
+    Shared,
+    ExportDynamic,
+    Linker(OsString),
+}
 
+fn parse_link_args(args: &[OsString]) -> Result<Vec<LinkArg>> {
+    let mut parsed = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some("-shared") => parsed.push(LinkArg::Shared),
+            Some("-rdynamic") => parsed.push(LinkArg::ExportDynamic),
+            Some("-Xlinker") => {
+                let value = rest.next().ok_or("-Xlinker requires an argument")?;
+                parsed.push(LinkArg::Linker(value.clone()));
+            }
+            Some(flag) if flag.starts_with("-Wl,") => {
+                parsed.extend(flag[4..].split(',').map(|a| LinkArg::Linker(a.into())));
+            }
+            _ => parsed.push(LinkArg::Linker(arg.clone())),
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn link_linux_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
+    let argv = linux_x86_64_linker_argv(out, args, find_gcc_crt_dir())?;
+    mold_elf::driver::main(argv, "x86_64", |_target, cmdline| {
+        mold_elf_x86_64::link(cmdline)
+    });
+    Ok(())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn linux_x86_64_linker_argv(
+    out: &Path,
+    args: &[LinkArg],
+    gcc_dir: Option<PathBuf>,
+) -> Result<Vec<OsString>> {
+    let shared = args.contains(&LinkArg::Shared);
     let crt_dirs = [
         "/usr/lib/x86_64-linux-gnu",
         "/usr/lib64",
@@ -665,31 +749,10 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
             .map(|d| Path::new(d).join(name))
             .find(|p| p.exists())
     };
-    let gcc_dir = find_gcc_crt_dir();
-
-    let scrt1 = find_crt("Scrt1.o")
-        .or_else(|| find_crt("crt1.o"))
-        .ok_or("cannot locate Scrt1.o or crt1.o")?;
-    let crti = find_crt("crti.o");
-    let crtn = find_crt("crtn.o");
-    let crtbegin = gcc_dir.as_ref().and_then(|d| {
-        let s = d.join("crtbeginS.o");
-        if s.exists() {
-            Some(s)
-        } else {
-            let n = d.join("crtbegin.o");
-            n.exists().then_some(n)
-        }
-    });
-    let crtend = gcc_dir.as_ref().and_then(|d| {
-        let s = d.join("crtendS.o");
-        if s.exists() {
-            Some(s)
-        } else {
-            let n = d.join("crtend.o");
-            n.exists().then_some(n)
-        }
-    });
+    let find_gcc = |names: [&str; 2]| -> Option<PathBuf> {
+        let dir = gcc_dir.as_ref()?;
+        names.iter().map(|n| dir.join(n)).find(|p| p.exists())
+    };
 
     let mut argv: Vec<OsString> = vec![
         "wcc-aot".into(),
@@ -697,13 +760,36 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         "elf_x86_64".into(),
         "--eh-frame-hdr".into(),
         "--hash-style=gnu".into(),
-        "-dynamic-linker".into(),
-        dyn_linker.into_os_string(),
-        "-pie".into(),
         "--gc-sections".into(),
         "-o".into(),
         out.as_os_str().to_os_string(),
     ];
+    if shared {
+        argv.push("-shared".into());
+    } else {
+        let dyn_linker = find_first_existing(&[
+            "/lib64/ld-linux-x86-64.so.2",
+            "/usr/lib/ld-linux-x86-64.so.2",
+            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        ])
+        .ok_or("cannot locate ld-linux-x86-64.so.2")?;
+        argv.push("-dynamic-linker".into());
+        argv.push(dyn_linker.into_os_string());
+        argv.push("-pie".into());
+        let scrt1 = find_crt("Scrt1.o")
+            .or_else(|| find_crt("crt1.o"))
+            .ok_or("cannot locate Scrt1.o or crt1.o")?;
+        argv.push(scrt1.into_os_string());
+    }
+    argv.extend(find_crt("crti.o").map(PathBuf::into_os_string));
+    argv.extend(find_gcc(["crtbeginS.o", "crtbegin.o"]).map(PathBuf::into_os_string));
+    for arg in args {
+        match arg {
+            LinkArg::Shared => {}
+            LinkArg::ExportDynamic => argv.push("--export-dynamic".into()),
+            LinkArg::Linker(a) => argv.push(a.clone()),
+        }
+    }
     for d in crt_dirs {
         if Path::new(d).is_dir() {
             argv.push(format!("-L{d}").into());
@@ -712,32 +798,21 @@ fn link_linux_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
     if let Some(d) = &gcc_dir {
         argv.push(format!("-L{}", d.display()).into());
     }
-    argv.push(scrt1.into_os_string());
-    if let Some(p) = crti {
-        argv.push(p.into_os_string());
-    }
-    if let Some(p) = crtbegin {
-        argv.push(p.into_os_string());
-    }
-    argv.push(obj_path.as_os_str().to_os_string());
     argv.push("-lc".into());
     argv.push("-lm".into());
-    if let Some(p) = crtend {
-        argv.push(p.into_os_string());
+    if gcc_dir
+        .as_ref()
+        .is_some_and(|d| d.join("libgcc.a").exists())
+    {
+        argv.push("-lgcc".into());
     }
-    if let Some(p) = crtn {
-        argv.push(p.into_os_string());
-    }
-
-    mold_elf::driver::main(argv, "x86_64", |_target, cmdline| {
-        mold_elf_x86_64::link(cmdline)
-    });
-    Ok(())
+    argv.extend(find_gcc(["crtendS.o", "crtend.o"]).map(PathBuf::into_os_string));
+    argv.extend(find_crt("crtn.o").map(PathBuf::into_os_string));
+    Ok(argv)
 }
 
-/// Link a macOS AArch64 Mach-O executable in-process using embedded `mold-macho-arm64`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn link_macos_arm64_mold(obj_path: &Path, out: &Path) -> Result<()> {
+fn link_macos_arm64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
     let sdk = env::var("SDKROOT")
         .ok()
         .filter(|s| Path::new(s).is_dir())
@@ -752,7 +827,7 @@ fn link_macos_arm64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         })
         .ok_or("cannot locate MacOSX.sdk (set SDKROOT)")?;
 
-    let argv: Vec<OsString> = vec![
+    let mut argv: Vec<OsString> = vec![
         "wcc-aot".into(),
         "-dynamic".into(),
         "-arch".into(),
@@ -765,9 +840,15 @@ fn link_macos_arm64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         sdk.into(),
         "-o".into(),
         out.as_os_str().to_os_string(),
-        obj_path.as_os_str().to_os_string(),
-        "-lSystem".into(),
     ];
+    for arg in args {
+        argv.push(match arg {
+            LinkArg::Shared => "-dylib".into(),
+            LinkArg::ExportDynamic => "-export_dynamic".into(),
+            LinkArg::Linker(a) => a.clone(),
+        });
+    }
+    argv.push("-lSystem".into());
 
     mold_macho::driver::main(argv, std::iter::once("arm64"), |_arch, parsed| {
         mold_macho_arm64::link(parsed);
@@ -775,9 +856,8 @@ fn link_macos_arm64_mold(obj_path: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Link a Windows x86_64 PE/COFF executable in-process using embedded `mold-coff-x86_64`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn link_windows_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
+fn link_windows_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
     let mut argv: Vec<OsString> = vec![
         "wcc-aot".into(),
         format!("/out:{}", out.display()).into(),
@@ -785,8 +865,14 @@ fn link_windows_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
         "/machine:x64".into(),
         "/defaultlib:libcmt".into(),
         "/defaultlib:legacy_stdio_definitions".into(),
-        obj_path.as_os_str().to_os_string(),
     ];
+    for arg in args {
+        argv.push(match arg {
+            LinkArg::Shared => "/dll".into(),
+            LinkArg::ExportDynamic => return Err("-rdynamic has no Windows equivalent".into()),
+            LinkArg::Linker(a) => a.clone(),
+        });
+    }
     if let Ok(lib) = env::var("LIB") {
         for dir in lib.split(';').filter(|s| !s.is_empty()) {
             argv.push(format!("/libpath:{dir}").into());
@@ -796,77 +882,25 @@ fn link_windows_x86_64_mold(obj_path: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let mut emit_obj_only = false;
-    let mut function_sections = false;
-    let mut level_flag = None;
-    let mut out_opt: Option<OsString> = None;
-    for a in args {
-        if a == "-c" || a == "--emit-obj" {
-            emit_obj_only = true;
-        } else if a == "-ffunction-sections" || a == "--function-sections" {
-            function_sections = true;
-        } else if let Some(digit) = a.to_str().and_then(|flag| flag.strip_prefix("-O")) {
-            level_flag = Some(parse_level(digit).ok_or("unknown optimization level")?);
-        } else if out_opt.is_none() {
-            out_opt = Some(a);
-        }
-    }
-    let out = out_opt.ok_or("missing output")?;
-    let out_path = Path::new(&out);
-    if matches!(
-        out_path.extension().and_then(|e| e.to_str()),
-        Some("o" | "obj")
-    ) {
-        emit_obj_only = true;
-    }
+fn link(kind: TargetKind, out: &Path, args: &[OsString]) -> Result<()> {
+    let target = target_spec(kind)?;
+    let parsed = parse_link_args(args)?;
 
-    let mut ir = Vec::new();
-    io::stdin().read_to_end(&mut ir)?;
-    let (target, obj_bytes) = compile(
-        &ir,
-        emit_obj_only,
-        function_sections,
-        level_flag.unwrap_or_else(level_from_env),
-    )?;
-
-    if emit_obj_only {
-        fs::write(out_path, &obj_bytes)?;
-        return Ok(());
-    }
-
-    let ext = match target.os {
-        TargetOs::Windows => "obj",
-        _ => "o",
-    };
-    let pid = std::process::id();
-    let obj_path = env::temp_dir().join(format!("program-{pid}.{ext}"));
-    fs::write(&obj_path, &obj_bytes)?;
-
-    // Native host linking uses embedded mold (zero dependency on system cc/ld).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if target.os == TargetOs::Linux && target.arch == TargetArch::X86_64 {
-        let res = link_linux_x86_64_mold(&obj_path, out_path);
-        let _ = fs::remove_file(&obj_path);
-        return res;
+        return link_linux_x86_64_mold(out, &parsed);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if target.os == TargetOs::Darwin && target.arch == TargetArch::AArch64 {
-        let res = link_macos_arm64_mold(&obj_path, out_path);
-        let _ = fs::remove_file(&obj_path);
-        return res;
+        return link_macos_arm64_mold(out, &parsed);
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     if target.os == TargetOs::Windows && target.arch == TargetArch::X86_64 {
-        let res = link_windows_x86_64_mold(&obj_path, out_path);
-        let _ = fs::remove_file(&obj_path);
-        return res;
+        return link_windows_x86_64_mold(out, &parsed);
     }
 
-    // Cross-target fallback (when target != host OS/arch): use zig cc with bundled cross CRT.
     let zig_target = match (target.os, target.arch) {
         (TargetOs::Windows, TargetArch::X86_64) => "x86_64-windows-gnu",
         (TargetOs::Windows, TargetArch::AArch64) => "aarch64-windows-gnu",
@@ -874,20 +908,236 @@ fn main() -> Result<()> {
         (TargetOs::Darwin, TargetArch::X86_64) => "x86_64-macos",
         (TargetOs::Linux, TargetArch::X86_64) => "x86_64-linux-gnu",
         (TargetOs::Linux, TargetArch::AArch64) => "aarch64-linux-gnu",
-        _ => {
-            let _ = fs::remove_file(&obj_path);
-            return Err("unsupported cross-link target".into());
-        }
+        _ => return Err("unsupported cross-link target".into()),
     };
+    drop(parsed);
     let status = Command::new("zig")
         .args(["cc", "-target", zig_target])
-        .arg(&obj_path)
+        .args(args)
         .arg("-o")
-        .arg(&out)
-        .status();
-    let _ = fs::remove_file(&obj_path);
-    if !status?.success() {
+        .arg(out)
+        .status()
+        .map_err(|e| format!("cannot run zig to link for {zig_target}: {e}"))?;
+    if !status.success() {
         return Err("cross link failed".into());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+mod interrupted {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, path::Path, sync::OnceLock};
+
+    static TEMPORARY: OnceLock<CString> = OnceLock::new();
+
+    extern "C" fn remove_temporary(signal: libc::c_int) {
+        unsafe {
+            if let Some(path) = TEMPORARY.get() {
+                libc::unlink(path.as_ptr());
+            }
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+
+    pub fn remove_on_signal(path: &Path) {
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        if TEMPORARY.set(path).is_err() {
+            return;
+        }
+        let handler = remove_temporary as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            unsafe {
+                if libc::signal(signal, handler) == libc::SIG_IGN {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+            }
+        }
+    }
+}
+
+struct TemporaryObject(PathBuf);
+
+impl TemporaryObject {
+    fn create(bytes: &[u8]) -> Result<Self> {
+        let moment = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = env::temp_dir().join(format!("wcc-{}-{moment}.o", std::process::id()));
+        #[cfg(unix)]
+        interrupted::remove_on_signal(&path);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
+        let mut file = file.map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        let object = Self(path);
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", object.0.display()))?;
+        Ok(object)
+    }
+}
+
+impl Drop for TemporaryObject {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn link_program(kind: TargetKind, out: &Path, object: &[u8], args: &[OsString]) -> Result<bool> {
+    let object = TemporaryObject::create(object)?;
+    let status = Command::new(env::current_exe()?)
+        .arg(format!("--link={kind:?}"))
+        .arg(out)
+        .arg("--")
+        .arg(&object.0)
+        .args(args)
+        .status()?;
+    Ok(status.success())
+}
+
+fn write_object(out: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(out, bytes).map_err(|e| {
+        if out.is_file() {
+            let _ = fs::remove_file(out);
+        }
+        format!("cannot write {}: {e}", out.display()).into()
+    })
+}
+
+#[derive(Default)]
+struct Options {
+    object_only: bool,
+    function_sections: bool,
+    level: Option<njvm::OptimizationLevel>,
+    link_only: Option<TargetKind>,
+    out: PathBuf,
+    link_args: Vec<OsString>,
+}
+
+fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
+    let mut options = Options::default();
+    let mut out = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-c" | "--emit-obj") => options.object_only = true,
+            Some("-ffunction-sections" | "--function-sections") => options.function_sections = true,
+            Some("--") => {
+                options.link_args = args.by_ref().collect();
+            }
+            Some(flag) if flag.starts_with("-O") => {
+                options.level = Some(parse_level(&flag[2..]).ok_or("unknown optimization level")?);
+            }
+            Some(flag) if flag.starts_with("--link=") => {
+                options.link_only = Some(target_named(&flag[7..])?);
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown argument: {flag}").into());
+            }
+            _ if out.is_some() => {
+                return Err(format!("unexpected argument: {}", arg.to_string_lossy()).into());
+            }
+            _ => out = Some(PathBuf::from(arg)),
+        }
+    }
+    options.out = out.ok_or("missing output")?;
+    Ok(options)
+}
+
+fn run() -> Result<bool> {
+    let options = parse_options(env::args_os().skip(1))?;
+    if let Some(kind) = options.link_only {
+        link(kind, &options.out, &options.link_args)?;
+        return Ok(true);
+    }
+    let shared = options.link_args.iter().any(|a| a == "-shared");
+    let object_only = options.object_only
+        || matches!(
+            options.out.extension().and_then(|e| e.to_str()),
+            Some("o" | "obj")
+        );
+
+    let mut ir = Vec::new();
+    io::stdin().read_to_end(&mut ir)?;
+    let (kind, object) = compile(
+        &ir,
+        object_only || shared,
+        options.function_sections,
+        options.level.unwrap_or_else(level_from_env),
+    )?;
+    if object_only {
+        write_object(&options.out, &object)?;
+        return Ok(true);
+    }
+    link_program(kind, &options.out, &object, &options.link_args)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("wcc-aot: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn linker_flags_are_unwrapped() {
+        let parsed = parse_link_args(&os(&["a.o", "-Wl,-x,-y", "-Xlinker", "-z", "-lm"])).unwrap();
+        let linker = |a: &str| LinkArg::Linker(a.into());
+        assert_eq!(
+            parsed,
+            ["a.o", "-x", "-y", "-z", "-lm"].map(linker).to_vec()
+        );
+        assert!(parse_link_args(&os(&["-Xlinker"])).is_err());
+    }
+
+    #[test]
+    fn linux_shared_object_links_libraries_before_libc() {
+        let args = parse_link_args(&os(&["-shared", "-rdynamic", "a b.o", "-lfoo"])).unwrap();
+        let argv = linux_x86_64_linker_argv(Path::new("out dir/lib.so"), &args, None).unwrap();
+        let at = |a: &str| argv.iter().position(|x| x == a);
+        assert!(at("-shared").is_some() && at("-pie").is_none() && at("-rdynamic").is_none());
+        assert!(at("--export-dynamic").is_some());
+        assert!(at("out dir/lib.so").is_some());
+        assert!(at("a b.o") < at("-lfoo") && at("-lfoo") < at("-lc"));
+    }
+
+    #[test]
+    fn unknown_options_are_refused() {
+        assert!(parse_options(os(&["--bogus", "out"]).into_iter()).is_err());
+        assert!(parse_options(os(&["out", "extra"]).into_iter()).is_err());
+        assert!(parse_options(os(&["--link=Wasm32", "out"]).into_iter()).is_err());
+        assert!(parse_options(os(&["-c"]).into_iter()).is_err());
+        let options = parse_options(os(&["-O2", "out", "--", "-lm"]).into_iter()).unwrap();
+        assert_eq!(options.link_args, os(&["-lm"]));
+    }
+
+    #[test]
+    fn malformed_modules_are_errors() {
+        for bytes in [&b""[..], b"abc", &[0; 64], &[0xff; 4096]] {
+            assert!(compile(bytes, true, false, njvm::OptimizationLevel::O0).is_err());
+        }
+    }
+
+    #[test]
+    fn temporary_object_is_removed() {
+        let object = TemporaryObject::create(b"x").unwrap();
+        let path = object.0.clone();
+        assert!(path.exists());
+        drop(object);
+        assert!(!path.exists());
+    }
 }

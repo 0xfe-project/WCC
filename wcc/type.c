@@ -8,6 +8,7 @@ Type *ty_short = &(Type){TY_SHORT, 2, 2};
 Type *ty_int = &(Type){TY_INT, 4, 4};
 Type *ty_long = &(Type){TY_LONG, 4, 4};
 Type *ty_llong = &(Type){TY_LLONG, 8, 8};
+bool program_names_int128;
 Type *ty_int128 = &(Type){TY_INT128, 16, 16};
 
 Type *ty_uchar = &(Type){TY_CHAR, 1, 1, true};
@@ -53,6 +54,16 @@ bool is_numeric(Type *ty) {
   return is_integer(ty) || is_flonum(ty);
 }
 
+static bool same_qualifiers(Type *t1, Type *t2) {
+  return t1->is_const == t2->is_const && t1->is_volatile == t2->is_volatile &&
+         t1->is_atomic == t2->is_atomic;
+}
+
+static bool is_enum_with_int(Type *t1, Type *t2) {
+  return (t1->kind == TY_ENUM && t2->kind == TY_INT) ||
+         (t1->kind == TY_INT && t2->kind == TY_ENUM);
+}
+
 bool is_compatible(Type *t1, Type *t2) {
   if (t1 == t2)
     return true;
@@ -62,6 +73,9 @@ bool is_compatible(Type *t1, Type *t2) {
 
   if (t2->origin)
     return is_compatible(t1, t2->origin);
+
+  if (is_enum_with_int(t1, t2))
+    return t1->is_unsigned == t2->is_unsigned;
 
   if (t1->kind != t2->kind)
     return false;
@@ -79,10 +93,12 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_LDOUBLE:
     return true;
   case TY_PTR:
-    return is_compatible(t1->base, t2->base);
+    return same_qualifiers(t1->base, t2->base) && is_compatible(t1->base, t2->base);
   case TY_FUNC: {
     if (!is_compatible(t1->return_ty, t2->return_ty))
       return false;
+    if (t1->is_oldstyle || t2->is_oldstyle)
+      return true;
     if (t1->is_variadic != t2->is_variadic)
       return false;
 
@@ -94,10 +110,9 @@ bool is_compatible(Type *t1, Type *t2) {
     return p1 == NULL && p2 == NULL;
   }
   case TY_ARRAY:
-    if (!is_compatible(t1->base, t2->base))
+    if (!same_qualifiers(t1->base, t2->base) || !is_compatible(t1->base, t2->base))
       return false;
-    return t1->array_len < 0 && t2->array_len < 0 &&
-           t1->array_len == t2->array_len;
+    return t1->array_len < 0 || t2->array_len < 0 || t1->array_len == t2->array_len;
   }
   return false;
 }
@@ -106,7 +121,36 @@ Type *copy_type(Type *ty) {
   Type *ret = zeroed(sizeof(Type));
   *ret = *ty;
   ret->origin = ty;
+  ret->incomplete_copies = NULL;
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && ty->size < 0) {
+    ret->next_copy = ty->incomplete_copies;
+    ty->incomplete_copies = ret;
+  }
   return ret;
+}
+
+void complete_copies(Type *ty) {
+  for (Type *copy = ty->incomplete_copies; copy; copy = copy->next_copy) {
+    copy->kind = ty->kind;
+    copy->size = ty->size;
+    copy->align = ty->align;
+    copy->members = ty->members;
+    copy->is_flexible = ty->is_flexible;
+    copy->is_packed = ty->is_packed;
+    complete_copies(copy);
+  }
+  ty->incomplete_copies = NULL;
+}
+
+Type *qualify(Type *ty, bool is_const, bool is_volatile) {
+  if ((ty->is_const || !is_const) && (ty->is_volatile || !is_volatile))
+    return ty;
+  Type *qualified = copy_type(ty);
+  qualified->is_const |= is_const;
+  qualified->is_volatile |= is_volatile;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    qualified->base = qualify(ty->base, is_const, is_volatile);
+  return qualified;
 }
 
 Type *pointer_to(Type *base) {
@@ -225,6 +269,46 @@ static void usual_arith_conv(Node **lhs, Node **rhs) {
   *rhs = new_cast(*rhs, ty);
 }
 
+static bool is_null_pointer_constant(Node *node) {
+  if (node->kind == ND_CAST && node->ty->kind == TY_PTR && node->ty->base->kind == TY_VOID)
+    node = node->lhs;
+  while (node->kind == ND_CAST && is_integer(node->ty))
+    node = node->lhs;
+  return node->kind == ND_NUM && is_integer(node->ty) && node->val == 0;
+}
+
+static Type *decayed(Type *ty) {
+  if (ty->kind == TY_FUNC)
+    return pointer_to(ty);
+  return ty->base ? pointer_to(ty->base) : ty;
+}
+
+static Type *conditional_pointer_type(Node *then, Node *els) {
+  Type *t1 = decayed(then->ty);
+  Type *t2 = decayed(els->ty);
+  if (!t1->base || (t2->base && is_null_pointer_constant(then)))
+    return t2;
+  if (!t2->base || is_null_pointer_constant(els))
+    return t1;
+  Type *chosen = t2->base->kind == TY_VOID ? t2 : t1;
+  return pointer_to(qualify(chosen->base, t1->base->is_const || t2->base->is_const,
+                            t1->base->is_volatile || t2->base->is_volatile));
+}
+
+static bool is_aggregate(Type *ty) {
+  return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+void require_assignable(Type *to, Node *from) {
+  if ((is_aggregate(to) || is_aggregate(from->ty)) && !is_compatible(to, from->ty))
+    error_tok(from->tok, "incompatible types");
+}
+
+static void require_operand(Node *node, Node *operand, bool (*accepts)(Type *)) {
+  if (!accepts(operand->ty))
+    error_tok(node->tok, "invalid operands");
+}
+
 static Type *atomic_value_type(Node *object) {
   if (object->ty->kind != TY_PTR)
     error_tok(object->tok, "pointer expected");
@@ -238,6 +322,13 @@ static Type *atomic_value_type(Node *object) {
 static Node *atomic_operand(Node *value, Node *object) {
   Type *ty = atomic_value_type(object);
   return ty->kind == TY_STRUCT || ty->kind == TY_UNION ? value : new_cast(value, ty);
+}
+
+static Node *last_statement(Node *stmt_expr) {
+  Node *stmt = stmt_expr->body;
+  while (stmt->next)
+    stmt = stmt->next;
+  return stmt;
 }
 
 void add_type(Node *node) {
@@ -261,25 +352,37 @@ void add_type(Node *node) {
   case ND_NUM:
     node->ty = ty_int;
     return;
-  case ND_ADD:
-  case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+    require_operand(node, node->lhs, is_numeric);
+    require_operand(node, node->rhs, is_numeric);
+    usual_arith_conv(&node->lhs, &node->rhs);
+    node->ty = node->lhs->ty;
+    return;
   case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
+    require_operand(node, node->lhs, is_integer);
+    require_operand(node, node->rhs, is_integer);
+    usual_arith_conv(&node->lhs, &node->rhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_ADD:
+  case ND_SUB:
     usual_arith_conv(&node->lhs, &node->rhs);
     node->ty = node->lhs->ty;
     return;
   case ND_NEG:
+    require_operand(node, node->lhs, is_numeric);
     node->lhs = promote_integer(node->lhs);
     node->ty = node->lhs->ty;
     return;
   case ND_ASSIGN:
     if (node->lhs->ty->kind == TY_ARRAY)
       error_tok(node->lhs->tok, "not an lvalue");
-    if (node->lhs->ty->kind != TY_STRUCT)
+    require_assignable(node->lhs->ty, node->rhs);
+    if (!is_aggregate(node->lhs->ty))
       node->rhs = new_cast(node->rhs, node->lhs->ty);
     node->ty = node->lhs->ty;
     return;
@@ -298,9 +401,15 @@ void add_type(Node *node) {
   case ND_LOGAND:
     node->ty = ty_int;
     return;
-  case ND_BITNOT:
   case ND_SHL:
   case ND_SHR:
+    require_operand(node, node->lhs, is_integer);
+    require_operand(node, node->rhs, is_integer);
+    node->lhs = promote_integer(node->lhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_BITNOT:
+    require_operand(node, node->lhs, is_integer);
     node->lhs = promote_integer(node->lhs);
     node->ty = node->lhs->ty;
     return;
@@ -313,6 +422,10 @@ void add_type(Node *node) {
       node->ty = ty_void;
     } else if (node->then->ty->kind == TY_STRUCT || node->then->ty->kind == TY_UNION) {
       node->ty = node->then->ty;
+    } else if (decayed(node->then->ty)->base || decayed(node->els->ty)->base) {
+      node->ty = conditional_pointer_type(node->then, node->els);
+      node->then = new_cast(node->then, node->ty);
+      node->els = new_cast(node->els, node->ty);
     } else {
       usual_arith_conv(&node->then, &node->els);
       node->ty = node->then->ty;
@@ -322,21 +435,11 @@ void add_type(Node *node) {
     node->ty = node->rhs->ty;
     return;
   case ND_MEMBER:
-    if (node->lhs->ty->is_volatile && !node->member->ty->is_volatile) {
-      node->ty = copy_type(node->member->ty);
-      node->ty->is_volatile = true;
-    } else {
-      node->ty = node->member->ty;
-    }
+    node->ty = qualify(node->member->ty, node->lhs->ty->is_const, node->lhs->ty->is_volatile);
     return;
-  case ND_ADDR: {
-    Type *ty = node->lhs->ty;
-    if (ty->kind == TY_ARRAY)
-      node->ty = pointer_to(ty->base);
-    else
-      node->ty = pointer_to(ty);
+  case ND_ADDR:
+    node->ty = pointer_to(node->lhs->ty);
     return;
-  }
   case ND_DEREF:
     if (!node->lhs->ty->base)
       error_tok(node->tok, "invalid pointer dereference");
@@ -346,16 +449,7 @@ void add_type(Node *node) {
     node->ty = node->lhs->ty->base;
     return;
   case ND_STMT_EXPR:
-    if (node->body) {
-      Node *stmt = node->body;
-      while (stmt->next)
-        stmt = stmt->next;
-      if (stmt->kind == ND_EXPR_STMT) {
-        node->ty = stmt->lhs->ty;
-        return;
-      }
-    }
-    error_tok(node->tok, "statement expression returning void is not supported");
+    node->ty = last_statement(node)->lhs->ty;
     return;
   case ND_LABEL_VAL:
     node->ty = pointer_to(ty_void);
@@ -392,6 +486,11 @@ void add_type(Node *node) {
     if (!is_integer(node->lhs->ty))
       error_tok(node->tok, "an integer operand is required");
     node->ty = ty_int;
+    return;
+  case ND_FABS:
+    if (!is_flonum(node->lhs->ty))
+      error_tok(node->tok, "a floating-point operand is required");
+    node->ty = node->lhs->ty;
     return;
   case ND_ISNAN:
     if (!is_flonum(node->lhs->ty))

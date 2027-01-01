@@ -26,7 +26,8 @@ int printf(const char *, ...);
     while (!atomic_compare_exchange_weak(&name##_c11, &seen, 5)) {              \
     }                                                                           \
     printf(" %lld", (long long)(name##_c11 += 2));                              \
-    printf(" %lld %lld", (long long)name##_c11++, (long long)--name##_c11);     \
+    printf(" %lld", (long long)name##_c11++);                                   \
+    printf(" %lld", (long long)--name##_c11);                                   \
     printf(" %lld\n", (long long)(name##_c11 = first));                         \
     __atomic_store_n(&name##_gnu, first, __ATOMIC_RELEASE);                     \
     printf("  %lld", (long long)__atomic_load_n(&name##_gnu, __ATOMIC_ACQUIRE)); \
@@ -103,7 +104,8 @@ int main(void) {
   printf(" %d", *expected);
   printf(" %d", atomic_compare_exchange_strong(&cursor, &expected, cells + 7));
   printf(" %d", *atomic_exchange(&cursor, cells + 5));
-  printf(" %d %d\n", *cursor, *++cursor);
+  printf(" %d", *cursor);
+  printf(" %d\n", *++cursor);
   plain_cursor = cells;
   __atomic_fetch_add(&plain_cursor, 2 * sizeof(int), __ATOMIC_RELAXED);
   printf("%d", *__atomic_load_n(&plain_cursor, __ATOMIC_ACQUIRE));
@@ -112,7 +114,8 @@ int main(void) {
 
   flag = 256;
   printf("%d", flag);
-  printf(" %d %d\n", atomic_exchange(&flag, 0), atomic_load(&flag));
+  printf(" %d", atomic_exchange(&flag, 0));
+  printf(" %d\n", atomic_load(&flag));
   printf("%d", atomic_flag_test_and_set(&latch));
   printf(" %d", atomic_flag_test_and_set_explicit(&latch, memory_order_acquire));
   atomic_flag_clear(&latch);
@@ -120,16 +123,20 @@ int main(void) {
 
   real += 2;
   double was = 3.5;
-  printf("%g %d", real, atomic_compare_exchange_strong(&real, &was, -0.125));
-  printf(" %g %g\n", atomic_load(&real), atomic_exchange(&real, 9));
+  printf("%g", real);
+  printf(" %d", atomic_compare_exchange_strong(&real, &was, -0.125));
+  printf(" %g", atomic_load(&real));
+  printf(" %g\n", atomic_exchange(&real, 9));
   single = single * 3;
-  printf("%g %g\n", (double)single, (double)atomic_exchange(&single, 7));
+  printf("%g", (double)single);
+  printf(" %g\n", (double)atomic_exchange(&single, 7));
 
   struct counted object = {1, 65535, -1};
   struct counted *p = &object;
   p->refs++;
   p->total -= 5;
-  printf("%d %ld\n", p->refs, atomic_fetch_add(&p->total, 10));
+  printf("%d", p->refs);
+  printf(" %ld\n", atomic_fetch_add(&p->total, 10));
   printf("%ld %d\n", p->total, (int)sizeof(struct counted));
   atomic_thread_fence(memory_order_seq_cst);
   atomic_signal_fence(memory_order_acquire);

@@ -1,25 +1,6 @@
-# The libc sources and include paths every njvm-cc test program is built from.
-#
-# Two scripts need exactly this set — chibicc's suite and the libc's own probes —
-# and a program that links a different libc than the other one takes its answers
-# from is not the same program. So the list lives here once.
-#
-# Sets, for the caller:
-#   $units  every libc unit that belongs to one program, absolute paths
-#
-# It sets no include paths: wcc finds the libc beside itself (see
-# add_default_include_paths in main.c), so a caller passes sources and an
-# output, nothing else.
 
 libc_units() {
   libc=$1
-  # The parts of the libc that are not part of one program, and why.
-  #
-  # src/malloc.c is the allocator; src/dlmalloc.c is the same
-  # file plus this platform's configuration of it (#define HAVE_MMAP 0, and
-  # MORECORE_CANNOT_TRIM, without which dlfree tries to shrink the heap and
-  # sbrk aborts because a wasm memory cannot shrink). Compile the wrapper, not
-  # the file it includes.
   skip_unit="src/__init_tls.c
 src/pthread_create.c
 src/malloc.c

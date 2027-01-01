@@ -39,9 +39,10 @@ struct gc_thread {
     uintptr_t stack_top;
     uintptr_t sp;
     volatile int ack_epoch;
-    volatile int blocked;
     volatile int exiting;
 };
+
+enum { GC_ACK_NONE = 0, GC_ACK_BLOCKED = -1 };
 
 static struct gc_thread *gc_threads;
 static _Thread_local struct gc_thread *gc_current_thread;
@@ -112,14 +113,14 @@ void __gc_blocking_begin(void) {
     if (!thread) return;
     thread->sp = gc_current_stack_pointer();
     __sync_synchronize();
-    __sync_lock_test_and_set(&thread->blocked, 1);
+    __sync_lock_test_and_set(&thread->ack_epoch, GC_ACK_BLOCKED);
     __wake(&thread->ack_epoch, 1, 0);
 }
 
 void __gc_blocking_end(void) {
     struct gc_thread *thread = gc_current_thread;
     if (!thread) return;
-    __sync_lock_test_and_set(&thread->blocked, 0);
+    __sync_lock_test_and_set(&thread->ack_epoch, GC_ACK_NONE);
     __sync_synchronize();
     __gc_safepoint();
 }
@@ -128,8 +129,9 @@ static volatile int gc_collecting;
 
 static void gc_collection_acquire(void) {
     while (__sync_lock_test_and_set(&gc_collecting, 1)) {
-        __gc_safepoint();
+        __gc_blocking_begin();
         __wait(&gc_collecting, NULL, 1, 0);
+        __gc_blocking_end();
     }
 }
 
@@ -148,11 +150,10 @@ static void gc_stop_world(void) {
     struct gc_thread *self = gc_current_thread;
     if (self) self->sp = gc_current_stack_pointer();
     for (struct gc_thread *thread = gc_threads; thread; thread = thread->next) {
-        if (thread == self || thread->exiting || thread->blocked) continue;
+        if (thread == self || thread->exiting) continue;
         for (;;) {
-            if (thread->blocked) break;
             int ack = __sync_fetch_and_add(&thread->ack_epoch, 0);
-            if (ack == epoch) break;
+            if (ack == epoch || ack == GC_ACK_BLOCKED) break;
             __wait(&thread->ack_epoch, NULL, ack, 0);
         }
     }
@@ -522,8 +523,8 @@ static void recover_worklist_overflow(void) {
 }
 
 static void scan_range(uintptr_t start, uintptr_t end) {
-    if (end <= start || start > UINTPTR_MAX - 7) return;
-    for (uintptr_t addr = (start + 7) & ~(uintptr_t)7; addr < end; addr += 8) {
+    if (end <= start || start > UINTPTR_MAX - (sizeof(uintptr_t) - 1)) return;
+    for (uintptr_t addr = (start + sizeof(uintptr_t) - 1) & ~(uintptr_t)(sizeof(uintptr_t) - 1); addr < end; addr += sizeof(uintptr_t)) {
         int in_gc_chunk = 0;
         for (struct chunk *c = chunk_list; c; c = c->next) {
             uintptr_t base = (uintptr_t)c->base;

@@ -16,7 +16,11 @@ typedef unsigned int wint_t;
 
 typedef unsigned long size_t;
 typedef long ptrdiff_t;
+#ifdef __APPLE__
+typedef int wchar_t;
+#else
 typedef unsigned int wchar_t;
+#endif
 typedef long long max_align_t;
 
 #define offsetof(type, member) ((size_t)&(((type *)0)->member))

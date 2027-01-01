@@ -76,6 +76,7 @@ static HashEntry *get_or_insert_entry(HashMap *map, char *key, int keylen) {
   }
 
   uint64_t hash = hashmap_hash(key, keylen);
+  HashEntry *reusable = NULL;
 
   for (int i = 0; i < map->capacity; i++) {
     HashEntry *ent = &map->buckets[(hash + i) & (map->capacity - 1)];
@@ -84,16 +85,19 @@ static HashEntry *get_or_insert_entry(HashMap *map, char *key, int keylen) {
       return ent;
 
     if (ent->key == TOMBSTONE) {
-      ent->key = key;
-      ent->keylen = keylen;
-      return ent;
+      if (!reusable)
+        reusable = ent;
+      continue;
     }
 
     if (ent->key == NULL) {
-      ent->key = key;
-      ent->keylen = keylen;
-      map->used++;
-      return ent;
+      if (!reusable) {
+        reusable = ent;
+        map->used++;
+      }
+      reusable->key = key;
+      reusable->keylen = keylen;
+      return reusable;
     }
   }
   unreachable();

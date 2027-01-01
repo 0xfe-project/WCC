@@ -64,20 +64,17 @@ void *__copy_tls(unsigned char *mem) {
 }
 
 // ── wasi_thread_start ───────────────────────────────────────────────────────
-// The .s file sets __stack_pointer + __tls_base then calls __wasi_thread_start_C.
-// Replicate with the new builtins added to wcc.
+// The shadow stack is the creating thread's until the first statement and may be
+// freed by a joiner from the release on; a pointer variable or a call would write to it.
 struct _wcc_start_args { void *stack; void *tls_base; };
 void __wasi_thread_start_C(int tid, void *p);
 __attribute__((export_name("wasi_thread_start")))
-void wasi_thread_start(int tid, void *p) {
-    struct _wcc_start_args *a = (struct _wcc_start_args *)p;
-    __builtin_wasm_set_stack_pointer((int)(uintptr_t)a->stack);
-    __builtin_wasm_set_tls_base((int)(uintptr_t)a->tls_base);
-    __wasi_thread_start_C(tid, p);
-    // Upstream wasi_thread_start.s releases the thread-list lock that
-    // __pthread_exit leaves held, then wakes waiters.
-    a_store(&__thread_list_lock, 0);
-    __wake(&__thread_list_lock, 1, 0);
+void wasi_thread_start(int tid, int args) {
+    __builtin_wasm_set_stack_pointer((int)((struct _wcc_start_args *)args)->stack);
+    __builtin_wasm_set_tls_base((int)((struct _wcc_start_args *)args)->tls_base);
+    __wasi_thread_start_C(tid, (void *)args);
+    __sync_lock_release(&__thread_list_lock);
+    __builtin_wasm_memory_atomic_notify((int *)&__thread_list_lock, 1);
 }
 
 // ── pthread_mutex_* ─────────────────────────────────────────────────────────

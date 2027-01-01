@@ -1,0 +1,5 @@
+line	__LINE__	500	#line N numbers the next line N (C11 6.10.4); chibicc numbers it N + 1
+line	__LINE__	800	#line N numbers the next line N (C11 6.10.4); chibicc numbers it N + 1
+line	__LINE__	1	#line N numbers the next line N (C11 6.10.4); chibicc numbers it N + 1
+line	__LINE__	200	# N numbers the next line N, as GNU C does; chibicc numbers it N + 1
+initializer	strcmp(g22+3, "foobar")	any	&g17-3 steps over whole arrays, so the comparison reads 18 bytes before g17

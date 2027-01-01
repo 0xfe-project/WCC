@@ -1,83 +1,65 @@
 #!/bin/bash
-# njvm-cc AST dump test: compare --dump-ast output byte-for-byte with a scratch
-# copy of vendor chibicc that has test/vendor-dump.patch applied and the shared
-# dump.c dropped in. vendor/chibicc itself is never modified.
-#
-# Usage: test/dump-test.sh [file.c ...]   (default: all vendor/chibicc/test/*.c
-#        plus test/cases/*.c)
-# A file passes only if BOTH compilers exit 0 and the dumps are identical and
-# non-empty. Exit status is the number of failing files.
 set -u
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-root=$(cd "$HERE/../.." && pwd)
-WNJR_CC="$root/wcc"
-VENDOR_SRC="${VENDOR_SRC:-$root/vendor/chibicc}"
-CHIBICC_TESTSUITE="$VENDOR_SRC/test"
+. "$(dirname "$0")/prerequisites.sh"
+. "$test_dir/vendor-chibicc.sh"
+require_vendor_chibicc
+build_wcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-VENDOR_TMP="${VENDOR_TMP:-$(mktemp -d)}"
-if [ ! -x "$VENDOR_TMP/chibicc" ]; then
-  echo "Building patched scratch copy of vendor chibicc in $VENDOR_TMP..." >&2
-  cp -R "$VENDOR_SRC"/. "$VENDOR_TMP/"
-  cp "$HERE/../dump.c" "$VENDOR_TMP/dump.c"
-  (cd "$VENDOR_TMP" && patch -s -p1 < "$HERE/vendor-dump.patch" && make chibicc >/dev/null 2>&1) || {
-    echo "failed to build patched vendor chibicc" >&2; exit 99; }
-fi
-VENDOR_CC="$VENDOR_TMP/chibicc"
+give_vendor_the_wcc_dumper() {
+  cp "$root/wcc/dump.c" "$1/dump.c" &&
+    echo '#include "chibicc.h"' >"$1/wcc.h" &&
+    (cd "$1" && patch -s -p1 <"$test_dir/vendor-dump.patch")
+}
 
-# Same flags and cwd for both compilers. cwd is the vendor root because
-# pragma-once.c includes "test/pragma-once.c". sysinc/ holds stub system
-# headers (macOS has no /usr/include); it is searched after -Itest.
-# One set of headers for both compilers. Each would otherwise fall back to its
-# own include directory, and njvm-cc's <stdarg.h> now denotes va_list as a
-# pointer into the save area rather than GCC's array of one — a deliberate
-# divergence that would show up here as a different AST for varargs.c and say
-# nothing about either parser.
-FLAGS=(--dump-ast "-I$VENDOR_SRC/include" "-I$VENDOR_SRC" "-I$CHIBICC_TESTSUITE" "-I$HERE/sysinc")
+without_data_liveness_which_chibicc_never_computes() {
+  sed -E '/^global /s/ live( |$)/\1/' "$1"
+}
+
+mkdir "$work/vendor"
+build_vendor_chibicc "$work/vendor" give_vendor_the_wcc_dumper
+flags=(--dump-ast "${vendor_include_flags[@]}")
 
 if [ $# -gt 0 ]; then
-  # absolute paths: the script cd's to the vendor root below
-  TESTS=()
-  for a in "$@"; do TESTS+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); done
+  sources=()
+  for src in "$@"; do sources+=("$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"); done
 else
-  shopt -s nullglob
-  TESTS=("$CHIBICC_TESTSUITE"/*.c "$HERE"/cases/*.c)
+  sources=("$root"/vendor/chibicc/test/*.c "$test_dir"/cases/*.c)
 fi
+cd "$root/vendor/chibicc" || exit 1
 
-cd "$VENDOR_SRC"
-
-PASS=0; FAIL=0; TOTAL=${#TESTS[@]}
-for t in "${TESTS[@]}"; do
-  base=$(basename "$t")
-  OUT_V=$(mktemp); OUT_W=$(mktemp)
-  "$VENDOR_CC" "${FLAGS[@]}" "$t" > "$OUT_V" 2>"$OUT_V.err"; RV=$?
-  "$WNJR_CC/wcc" "${FLAGS[@]}" "$t" > "$OUT_W" 2>"$OUT_W.err"; RW=$?
-  LINES=$(wc -l < "$OUT_W" | tr -d ' ')
-  if [ $RV -eq 0 ] && [ $RW -eq 0 ] && [ "$LINES" -gt 0 ] && cmp -s "$OUT_V" "$OUT_W"; then
-    echo "[PASS] $base ($LINES lines)"
-    PASS=$((PASS + 1))
+pass=0
+fail=0
+for src in "${sources[@]}"; do
+  name=$(basename "$src")
+  "$work/vendor/chibicc" "${flags[@]}" "$src" >"$work/vendor.out" 2>"$work/vendor.err"; vendor_status=$?
+  "$wcc" --target=linux-x86_64 "${flags[@]}" "$src" >"$work/wcc.out" 2>"$work/wcc.err"; wcc_status=$?
+  without_data_liveness_which_chibicc_never_computes "$work/vendor.out" >"$work/expected"
+  without_data_liveness_which_chibicc_never_computes "$work/wcc.out" >"$work/actual"
+  if [ $vendor_status -eq 0 ] && [ $wcc_status -eq 0 ] && [ -s "$work/actual" ] &&
+     cmp -s "$work/expected" "$work/actual"; then
+    echo "[PASS] $name"
+    pass=$((pass + 1))
   else
-    echo "[FAIL] $base (vendor exit $RV, wnjr exit $RW, wnjr lines $LINES)"
-    FAIL=$((FAIL + 1))
-    head -3 "$OUT_V.err" "$OUT_W.err" 2>/dev/null
-    diff -u "$OUT_V" "$OUT_W" | head -20
+    echo "[FAIL] $name (vendor exit $vendor_status, wcc exit $wcc_status)"
+    head -3 "$work/vendor.err" "$work/wcc.err"
+    diff -u "$work/expected" "$work/actual" | head -20
+    fail=$((fail + 1))
   fi
-  rm -f "$OUT_V" "$OUT_W" "$OUT_V.err" "$OUT_W.err"
 done
 
-# Acceptance: the labels-as-values test must show both node kinds in its dump.
-for t in "${TESTS[@]}"; do
-  if [ "$(basename "$t")" = labelval.c ]; then
-    D=$("$WNJR_CC/wcc" "${FLAGS[@]}" "$t")
-    for k in LABEL_VAL GOTO_EXPR; do
-      if ! grep -q " $k " <<<"$D"; then
-        echo "[FAIL] labelval.c dump has no $k node"
-        FAIL=$((FAIL + 1))
-      fi
-    done
+"$wcc" --target=linux-x86_64 "${flags[@]}" "$test_dir/cases/labelval.c" >"$work/labelval"
+for kind in LABEL_VAL GOTO_EXPR; do
+  if grep -q " $kind " "$work/labelval"; then
+    echo "[PASS] labelval.c dumps $kind"
+  else
+    echo "[FAIL] labelval.c dump has no $kind node"
+    fail=$((fail + 1))
   fi
 done
 
 echo
-echo "Results: $PASS/$TOTAL passed, $FAIL/$TOTAL failed"
-exit $FAIL
+echo "dump: $pass agree with chibicc, $fail failed"
+[ $fail -eq 0 ]

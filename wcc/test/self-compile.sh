@@ -1,25 +1,4 @@
 #!/bin/bash
-# Stage B of the bootstrap: njvm-cc compiles its own translation units.
-#
-# Two modes, because they answer two different questions.
-#
-#   test/self-compile.sh <name>   one TU. A front-end question: did the parser
-#                                 and the type checker accept this file? A
-#                                 symbol left undefined is not this TU's fault —
-#                                 it lives in another TU or in the libc — so the
-#                                 run is reported as accepted when that is the
-#                                 only complaint.
-#   test/self-compile.sh          every TU, one line each.
-#   test/self-compile.sh --link   every TU plus the whole libc in one module.
-#                                 A link question: what is still missing.
-#   test/self-compile.sh --run    stage C: build the compiler with itself and
-#                                 run it as a program. It gets the same command
-#                                 line the host wcc gets, and the two outputs
-#                                 must be the same bytes. --run [case...] names
-#                                 the inputs; by default every test/e2e case.
-#
-# The list of undefined symbols the link mode prints is the work left before
-# njvm-cc can compile itself.
 
 set -u
 
@@ -32,27 +11,22 @@ case "${1:-}" in
   *) [ $# -gt 0 ] && mode=one ;;
 esac
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-libc="$root/njvm-cc-libc"
-cc="$root/njvm-cc/wcc"
-work=${TMPDIR:-/tmp}/njvm-cc-self
-mkdir -p "$work" || exit 1
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$root" || exit 1
 
-. "$here/libc-units.sh"
-# njvm-cc's own directory: the TUs include "wcc.h".
+. "$test_dir/libc-units.sh"
 
-make -C "$root/njvm-cc" >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
-
-tus=$(echo "$root"/njvm-cc/*.c)
+tus=$(echo "$root"/wcc/*.c)
 
 if [ "$mode" = link ]; then
   libc_units "$libc"
-  if ./njvm-cc/wcc -o /dev/null $units $tus > "$work/link.log" 2>&1; then
+  if "$wcc" -o /dev/null $units $tus > "$work/link.log" 2>&1; then
     echo "link: ok"
     exit 0
   fi
-  # One line per distinct complaint, with the place that asked for it.
   sed -e "s|$libc/||g" -e "s|$root/||g" "$work/link.log" | sort -u | head -60
   echo
   echo "link: $(sed -e "s|$libc/||g" -e "s|$root/||g" "$work/link.log" | sort -u | wc -l | tr -d ' ') distinct complaints"
@@ -60,30 +34,18 @@ if [ "$mode" = link ]; then
 fi
 
 if [ "$mode" = run ]; then
-  # Stage C: the compiler the compiler built, run as a program.
-  #
-  # A program is not a set of exports. It reads a command line, so it needs a
-  # _start that turns the guest's argv into the argc/argv main receives:
-  # crt1-command's _start calls __main_void, which reads the argument array and
-  # calls __main_argc_argv. Naming main that way is what wasi-libc expects the
-  # compiler to do and what wcc does not do, so -Dmain= does it here.
-  cargo build --offline -q --manifest-path "$root/Cargo.toml" -p njvm-cli --bin njvm-cli \
-    || { echo "FAIL: cannot build njvm-cli"; exit 1; }
-  runner="$root/target/debug/njvm-cli"
+  require_njvm_runner
 
   libc_units "$libc"
 
-  # The guest's filesystem is the working directory, and the libc is found
-  # relative to argv[0], so the scratch output and the input both have to be
-  # named relative to the repository root.
-  scratch="$root/njvm-cc/.self-run"
+  scratch="$root/wcc/.self-run"
   rm -rf "$scratch"; mkdir -p "$scratch" || exit 1
-  trap 'rm -rf "$scratch"' EXIT
+  trap 'rm -rf "$scratch" "$work"' EXIT
 
   self="$work/wcc-self.nir"
   echo "building the self-compiler (this takes a while)"
-  if ! "$cc" -Dmain=__main_argc_argv -o "$self" $units \
-        "$libc/src/crt1-command.c" "$libc/src/__main_void.c" "$root"/njvm-cc/*.c; then
+  if ! "$wcc" -Dmain=__main_argc_argv -o "$self" $units \
+        "$libc/src/crt1-command.c" "$libc/src/__main_void.c" "$root"/wcc/*.c; then
     echo "FAIL: the compiler could not build itself"
     exit 1
   fi
@@ -92,24 +54,23 @@ if [ "$mode" = run ]; then
     names=""
     for c in $run_cases; do names="$names $(basename "$c" .c)"; done
   else
-    names=$(for f in "$root"/njvm-cc/test/e2e/*.c; do basename "$f" .c; done)
+    names=$(for f in "$root"/wcc/test/e2e/*.c; do basename "$f" .c; done)
   fi
 
   same=0; differ=0; skipped=0; bad=""
   for name in $names; do
-    rel="njvm-cc/test/e2e/$name.c"
+    rel="wcc/test/e2e/$name.c"
     src="$root/$rel"
     if [ ! -f "$src" ]; then
       echo "[FAIL] $name: no such case"; differ=$((differ+1)); bad="$bad $name"; continue
     fi
-    # A case the host compiler itself rejects is not a bootstrap question.
-    if ! "$cc" -o "$work/host-$name.nir" "$src" > "$work/host-$name.log" 2>&1; then
+    if ! "$wcc" -o "$work/host-$name.nir" "$src" > "$work/host-$name.log" 2>&1; then
       skipped=$((skipped+1)); echo "[skip] $name: the host compiler rejects it"; continue
     fi
-    if ! ( cd "$root" && "$runner" "$self" _start \
-             --guest-arg njvm-cc/wcc \
-             --guest-arg -o --guest-arg "njvm-cc/.self-run/$name.nir" \
-             --guest-arg "$rel" ) > "$work/self-$name.log" 2>&1; then
+    if ! ( cd "$root" && njvm_run "$self" \
+             --guest-arg wcc/wcc \
+             --guest-arg -o --guest-arg "wcc/.self-run/$name.nir" \
+             --guest-arg "$rel" _start ) > "$work/self-$name.log" 2>&1; then
       differ=$((differ+1)); bad="$bad $name"
       echo "[FAIL] $name: the self-compiler did not finish a run"
       head -3 "$work/self-$name.log" | sed 's/^/        /'
@@ -139,12 +100,11 @@ fi
 
 ok=0; bad=0; failed=""
 for name in $cases; do
-  src="$root/njvm-cc/$name.c"
+  src="$root/wcc/$name.c"
   if [ ! -f "$src" ]; then echo "[FAIL] $name: no such TU"; bad=$((bad+1)); failed="$failed $name"; continue; fi
-  if ./njvm-cc/wcc -o /dev/null "$src" > "$work/$name.log" 2>&1; then
+  if "$wcc" -o /dev/null "$src" > "$work/$name.log" 2>&1; then
     ok=$((ok+1)); echo "[ok]   $name"
   elif ! grep -Ev "^(njvm-cc: undefined: |njvm-cc: [0-9]+ symbol)" "$work/$name.log" | grep -q .; then
-    # Only undefined symbols: the front end took the file, the link has not run.
     ok=$((ok+1)); echo "[ok]   $name (front end; undefined left to the link)"
   else
     bad=$((bad+1)); failed="$failed $name"

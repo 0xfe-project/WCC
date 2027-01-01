@@ -56,6 +56,13 @@ else
   fail=1
 fi
 
+if "$wcc" --target=native test/objects/overaligned_variadic.c -o "$work/overaligned" && "$work/overaligned"; then
+  echo "[PASS] a variadic argument aligned to 32 bytes"
+else
+  echo "[FAIL] a variadic argument aligned to 32 bytes"
+  fail=1
+fi
+
 if "$wcc" --target=native test/objects/zeros.c -o "$work/zeros" && "$work/zeros"; then
   echo "[PASS] only zero data"
 else
@@ -72,6 +79,22 @@ else
   fail=1
 fi
 
+if [ "$(uname -sm)" = 'Linux x86_64' ]; then
+  for level in 0 1 2; do
+    if "$wcc" --target=native "-O$level" test/objects/stack_structs.c -o "$work/stack_structs" && "$work/stack_structs"; then
+      echo "[PASS] a tail call passes structs in the stack its caller received, -O$level"
+    else
+      echo "[FAIL] a tail call passes structs in the stack its caller received, -O$level: case $?"
+      fail=1
+    fi
+  done
+elif "$wcc" --target=native -c test/objects/stack_structs.c -o "$work/stack_structs.o" 2>/dev/null; then
+  echo "[FAIL] accepted: a tail call passing a pointer to its caller's copy of a struct"
+  fail=1
+else
+  echo "[PASS] refused: a tail call passing a pointer to its caller's copy of a struct"
+fi
+
 for refused in 'int f(int n, ...) { return n; }' \
                'static int f(int n, ...) { return n; } int (*g)(int, ...) = f;' \
                'int f(void) { int x; __asm__("mov %0, #1" : "=r"(x)); return x; }' \
@@ -80,7 +103,7 @@ for refused in 'int f(int n, ...) { return n; }' \
                'int g(int, ...); int f(int n) { __attribute__((musttail)) return g(n, n); }' \
                'int g(int); int f(int n) { __attribute__((musttail)) g(n); return 0; }' \
                'int g(int) __attribute__((musttail));' \
-               'typedef struct { long f[3]; } S; int g(S); int f(S s) { __attribute__((musttail)) return g(s); }' \
+               'typedef struct { long f[3]; } S; int g(S); int f(int n) { S s = {{n}}; __attribute__((musttail)) return g(s); }' \
                '__attribute__((constructor)) void f(void) {}'; do
   echo "$refused" >"$work/refused.c"
   if "$wcc" --target=native -c "$work/refused.c" -o "$work/refused.o" 2>/dev/null; then

@@ -326,6 +326,7 @@ typedef enum {
   ND_CTZ,       // __builtin_ctz, __builtin_ctzll
   ND_POPCOUNT,  // __builtin_popcount, __builtin_popcountll
   ND_ISNAN,     // __builtin_isnan
+  ND_FABS,
   ND_MEMCPY,    // __builtin_memcpy, __builtin_memmove
   ND_MEMSET,    // __builtin_memset
   ND_ATOMIC_CAS,      // __sync_val_compare_and_swap: yields the old value
@@ -407,6 +408,7 @@ struct Node {
   bool pass_by_stack;
   Obj *ret_buffer;
   bool is_tail_call;
+  int alloca_align;
   // A variadic call marshals its "..." arguments into this local buffer and
   // passes its address as one more argument. NULL when the call passes nothing
   // through "...". See parse.c:funcall and codegen.c:gen_call.
@@ -429,6 +431,7 @@ struct Node {
   // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
   bool yields_new;
+  Node *postfix_assign;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;
@@ -487,7 +490,10 @@ struct Type {
   bool is_unsigned;
   bool is_atomic;
   bool is_volatile;
+  bool is_const;
   Type *origin;       // for type compatibility check
+  Type *incomplete_copies;
+  Type *next_copy;
 
   // Pointer-to or array-of type. We intentionally use the same member
   // to represent pointer/array duality in C.
@@ -514,6 +520,9 @@ struct Type {
   Type *return_ty;
   Type *params;
   bool is_variadic;
+  bool is_oldstyle;
+  Obj *param_var;
+  struct Scope *param_scope;
   bool is_noreturn;
   Type *next;
 };
@@ -526,10 +535,13 @@ struct Member {
   int idx;
   int align;
   int offset;
+  int explicit_align;
+  bool is_packed;
 
   bool is_bitfield;
   int bit_offset;
   int bit_width;
+  Type *bit_unit;
 };
 
 extern Type *ty_void;
@@ -541,6 +553,7 @@ extern Type *ty_int;
 extern Type *ty_long;
 extern Type *ty_llong;
 extern Type *ty_int128;
+extern bool program_names_int128;
 
 extern Type *ty_uchar;
 extern Type *ty_ushort;
@@ -559,7 +572,10 @@ bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
+void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
+void complete_copies(Type *ty);
+Type *qualify(Type *ty, bool is_const, bool is_volatile);
 Type *pointer_to(Type *base);
 Type *func_type(Type *return_ty);
 Type *array_of(Type *base, int size);
@@ -655,6 +671,7 @@ void init_target(const char *spec);
 //
 
 bool file_exists(char *path);
+bool stream_failed(FILE *f);
 
 extern StringArray include_paths;
 
@@ -666,10 +683,11 @@ extern StringArray include_paths;
 // per-unit cache (a header changing must invalidate the cached unit) and the
 // link step (a unit's dependencies are what has to exist before it).
 extern StringArray deps;
-// The dependencies of the unit being preprocessed, in the order it read them.
 extern StringArray unit_deps;
+extern StringArray unit_missing;
 void dep_begin_unit(void);
 void record_dep(char *path);
+const char *collapse_path(const char *path);
 extern bool opt_no_warnings;
 extern bool opt_fpic;
 extern bool opt_data_sections;

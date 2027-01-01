@@ -1,15 +1,17 @@
 #!/bin/bash
-# Minimal Linux libc header suite tests (linux-x86_64 / linux-arm64 / njvm / native).
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-cc="$root/wcc/wcc"
-work=${TMPDIR:-/tmp}/njvm-cc-linux-headers
-rm -rf "$work"
-mkdir -p "$work" || exit 1
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+linux_targets="linux-x86_64 linux-arm64"
+if [ "$(uname -s)" = Linux ]; then
+  linux_targets="njvm native $linux_targets"
+else
+  echo "[NOT RUN] --target=njvm and --target=native: they name this host, which is not Linux"
+fi
 
 pass=0
 fail=0
@@ -152,15 +154,15 @@ int use_all(int n, ...) {
 }
 EOF
 
-for tgt in njvm native linux-x86_64 linux-arm64; do
-  if "$cc" --target="$tgt" --dump-ast "$work/abi_all.c" >/dev/null 2>"$work/err.log"; then
+for tgt in $linux_targets; do
+  if "$wcc" --target="$tgt" --dump-ast "$work/abi_all.c" >/dev/null 2>"$work/err.log"; then
     ok "ABI & full header parse (--target=$tgt)"
   else
     bad "ABI & full header parse (--target=$tgt)"
     head -5 "$work/err.log" | sed 's/^/  /'
   fi
 
-  if "$cc" --target="$tgt" --deps "$work/abi_all.c" >"$work/deps_$tgt.txt" 2>"$work/err.log" && ! grep -q '^/usr/' "$work/deps_$tgt.txt"; then
+  if "$wcc" --target="$tgt" --deps "$work/abi_all.c" >"$work/deps_$tgt.txt" 2>"$work/err.log" && ! grep -q '^/usr/' "$work/deps_$tgt.txt"; then
     ok "zero /usr/include leakage (--target=$tgt)"
   else
     bad "/usr/include leakage (--target=$tgt)"
@@ -168,20 +170,20 @@ for tgt in njvm native linux-x86_64 linux-arm64; do
   fi
 done
 
-# Verify errno expands to (*__errno_location())
 cat > "$work/errno_check.c" <<'EOF'
 #include <errno.h>
 int get_e(void) { return errno; }
 EOF
-if "$cc" -E --target=njvm "$work/errno_check.c" | grep -q '__errno_location'; then
-  ok "errno expands to __errno_location()"
-else
-  bad "errno expansion"
-fi
+for tgt in $linux_targets; do
+  if "$wcc" -E --target="$tgt" "$work/errno_check.c" | grep -q '__errno_location'; then
+    ok "errno expands to __errno_location() (--target=$tgt)"
+  else
+    bad "errno expansion (--target=$tgt)"
+  fi
+done
 
-# Verify standalone embedded headers (binary moved away from source tree)
-cp "$cc" "$work/wcc_standalone"
-for tgt in njvm linux-arm64; do
+cp "$wcc" "$work/wcc_standalone"
+for tgt in $linux_targets; do
   if "$work/wcc_standalone" --target="$tgt" --dump-ast "$work/abi_all.c" >/dev/null 2>"$work/err.log" \
      && "$work/wcc_standalone" --target="$tgt" --deps "$work/abi_all.c" >"$work/sdeps_$tgt.txt" \
      && ! grep -q '^/usr/' "$work/sdeps_$tgt.txt"; then
@@ -192,16 +194,15 @@ for tgt in njvm linux-arm64; do
   fi
 done
 
-# Parse benchmarks, portable libc-io tests, and wcc's own sources under --target=njvm and --target=linux-arm64
-for tgt in njvm linux-arm64; do
+for tgt in $linux_targets; do
   suite_fail=0
   suite_count=0
   for f in "$root"/wcc/bench/*.c "$root"/wcc/test/libc-io/*.c; do
     base=$(basename "$f")
     [ "$base" = "abi.c" ] && continue  # wasm32 ILP32-specific test
     suite_count=$((suite_count + 1))
-    if ! "$cc" --target="$tgt" --dump-ast "$f" >/dev/null 2>"$work/err.log" \
-       || "$cc" --target="$tgt" --deps "$f" 2>/dev/null | grep -q '^/usr/'; then
+    if ! "$wcc" --target="$tgt" --dump-ast "$f" >/dev/null 2>"$work/err.log" \
+       || "$wcc" --target="$tgt" --deps "$f" 2>/dev/null | grep -q '^/usr/'; then
       bad "parse $base (--target=$tgt)"
       head -3 "$work/err.log" | sed 's/^/  /'
       suite_fail=$((suite_fail + 1))
