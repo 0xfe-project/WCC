@@ -95,6 +95,7 @@ struct MacroArg {
   char *name;
   bool is_va_args;
   Token *tok;
+  Token *expanded;
 };
 
 typedef Token *macro_handler_fn(Token *);
@@ -258,24 +259,22 @@ static Token *skip_cond_incl(Token *tok) {
   return tok;
 }
 
-static char *quote_string(char *str) {
-  int bufsize = 3;
-  for (int i = 0; str[i]; i++) {
-    if (str[i] == '\\' || str[i] == '"')
-      bufsize++;
-    bufsize++;
+static char *put_escaped(char *out, const char *text, int len) {
+  for (int i = 0; i < len; i++) {
+    if (text[i] == '\\' || text[i] == '"')
+      *out++ = '\\';
+    *out++ = text[i];
   }
+  return out;
+}
 
-  char *buf = calloc(1, bufsize);
+static char *quote_string(char *str) {
+  int len = strlen(str);
+  char *buf = calloc(1, len * 2 + 3);
   char *p = buf;
   *p++ = '"';
-  for (int i = 0; str[i]; i++) {
-    if (str[i] == '\\' || str[i] == '"')
-      *p++ = '\\';
-    *p++ = str[i];
-  }
-  *p++ = '"';
-  *p++ = '\0';
+  p = put_escaped(p, str, len);
+  *p = '"';
   return buf;
 }
 
@@ -604,23 +603,109 @@ static char *join_tokens(Token *tok, Token *end) {
   return buf;
 }
 
-// Concatenates all tokens in `arg` and returns a new string token.
-// This function is used for the stringizing operator (#).
+static bool is_quoted_literal(Token *tok) {
+  return tok->kind == TK_STR || tok->kind == TK_NUM;
+}
+
+static bool is_spaced(Token *tok) {
+  return tok->has_space || tok->at_bol;
+}
+
 static Token *stringize(Token *hash, Token *arg) {
-  // Create a new string token. We need to set some value to its
-  // source location for error reporting function, so we use a macro
-  // name token as a template.
-  char *s = join_tokens(arg, NULL);
-  return new_str_token(s, hash);
+  int capacity = 3;
+  for (Token *t = arg; t->kind != TK_EOF; t = t->next)
+    capacity += t->len * 2 + 1;
+
+  char *buf = calloc(1, capacity);
+  char *p = buf;
+  *p++ = '"';
+  for (Token *t = arg; t->kind != TK_EOF; t = t->next) {
+    if (t != arg && is_spaced(t))
+      *p++ = ' ';
+    if (is_quoted_literal(t)) {
+      p = put_escaped(p, t->loc, t->len);
+    } else {
+      memcpy(p, t->loc, t->len);
+      p += t->len;
+    }
+  }
+  *p = '"';
+
+  Token *str = tokenize(new_file(hash->file->name, hash->file->file_no, buf));
+  str->at_bol = hash->at_bol;
+  str->has_space = hash->has_space;
+  return str;
+}
+
+static Token *new_placemarker(Token *tmpl) {
+  Token *tok = copy_token(tmpl);
+  tok->kind = TK_PUNCT;
+  tok->len = 0;
+  tok->next = new_eof(tmpl);
+  return tok;
+}
+
+static bool is_placemarker(Token *tok) {
+  return tok->len == 0 && tok->kind != TK_EOF;
 }
 
 static Token *paste(Token *lhs, Token *rhs) {
-  char *buf = format("%.*s%.*s", lhs->len, lhs->loc, rhs->len, rhs->loc);
+  if (is_placemarker(rhs))
+    return copy_token(lhs);
 
-  Token *tok = tokenize(new_file(lhs->file->name, lhs->file->file_no, buf));
-  if (tok->next->kind != TK_EOF)
-    error_tok(lhs, "pasting forms '%s', an invalid token", buf);
+  Token *tok;
+  if (is_placemarker(lhs)) {
+    tok = copy_token(rhs);
+  } else {
+    char *buf = format("%.*s%.*s", lhs->len, lhs->loc, rhs->len, rhs->loc);
+    tok = tokenize(new_file(lhs->file->name, lhs->file->file_no, buf));
+    if (tok->kind == TK_EOF || tok->next->kind != TK_EOF)
+      error_tok(lhs, "pasting forms '%s', an invalid token", buf);
+  }
+  tok->at_bol = lhs->at_bol;
+  tok->has_space = lhs->has_space;
   return tok;
+}
+
+static Token *paste_operand(Token **rest, Token *tok, MacroArg *args) {
+  MacroArg *stringized = equal(tok, "#") ? find_arg(args, tok->next) : NULL;
+  if (stringized) {
+    *rest = tok->next->next;
+    return stringize(tok, stringized->tok);
+  }
+
+  *rest = tok->next;
+  MacroArg *arg = find_arg(args, tok);
+  if (arg)
+    return arg->tok->kind == TK_EOF ? new_placemarker(tok) : arg->tok;
+
+  Token *single = copy_token(tok);
+  single->next = new_eof(tok);
+  return single;
+}
+
+static Token *append_copies(Token *cur, Token *tok) {
+  for (; tok->kind != TK_EOF; tok = tok->next)
+    cur = cur->next = copy_token(tok);
+  return cur;
+}
+
+static Token *expanded_arg(MacroArg *arg) {
+  if (!arg->expanded) {
+    Token head = {};
+    append_copies(&head, arg->tok)->next = new_eof(arg->tok);
+    arg->expanded = preprocess2(head.next);
+  }
+  return arg->expanded;
+}
+
+static void drop_placemarkers(Token *head) {
+  for (Token *t = head; t->next;) {
+    if (is_placemarker(t->next))
+      t->next = t->next->next;
+    else
+      t = t->next;
+  }
 }
 
 static bool has_varargs(MacroArg *args) {
@@ -630,14 +715,12 @@ static bool has_varargs(MacroArg *args) {
   return false;
 }
 
-// Replace func-like macro parameters with given arguments.
-static Token *subst(Token *tok, MacroArg *args) {
+static Token *subst(Token *tok, MacroArg *args, bool is_objlike) {
   Token head = {};
   Token *cur = &head;
 
   while (tok->kind != TK_EOF) {
-    // "#" followed by a parameter is replaced with stringized actuals.
-    if (equal(tok, "#")) {
+    if (equal(tok, "#") && !is_objlike) {
       MacroArg *arg = find_arg(args, tok->next);
       if (!arg)
         error_tok(tok->next, "'#' is not followed by a macro parameter");
@@ -646,9 +729,6 @@ static Token *subst(Token *tok, MacroArg *args) {
       continue;
     }
 
-    // [GNU] If __VA_ARG__ is empty, `,##__VA_ARGS__` is expanded
-    // to the empty token list. Otherwise, its expaned to `,` and
-    // __VA_ARGS__.
     if (equal(tok, ",") && equal(tok->next, "##")) {
       MacroArg *arg = find_arg(args, tok->next->next);
       if (arg && arg->is_va_args) {
@@ -669,75 +749,59 @@ static Token *subst(Token *tok, MacroArg *args) {
       if (tok->next->kind == TK_EOF)
         error_tok(tok, "'##' cannot appear at end of macro expansion");
 
-      MacroArg *arg = find_arg(args, tok->next);
-      if (arg) {
-        if (arg->tok->kind != TK_EOF) {
-          *cur = *paste(cur, arg->tok);
-          for (Token *t = arg->tok->next; t->kind != TK_EOF; t = t->next)
-            cur = cur->next = copy_token(t);
-        }
-        tok = tok->next->next;
-        continue;
-      }
-
-      *cur = *paste(cur, tok->next);
-      tok = tok->next->next;
+      Token *rhs = paste_operand(&tok, tok->next, args);
+      *cur = *paste(cur, rhs);
+      cur = append_copies(cur, rhs->next);
       continue;
     }
 
-    MacroArg *arg = find_arg(args, tok);
-
-    if (arg && equal(tok->next, "##")) {
-      Token *rhs = tok->next->next;
-
-      if (arg->tok->kind == TK_EOF) {
-        MacroArg *arg2 = find_arg(args, rhs);
-        if (arg2) {
-          for (Token *t = arg2->tok; t->kind != TK_EOF; t = t->next)
-            cur = cur->next = copy_token(t);
-        } else {
-          cur = cur->next = copy_token(rhs);
-        }
-        tok = rhs->next;
-        continue;
-      }
-
-      for (Token *t = arg->tok; t->kind != TK_EOF; t = t->next)
-        cur = cur->next = copy_token(t);
-      tok = tok->next;
+    if (equal(tok->next, "##")) {
+      Token *start = tok;
+      Token *lhs = cur;
+      cur = append_copies(cur, paste_operand(&tok, tok, args));
+      lhs->next->at_bol = start->at_bol;
+      lhs->next->has_space = start->has_space;
       continue;
     }
 
-    // If __VA_ARG__ is empty, __VA_OPT__(x) is expanded to the
-    // empty token list. Otherwise, __VA_OPT__(x) is expanded to x.
     if (equal(tok, "__VA_OPT__") && equal(tok->next, "(")) {
       MacroArg *arg = read_macro_arg_one(&tok, tok->next->next, true);
       if (has_varargs(args))
-        for (Token *t = arg->tok; t->kind != TK_EOF; t = t->next)
-          cur = cur->next = t;
+        cur = append_copies(cur, subst(arg->tok, args, is_objlike));
       tok = skip(tok, ")");
       continue;
     }
 
-    // Handle a macro token. Macro arguments are completely macro-expanded
-    // before they are substituted into a macro body.
+    MacroArg *arg = find_arg(args, tok);
     if (arg) {
-      Token *t = preprocess2(arg->tok);
-      t->at_bol = tok->at_bol;
-      t->has_space = tok->has_space;
-      for (; t->kind != TK_EOF; t = t->next)
-        cur = cur->next = copy_token(t);
+      Token *before = cur;
+      cur = append_copies(cur, expanded_arg(arg));
+      if (cur != before) {
+        before->next->at_bol = tok->at_bol;
+        before->next->has_space = tok->has_space;
+      }
       tok = tok->next;
       continue;
     }
 
     cur = cur->next = copy_token(tok);
     tok = tok->next;
-    continue;
   }
 
   cur->next = tok;
+  drop_placemarkers(&head);
   return head.next;
+}
+
+static Token *append_expansion(Token *body, Token *following, Token *macro_token) {
+  if (body->kind == TK_EOF) {
+    following->has_space = following->has_space || is_spaced(macro_token);
+    return following;
+  }
+  Token *expansion = append(body, following);
+  expansion->at_bol = macro_token->at_bol;
+  expansion->has_space = macro_token->has_space;
+  return expansion;
 }
 
 // If tok is a macro, expand it and return true.
@@ -754,17 +818,17 @@ static bool expand_macro(Token **rest, Token *tok) {
   if (m->handler) {
     *rest = m->handler(tok);
     (*rest)->next = tok->next;
+    (*rest)->at_bol = tok->at_bol;
+    (*rest)->has_space = tok->has_space;
     return true;
   }
 
   if (m->is_objlike) {
     Hideset *hs = hideset_union(tok->hideset, new_hideset(m->name));
-    Token *body = add_hideset(m->body, hs);
+    Token *body = add_hideset(subst(m->body, NULL, true), hs);
     for (Token *t = body; t->kind != TK_EOF; t = t->next)
       t->origin = tok;
-    *rest = append(body, tok->next);
-    (*rest)->at_bol = tok->at_bol;
-    (*rest)->has_space = tok->has_space;
+    *rest = append_expansion(body, tok->next, tok);
     return true;
   }
 
@@ -785,13 +849,11 @@ static bool expand_macro(Token **rest, Token *tok) {
   Hideset *hs = hideset_intersection(macro_token->hideset, rparen->hideset);
   hs = hideset_union(hs, new_hideset(m->name));
 
-  Token *body = subst(m->body, args);
+  Token *body = subst(m->body, args, false);
   body = add_hideset(body, hs);
   for (Token *t = body; t->kind != TK_EOF; t = t->next)
     t->origin = macro_token;
-  *rest = append(body, tok->next);
-  (*rest)->at_bol = macro_token->at_bol;
-  (*rest)->has_space = macro_token->has_space;
+  *rest = append_expansion(body, tok->next, macro_token);
   return true;
 }
 
