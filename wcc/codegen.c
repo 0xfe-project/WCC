@@ -314,6 +314,7 @@ static noreturn void error_obj(Obj *var, const char *msg) {
 
 static void gen_stmt(Node *node);
 static void gen_stmt_inner(Node *node);
+static void gen_effects(Node *node);
 static E *gen_expr(Node *node);
 
 // ───────────────────────── types ─────────────────────────
@@ -1361,9 +1362,7 @@ static E *gen_addr(Node *node) {
   // "(i = 5, j) = 6" assigns through j after evaluating the left side. The left
   // side is evaluated for its effect and its value dropped.
   case ND_COMMA: {
-    E *a = gen_expr(node->lhs);
-    OP(nj_op_drop(out, a));
-    e_free(a);
+    gen_effects(node->lhs);
     return gen_addr(node->rhs);
   }
   case ND_FUNCALL:
@@ -3580,9 +3579,7 @@ static E *gen_expr(Node *node) {
 
   case ND_COMMA: {
     int mark = temp_mark();
-    E *a = gen_expr(node->lhs);
-    OP(nj_op_drop(out, a));
-    e_free(a);
+    gen_effects(node->lhs);
     temp_release(mark);
     return gen_expr(node->rhs);
   }
@@ -3731,6 +3728,57 @@ static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint3
   return disjoint;
 }
 
+static void gen_effects(Node *node) {
+  if (!node)
+    return;
+  cur_tok = node->tok;
+
+  switch (node->kind) {
+  case ND_NULL_EXPR:
+  case ND_NUM:
+    return;
+  case ND_CAST:
+  case ND_NEG:
+  case ND_NOT:
+  case ND_BITNOT:
+    gen_effects(node->lhs);
+    return;
+  case ND_ADD:
+  case ND_SUB:
+  case ND_MUL:
+  case ND_BITAND:
+  case ND_BITOR:
+  case ND_BITXOR:
+  case ND_SHL:
+  case ND_SHR:
+  case ND_EQ:
+  case ND_NE:
+  case ND_LT:
+  case ND_LE:
+  case ND_COMMA: {
+    int mark = temp_mark();
+    gen_effects(node->lhs);
+    temp_release(mark);
+    gen_effects(node->rhs);
+    return;
+  }
+  case ND_ASSIGN:
+    if (is_promoted(node->lhs)) {
+      int p = node->lhs->var->promoted;
+      E *val = as_type(gen_expr(node->rhs), local_ty[p]);
+      set_local((uint32_t)p, val);
+      e_free(val);
+      return;
+    }
+    break;
+  }
+
+  E *e = gen_expr(node);
+  if (e->kind != E_LOCAL && e->kind != E_CONST_I32)
+    OP(nj_op_drop(out, e));
+  e_free(e);
+}
+
 // ───────────────────────── statements ─────────────────────────
 
 // Every statement is a place a temporary stops being readable: its value is gone
@@ -3769,15 +3817,7 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_EXPR_STMT: {
-    // "int x;" declares a name and compiles to nothing at all. parse.c still
-    // wraps the declaration in a statement, whose expression is a null one;
-    // evaluating that emitted a constant only to drop it, once per declaration
-    // and every time the statement ran.
-    if (!node->lhs || node->lhs->kind == ND_NULL_EXPR)
-      return;
-    E *e = gen_expr(node->lhs);
-    OP(nj_op_drop(out, e));
-    e_free(e);
+    gen_effects(node->lhs);
     return;
   }
 
@@ -3933,14 +3973,9 @@ static void gen_stmt_inner(Node *node) {
     gen_stmt(node->lhs);
     return;
 
-  default: {
-    // A for-loop's init and inc are bare expressions, not statements, so they
-    // reach here. gen_expr rejects the expression kinds it cannot express.
-    E *e = gen_expr(node);
-    OP(nj_op_drop(out, e));
-    e_free(e);
+  default:
+    gen_effects(node);
     return;
-  }
   }
 }
 
