@@ -484,6 +484,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   int counter = 0;
   bool is_atomic = false;
   bool is_volatile = false;
+  bool is_const = false;
 
   // An __attribute__ list is not a typename, but it can sit among the specifiers,
   // as in "extern hidden FILE *volatile ..." where hidden is
@@ -533,8 +534,12 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    if (consume(&tok, tok, "const") ||
-        consume(&tok, tok, "auto") || consume(&tok, tok, "register") ||
+    if (consume(&tok, tok, "const")) {
+      is_const = true;
+      continue;
+    }
+
+    if (consume(&tok, tok, "auto") || consume(&tok, tok, "register") ||
         consume(&tok, tok, "restrict") || consume(&tok, tok, "__restrict") ||
         consume(&tok, tok, "__restrict__"))
       continue;
@@ -698,19 +703,11 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     tok = tok->next;
   }
 
-  if (is_atomic || is_volatile) {
+  if (is_atomic) {
     ty = copy_type(ty);
-    if (is_atomic)
-      ty->is_atomic = true;
-    if (is_volatile) {
-      ty->is_volatile = true;
-      // C11 6.7.3p9: qualifying an array type qualifies its element type.
-      for (Type *cur = ty; cur->kind == TY_ARRAY && cur->base && !cur->base->is_volatile; cur = cur->base) {
-        cur->base = copy_type(cur->base);
-        cur->base->is_volatile = true;
-      }
-    }
+    ty->is_atomic = true;
   }
+  ty = qualify(ty, is_const, is_volatile);
 
   *rest = tok;
   return ty;
@@ -806,11 +803,16 @@ static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
 static Type *pointers(Token **rest, Token *tok, Type *ty) {
   while (consume(&tok, tok, "*")) {
     ty = pointer_to(ty);
-    while (equal(tok, "const") || equal(tok, "volatile") || equal(tok, "restrict") ||
-           equal(tok, "__restrict") || equal(tok, "__restrict__")) {
-      if (equal(tok, "volatile"))
+    for (;; tok = tok->next) {
+      if (equal(tok, "const"))
+        ty->is_const = true;
+      else if (equal(tok, "volatile"))
         ty->is_volatile = true;
-      tok = tok->next;
+      else if (equal(tok, "_Atomic"))
+        ty->is_atomic = true;
+      else if (!equal(tok, "restrict") && !equal(tok, "__restrict") &&
+               !equal(tok, "__restrict__"))
+        break;
     }
   }
   *rest = tok;
@@ -3870,6 +3872,7 @@ static Node *generic_selection(Token **rest, Token *tok) {
     t1 = pointer_to(t1->base);
 
   Node *ret = NULL;
+  bool matched = false;
 
   while (!consume(rest, tok, ")")) {
     tok = skip(tok, ",");
@@ -3885,8 +3888,10 @@ static Node *generic_selection(Token **rest, Token *tok) {
     Type *t2 = typename(&tok, tok);
     tok = skip(tok, ":");
     Node *node = assign(&tok, tok);
-    if (is_compatible(t1, t2))
+    if (is_compatible(t1, t2) && !matched) {
       ret = node;
+      matched = true;
+    }
   }
 
   if (!ret)

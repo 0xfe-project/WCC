@@ -92,7 +92,7 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_LDOUBLE:
     return true;
   case TY_PTR:
-    return is_compatible(t1->base, t2->base);
+    return same_qualifiers(t1->base, t2->base) && is_compatible(t1->base, t2->base);
   case TY_FUNC: {
     if (!is_compatible(t1->return_ty, t2->return_ty))
       return false;
@@ -107,10 +107,9 @@ bool is_compatible(Type *t1, Type *t2) {
     return p1 == NULL && p2 == NULL;
   }
   case TY_ARRAY:
-    if (!is_compatible(t1->base, t2->base))
+    if (!same_qualifiers(t1->base, t2->base) || !is_compatible(t1->base, t2->base))
       return false;
-    return t1->array_len < 0 && t2->array_len < 0 &&
-           t1->array_len == t2->array_len;
+    return t1->array_len < 0 || t2->array_len < 0 || t1->array_len == t2->array_len;
   }
   return false;
 }
@@ -267,6 +266,32 @@ static void usual_arith_conv(Node **lhs, Node **rhs) {
   *rhs = new_cast(*rhs, ty);
 }
 
+static bool is_null_pointer_constant(Node *node) {
+  if (node->kind == ND_CAST && node->ty->kind == TY_PTR && node->ty->base->kind == TY_VOID)
+    node = node->lhs;
+  while (node->kind == ND_CAST && is_integer(node->ty))
+    node = node->lhs;
+  return node->kind == ND_NUM && is_integer(node->ty) && node->val == 0;
+}
+
+static Type *decayed(Type *ty) {
+  if (ty->kind == TY_FUNC)
+    return pointer_to(ty);
+  return ty->base ? pointer_to(ty->base) : ty;
+}
+
+static Type *conditional_pointer_type(Node *then, Node *els) {
+  Type *t1 = decayed(then->ty);
+  Type *t2 = decayed(els->ty);
+  if (!t1->base || (t2->base && is_null_pointer_constant(then)))
+    return t2;
+  if (!t2->base || is_null_pointer_constant(els))
+    return t1;
+  Type *chosen = t2->base->kind == TY_VOID ? t2 : t1;
+  return pointer_to(qualify(chosen->base, t1->base->is_const || t2->base->is_const,
+                            t1->base->is_volatile || t2->base->is_volatile));
+}
+
 static Type *atomic_value_type(Node *object) {
   if (object->ty->kind != TY_PTR)
     error_tok(object->tok, "pointer expected");
@@ -355,6 +380,10 @@ void add_type(Node *node) {
       node->ty = ty_void;
     } else if (node->then->ty->kind == TY_STRUCT || node->then->ty->kind == TY_UNION) {
       node->ty = node->then->ty;
+    } else if (decayed(node->then->ty)->base || decayed(node->els->ty)->base) {
+      node->ty = conditional_pointer_type(node->then, node->els);
+      node->then = new_cast(node->then, node->ty);
+      node->els = new_cast(node->els, node->ty);
     } else {
       usual_arith_conv(&node->then, &node->els);
       node->ty = node->then->ty;
@@ -364,21 +393,11 @@ void add_type(Node *node) {
     node->ty = node->rhs->ty;
     return;
   case ND_MEMBER:
-    if (node->lhs->ty->is_volatile && !node->member->ty->is_volatile) {
-      node->ty = copy_type(node->member->ty);
-      node->ty->is_volatile = true;
-    } else {
-      node->ty = node->member->ty;
-    }
+    node->ty = qualify(node->member->ty, node->lhs->ty->is_const, node->lhs->ty->is_volatile);
     return;
-  case ND_ADDR: {
-    Type *ty = node->lhs->ty;
-    if (ty->kind == TY_ARRAY)
-      node->ty = pointer_to(ty->base);
-    else
-      node->ty = pointer_to(ty);
+  case ND_ADDR:
+    node->ty = pointer_to(node->lhs->ty);
     return;
-  }
   case ND_DEREF:
     if (!node->lhs->ty->base)
       error_tok(node->tok, "invalid pointer dereference");
