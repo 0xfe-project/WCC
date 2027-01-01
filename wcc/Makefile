@@ -29,17 +29,20 @@ test: wcc
 	cd $(CURDIR) && ./test/driver-cache.sh
 
 clean:
-	rm -f $(OBJS) wcc wcc-aot libaot_rt.a
+	rm -f $(OBJS) wcc wcc-aot libaot_rt.a libnjvm_gpu_rt.a
 
 .PHONY: test clean
 
 .PHONY: native check-native
 native: wcc
 	$(MAKE) -C ../aot_rt
-	cargo build --release --manifest-path ../Cargo.toml -p wcc-aot --target-dir ../target
+	cargo build --release --manifest-path ../Cargo.toml -p wcc-aot -p wcc-gpu-rt --target-dir ../target
 	cp ../target/release/wcc-aot wcc-aot
 	cp ../aot_rt/target/libaot_rt.a .
+	cp ../target/release/libnjvm_gpu_rt.a .
 
 check-native: native
 	bash test/native.sh
 	bash test/driver.sh
+	bash test/gpu-builtins.sh
+	bash test/gpu-e2e.sh

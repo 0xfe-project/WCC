@@ -315,6 +315,272 @@ fn name_section_start(artifact: &mut CompiledArtifact, name: &str, section: Sect
     }
 }
 
+fn scan_expr_gpu_internal(expr: &Expr, imp: u32, callees: &mut Vec<u32>) -> bool {
+    match expr {
+        Expr::GpuBuiltin(_) | Expr::GpuSharedAddr(_) => true,
+        Expr::Const { .. }
+        | Expr::LocalGet(_)
+        | Expr::GlobalGet(_)
+        | Expr::MemorySize
+        | Expr::LabelAddr(_)
+        | Expr::ExternGlobalAddr(_)
+        | Expr::FuncAddr(_) => false,
+        Expr::Unary { val, .. }
+        | Expr::Convert { val, .. }
+        | Expr::Bitcast { val, .. }
+        | Expr::Load { ptr: val, .. }
+        | Expr::LocalTee { val, .. }
+        | Expr::MemoryGrow { delta: val }
+        | Expr::SimdUnary { val, .. }
+        | Expr::SimdSplat { val, .. }
+        | Expr::SimdExtractLane { vec: val, .. }
+        | Expr::SimdLoadExt { ptr: val, .. } => scan_expr_gpu_internal(val, imp, callees),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::SimdBinary { lhs, rhs, .. }
+        | Expr::SimdShift {
+            vec: lhs,
+            shift: rhs,
+            ..
+        }
+        | Expr::SimdReplaceLane {
+            vec: lhs, val: rhs, ..
+        }
+        | Expr::SimdShuffle { lhs, rhs, .. }
+        | Expr::SimdLoadLane {
+            ptr: lhs, vec: rhs, ..
+        } => scan_expr_gpu_internal(lhs, imp, callees) | scan_expr_gpu_internal(rhs, imp, callees),
+        Expr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | Expr::SimdTernary { a, b, c, .. } => {
+            scan_expr_gpu_internal(a, imp, callees)
+                | scan_expr_gpu_internal(b, imp, callees)
+                | scan_expr_gpu_internal(c, imp, callees)
+        }
+        Expr::Call { func_idx, args } => {
+            if *func_idx >= imp {
+                callees.push(*func_idx - imp);
+            }
+            let mut hit = false;
+            for a in args {
+                hit |= scan_expr_gpu_internal(a, imp, callees);
+            }
+            hit
+        }
+        // CallC targets extern_funcs, never internal module.functions.
+        Expr::CallC { args, .. } => {
+            let mut hit = false;
+            for a in args {
+                hit |= scan_expr_gpu_internal(a, imp, callees);
+            }
+            hit
+        }
+        Expr::CallIndirect { callee, args, .. } | Expr::CallCIndirect { callee, args, .. } => {
+            let mut hit = scan_expr_gpu_internal(callee, imp, callees);
+            for a in args {
+                hit |= scan_expr_gpu_internal(a, imp, callees);
+            }
+            hit
+        }
+    }
+}
+
+fn scan_ops_gpu_internal(ops: &[Op], imp: u32, callees: &mut Vec<u32>) -> bool {
+    let mut hit = false;
+    for op in ops {
+        match op {
+            Op::GpuBarrier { .. } => hit = true,
+            Op::Label { .. }
+            | Op::Jmp { .. }
+            | Op::StackSave { .. }
+            | Op::Unreachable
+            | Op::DataDrop { .. }
+            | Op::MemorySize
+            | Op::Const { .. }
+            | Op::Nop => {}
+            Op::JmpIf { cond: val, .. }
+            | Op::BrTable { index: val, .. }
+            | Op::GotoIndirect { target: val }
+            | Op::VolatileLoad { ptr: val, .. }
+            | Op::Alloca { size: val, .. }
+            | Op::StackRestore { ptr: val }
+            | Op::Setjmp { buf: val, .. }
+            | Op::Yield { val }
+            | Op::LocalSet { val, .. }
+            | Op::GlobalSet { val, .. }
+            | Op::MemoryGrow { delta: val }
+            | Op::Drop { val } => {
+                hit |= scan_expr_gpu_internal(val, imp, callees);
+            }
+            Op::Store { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
+            | Op::SimdStoreLane { ptr: a, vec: b, .. }
+            | Op::OverflowArith { lhs: a, rhs: b, .. }
+            | Op::Longjmp { buf: a, val: b } => {
+                hit |= scan_expr_gpu_internal(a, imp, callees)
+                    | scan_expr_gpu_internal(b, imp, callees);
+            }
+            Op::MemoryCopy {
+                dest: a,
+                src: b,
+                len: c,
+            }
+            | Op::MemoryFill {
+                dest: a,
+                val: b,
+                len: c,
+            }
+            | Op::MemoryInit {
+                dest: a,
+                src: b,
+                len: c,
+                ..
+            } => {
+                hit |= scan_expr_gpu_internal(a, imp, callees)
+                    | scan_expr_gpu_internal(b, imp, callees)
+                    | scan_expr_gpu_internal(c, imp, callees);
+            }
+            Op::Block { body } | Op::Loop { body } | Op::TryTable { body, .. } => {
+                hit |= scan_ops_gpu_internal(body, imp, callees);
+            }
+            Op::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                hit |= scan_expr_gpu_internal(cond, imp, callees)
+                    | scan_ops_gpu_internal(then_body, imp, callees)
+                    | scan_ops_gpu_internal(else_body, imp, callees);
+            }
+            Op::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => {
+                hit |= scan_expr_gpu_internal(scrutinee, imp, callees);
+                for (_, body) in cases {
+                    hit |= scan_ops_gpu_internal(body, imp, callees);
+                }
+                hit |= scan_ops_gpu_internal(default, imp, callees);
+            }
+            Op::TypeSwitch { scrutinee, cases } => {
+                hit |= scan_expr_gpu_internal(scrutinee, imp, callees);
+                for (_, body) in cases {
+                    hit |= scan_ops_gpu_internal(body, imp, callees);
+                }
+            }
+            Op::Await { channel, fallback } => {
+                hit |= scan_expr_gpu_internal(channel, imp, callees)
+                    | scan_ops_gpu_internal(fallback, imp, callees);
+            }
+            Op::Return { vals } | Op::Throw { args: vals, .. } => {
+                for v in vals {
+                    hit |= scan_expr_gpu_internal(v, imp, callees);
+                }
+            }
+            Op::Call { func_idx, args } | Op::ReturnCall { func_idx, args } => {
+                if *func_idx >= imp {
+                    callees.push(*func_idx - imp);
+                }
+                for a in args {
+                    hit |= scan_expr_gpu_internal(a, imp, callees);
+                }
+            }
+            // ReturnCallC and CallC target extern_funcs, never internal module.functions.
+            Op::ReturnCallC { args, .. } => {
+                for a in args {
+                    hit |= scan_expr_gpu_internal(a, imp, callees);
+                }
+            }
+            Op::CallC { args, sret_dst, .. } => {
+                for a in args {
+                    hit |= scan_expr_gpu_internal(a, imp, callees);
+                }
+                if let Some(s) = sret_dst {
+                    hit |= scan_expr_gpu_internal(s, imp, callees);
+                }
+            }
+            Op::CallIndirect { callee, args, .. }
+            | Op::ReturnCallCIndirect { callee, args, .. } => {
+                hit |= scan_expr_gpu_internal(callee, imp, callees);
+                for a in args {
+                    hit |= scan_expr_gpu_internal(a, imp, callees);
+                }
+            }
+            Op::CallCIndirect {
+                callee,
+                args,
+                sret_dst,
+                ..
+            } => {
+                hit |= scan_expr_gpu_internal(callee, imp, callees);
+                for a in args {
+                    hit |= scan_expr_gpu_internal(a, imp, callees);
+                }
+                if let Some(s) = sret_dst {
+                    hit |= scan_expr_gpu_internal(s, imp, callees);
+                }
+            }
+            Op::Atomic {
+                ptr,
+                val,
+                replacement,
+                ..
+            } => {
+                if let Some(e) = ptr {
+                    hit |= scan_expr_gpu_internal(e, imp, callees);
+                }
+                if let Some(e) = val {
+                    hit |= scan_expr_gpu_internal(e, imp, callees);
+                }
+                if let Some(e) = replacement {
+                    hit |= scan_expr_gpu_internal(e, imp, callees);
+                }
+            }
+        }
+    }
+    hit
+}
+
+fn slice_device_funcs_for_host(m: &mut Module) {
+    if m.gpu_kernels.is_empty() && m.gpu_shared_vars.is_empty() {
+        return;
+    }
+    let imp = m.imported_functions();
+    let mut device_funcs: std::collections::HashSet<u32> =
+        m.gpu_kernels.iter().map(|k| k.func_idx).collect();
+    let mut call_graph: Vec<Vec<u32>> = Vec::with_capacity(m.functions.len());
+    for (idx, f) in m.functions.iter().enumerate() {
+        let mut callees = Vec::new();
+        if scan_ops_gpu_internal(&f.body, imp, &mut callees) {
+            device_funcs.insert(idx as u32);
+        }
+        call_graph.push(callees);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (idx, callees) in call_graph.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            if !device_funcs.contains(&idx_u32) && callees.iter().any(|c| device_funcs.contains(c))
+            {
+                device_funcs.insert(idx_u32);
+                changed = true;
+            }
+        }
+    }
+    m.gpu_kernels.clear();
+    m.gpu_shared_vars.clear();
+    for (idx, f) in m.functions.iter_mut().enumerate() {
+        if device_funcs.contains(&(idx as u32)) {
+            f.body.clear();
+            f.body.push(Op::Unreachable);
+        }
+    }
+}
+
 fn compile(
     input: &[u8],
     emit_obj_only: bool,
@@ -324,6 +590,19 @@ fn compile(
     let decoded = njvm_io::decode_module(input)?;
     let mut m = njvm_ir::computed_goto::lower_module(&decoded).map_err(|e| format!("{e:?}"))?;
     njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
+    let target_kind = m.target_layout.target;
+    let target = target_spec(target_kind)?;
+    let embedded_gpu = if !m.gpu_kernels.is_empty() {
+        let kernels = njvm::gpu_embed::compile_gpu_kernels_for_target(target, &m)
+            .map_err(|e| format!("compile_gpu_kernels_for_target: {e:?}"))?;
+        slice_device_funcs_for_host(&mut m);
+        kernels
+    } else {
+        if !m.gpu_shared_vars.is_empty() {
+            slice_device_funcs_for_host(&mut m);
+        }
+        Vec::new()
+    };
     let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
     let data_relocs = std::mem::take(&mut m.data_relocs);
     let data_symbols = std::mem::take(&mut m.data_symbols);
@@ -331,8 +610,6 @@ fn compile(
     let tls_data = std::mem::take(&mut m.tls_data);
     let tls_bss_size = m.tls_bss_size;
     njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
-    let target_kind = m.target_layout.target;
-    let target = target_spec(target_kind)?;
     let mut sections = Vec::new();
     let named_objects = data_symbols
         .iter()
@@ -655,6 +932,10 @@ fn compile(
         artifact.set_symbol_weak(weak_name);
     }
 
+    if !embedded_gpu.is_empty() {
+        njvm::gpu_embed::attach_gpu_kernels(&mut artifact, &embedded_gpu);
+    }
+
     for sym in &mut artifact.object.symbols {
         if sym.linkage == SymbolLinkage::Local && sym.kind == SymbolKind::Function {
             sym.name = format!(".Lfunc{}", sym.id.0);
@@ -720,9 +1001,78 @@ fn parse_link_args(args: &[OsString]) -> Result<Vec<LinkArg>> {
     Ok(parsed)
 }
 
+fn user_passed_gpu_rt(args: &[LinkArg]) -> bool {
+    args.iter().any(|arg| match arg {
+        LinkArg::Linker(a) => {
+            let s = a.to_string_lossy();
+            s.contains("njvm_gpu_rt")
+        }
+        _ => false,
+    })
+}
+
+fn is_host_target(target: TargetSpec) -> bool {
+    let host_os = if cfg!(target_os = "linux") {
+        TargetOs::Linux
+    } else if cfg!(target_os = "macos") {
+        TargetOs::Darwin
+    } else if cfg!(target_os = "windows") {
+        TargetOs::Windows
+    } else {
+        return false;
+    };
+    let host_arch = if cfg!(target_arch = "x86_64") {
+        TargetArch::X86_64
+    } else if cfg!(target_arch = "aarch64") {
+        TargetArch::AArch64
+    } else {
+        return false;
+    };
+    target.os == host_os && target.arch == host_arch
+}
+
+fn find_gpu_rt_lib(target: TargetSpec, args: &[LinkArg]) -> Option<PathBuf> {
+    if user_passed_gpu_rt(args) {
+        return None;
+    }
+    if let Ok(explicit) = env::var("NJVM_GPU_RT") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if !is_host_target(target) {
+        return None;
+    }
+    let exe = env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let names: &[&str] = if target.os == TargetOs::Windows {
+        &["njvm_gpu_rt.lib", "libnjvm_gpu_rt.a"]
+    } else {
+        &["libnjvm_gpu_rt.a"]
+    };
+    for name in names {
+        let beside = exe_dir.join(name);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    if let Some(parent) = exe_dir.parent() {
+        for sub in ["target/release", "target/debug"] {
+            for name in names {
+                let candidate = parent.join(sub).join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn link_linux_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
-    let argv = linux_x86_64_linker_argv(out, args, find_gcc_crt_dir())?;
+fn link_linux_x86_64_mold(out: &Path, args: &[LinkArg], gpu_rt: Option<&Path>) -> Result<()> {
+    let argv = linux_x86_64_linker_argv(out, args, find_gcc_crt_dir(), gpu_rt)?;
     mold_elf::driver::main(argv, "x86_64", |_target, cmdline| {
         mold_elf_x86_64::link(cmdline)
     });
@@ -734,6 +1084,7 @@ fn linux_x86_64_linker_argv(
     out: &Path,
     args: &[LinkArg],
     gcc_dir: Option<PathBuf>,
+    gpu_rt: Option<&Path>,
 ) -> Result<Vec<OsString>> {
     let shared = args.contains(&LinkArg::Shared);
     let crt_dirs = [
@@ -790,6 +1141,9 @@ fn linux_x86_64_linker_argv(
             LinkArg::Linker(a) => argv.push(a.clone()),
         }
     }
+    if let Some(rt) = gpu_rt {
+        argv.push(rt.as_os_str().to_os_string());
+    }
     for d in crt_dirs {
         if Path::new(d).is_dir() {
             argv.push(format!("-L{d}").into());
@@ -806,13 +1160,26 @@ fn linux_x86_64_linker_argv(
     {
         argv.push("-lgcc".into());
     }
+    if gcc_dir
+        .as_ref()
+        .is_some_and(|d| d.join("libgcc_eh.a").exists())
+    {
+        argv.push("-lgcc_eh".into());
+    } else if gcc_dir
+        .as_ref()
+        .is_some_and(|d| d.join("libgcc_s.so").exists())
+    {
+        argv.push("--as-needed".into());
+        argv.push("-lgcc_s".into());
+        argv.push("--no-as-needed".into());
+    }
     argv.extend(find_gcc(["crtendS.o", "crtend.o"]).map(PathBuf::into_os_string));
     argv.extend(find_crt("crtn.o").map(PathBuf::into_os_string));
     Ok(argv)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn link_macos_arm64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
+fn link_macos_arm64_mold(out: &Path, args: &[LinkArg], gpu_rt: Option<&Path>) -> Result<()> {
     let sdk = env::var("SDKROOT")
         .ok()
         .filter(|s| Path::new(s).is_dir())
@@ -838,6 +1205,7 @@ fn link_macos_arm64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
         "14.0.0".into(),
         "-syslibroot".into(),
         sdk.into(),
+        "-dead_strip_dylibs".into(),
         "-o".into(),
         out.as_os_str().to_os_string(),
     ];
@@ -848,6 +1216,14 @@ fn link_macos_arm64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
             LinkArg::Linker(a) => a.clone(),
         });
     }
+    if let Some(rt) = gpu_rt {
+        argv.push(rt.as_os_str().to_os_string());
+        argv.push("-framework".into());
+        argv.push("Metal".into());
+        argv.push("-framework".into());
+        argv.push("Foundation".into());
+        argv.push("-lobjc".into());
+    }
     argv.push("-lSystem".into());
 
     mold_macho::driver::main(argv, std::iter::once("arm64"), |_arch, parsed| {
@@ -857,12 +1233,13 @@ fn link_macos_arm64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn link_windows_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
+fn link_windows_x86_64_mold(out: &Path, args: &[LinkArg], gpu_rt: Option<&Path>) -> Result<()> {
     let mut argv: Vec<OsString> = vec![
         "wcc-aot".into(),
         format!("/out:{}", out.display()).into(),
         "/subsystem:console".into(),
         "/machine:x64".into(),
+        "/opt:ref".into(),
         "/defaultlib:libcmt".into(),
         "/defaultlib:legacy_stdio_definitions".into(),
     ];
@@ -872,6 +1249,9 @@ fn link_windows_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
             LinkArg::ExportDynamic => return Err("-rdynamic has no Windows equivalent".into()),
             LinkArg::Linker(a) => a.clone(),
         });
+    }
+    if let Some(rt) = gpu_rt {
+        argv.push(rt.as_os_str().to_os_string());
     }
     if let Ok(lib) = env::var("LIB") {
         for dir in lib.split(';').filter(|s| !s.is_empty()) {
@@ -885,20 +1265,21 @@ fn link_windows_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
 fn link(kind: TargetKind, out: &Path, args: &[OsString]) -> Result<()> {
     let target = target_spec(kind)?;
     let parsed = parse_link_args(args)?;
+    let gpu_rt = find_gpu_rt_lib(target, &parsed);
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if target.os == TargetOs::Linux && target.arch == TargetArch::X86_64 {
-        return link_linux_x86_64_mold(out, &parsed);
+        return link_linux_x86_64_mold(out, &parsed, gpu_rt.as_deref());
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if target.os == TargetOs::Darwin && target.arch == TargetArch::AArch64 {
-        return link_macos_arm64_mold(out, &parsed);
+        return link_macos_arm64_mold(out, &parsed, gpu_rt.as_deref());
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     if target.os == TargetOs::Windows && target.arch == TargetArch::X86_64 {
-        return link_windows_x86_64_mold(out, &parsed);
+        return link_windows_x86_64_mold(out, &parsed, gpu_rt.as_deref());
     }
 
     let zig_target = match (target.os, target.arch) {
@@ -911,9 +1292,12 @@ fn link(kind: TargetKind, out: &Path, args: &[OsString]) -> Result<()> {
         _ => return Err("unsupported cross-link target".into()),
     };
     drop(parsed);
-    let status = Command::new("zig")
-        .args(["cc", "-target", zig_target])
-        .args(args)
+    let mut cmd = Command::new("zig");
+    cmd.args(["cc", "-target", zig_target]).args(args);
+    if let Some(rt) = &gpu_rt {
+        cmd.arg(rt);
+    }
+    let status = cmd
         .arg("-o")
         .arg(out)
         .status()
@@ -1107,12 +1491,24 @@ mod tests {
     #[test]
     fn linux_shared_object_links_libraries_before_libc() {
         let args = parse_link_args(&os(&["-shared", "-rdynamic", "a b.o", "-lfoo"])).unwrap();
-        let argv = linux_x86_64_linker_argv(Path::new("out dir/lib.so"), &args, None).unwrap();
+        let argv =
+            linux_x86_64_linker_argv(Path::new("out dir/lib.so"), &args, None, None).unwrap();
         let at = |a: &str| argv.iter().position(|x| x == a);
         assert!(at("-shared").is_some() && at("-pie").is_none() && at("-rdynamic").is_none());
         assert!(at("--export-dynamic").is_some());
         assert!(at("out dir/lib.so").is_some());
         assert!(at("a b.o") < at("-lfoo") && at("-lfoo") < at("-lc"));
+    }
+
+    #[test]
+    fn linux_default_links_gpu_rt_before_libc() {
+        let args = parse_link_args(&os(&["prog.o"])).unwrap();
+        let rt = Path::new("/tmp/libnjvm_gpu_rt.a");
+        let argv = linux_x86_64_linker_argv(Path::new("prog"), &args, None, Some(rt)).unwrap();
+        let at = |a: &str| argv.iter().position(|x| x == a);
+        assert!(at("--gc-sections").is_some());
+        assert!(at("prog.o") < at("/tmp/libnjvm_gpu_rt.a"));
+        assert!(at("/tmp/libnjvm_gpu_rt.a") < at("-lc"));
     }
 
     #[test]

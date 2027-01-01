@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "wcc-aot",
+    "gpu_rt",
 ]
 resolver = "2"
 

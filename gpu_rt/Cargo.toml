@@ -1,0 +1,12 @@
+[package]
+name = "wcc-gpu-rt"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "njvm_gpu_rt"
+crate-type = ["staticlib"]
+
+[dependencies]
+njvm-gpu-rt = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
