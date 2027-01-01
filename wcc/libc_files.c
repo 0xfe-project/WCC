@@ -6458,11 +6458,11 @@ static const char libc_files_text_447[] = "#ifndef _WCC_LINUX_ISO646_H\n#define 
 static const char libc_files_text_448[] = "#ifndef _WCC_LINUX_LIBGEN_H\n#define _WCC_LINUX_LIBGEN_H\n\nchar *dirname(char *path);\nchar *basename(char *path);\n\n#endif\n";
 
 // own/sys/linux/limits.h
-static const char libc_files_text_449[] = "#ifndef _WCC_LINUX_LIMITS_H\n#define _WCC_LINUX_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   SC"
-    "HAR_MAX\n\n#define MB_LEN_MAX 16\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#define UINT_MAX   429"
-    "4967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854775807LL - 1LL)\n#define L"
-    "LONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define PATH_MAX   4096\n#define NAME_MAX   255\n#define PIPE_BUF   4096\n#define LINE_MAX   2048\n"
-    "#define IOV_MAX    1024\n\n#endif\n";
+static const char libc_files_text_449[] = "#ifndef _WCC_LINUX_LIMITS_H\n#define _WCC_LINUX_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#ifdef __CHAR_UNSIGNED__\n#define CHAR_MIN   0\n#def"
+    "ine CHAR_MAX   UCHAR_MAX\n#else\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   SCHAR_MAX\n#endif\n\n#define MB_LEN_MAX 16\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#"
+    "define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#define UINT_MAX   4294967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_"
+    "MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854775807LL - 1LL)\n#define LLONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define"
+    " PATH_MAX   4096\n#define NAME_MAX   255\n#define PIPE_BUF   4096\n#define LINE_MAX   2048\n#define IOV_MAX    1024\n\n#endif\n";
 
 // own/sys/linux/locale.h
 static const char libc_files_text_450[] = "#ifndef _WCC_LINUX_LOCALE_H\n#define _WCC_LINUX_LOCALE_H\n\n#include <stddef.h>\n\n#define LC_CTYPE    0\n#define LC_NUMERIC  1\n#define LC_TIME     2\n#define LC_COLLATE  3\n#define LC_MONETARY 4\n#define LC_M"

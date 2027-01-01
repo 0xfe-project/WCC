@@ -499,6 +499,7 @@ struct Type {
   int size;           // sizeof() value
   int align;
   bool is_unsigned;
+  bool is_plain_char;
   bool is_atomic;
   bool is_volatile;
   bool is_const;
@@ -561,6 +562,7 @@ extern Type *ty_void;
 extern Type *ty_bool;
 
 extern Type *ty_char;
+extern Type *ty_schar;
 extern Type *ty_short;
 extern Type *ty_int;
 extern Type *ty_long;
@@ -686,6 +688,7 @@ typedef struct {
   int ldouble_size;
   int ldouble_align;
   LongDoubleFormat ldouble_format;
+  bool is_char_unsigned;
   bool link_embedded_libc;
   const char *sys_include_subdir;
   const char *user_label_prefix;

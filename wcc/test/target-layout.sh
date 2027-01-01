@@ -12,6 +12,7 @@ ok()  { echo "[PASS] $1"; pass=$((pass + 1)); }
 bad() { echo "[FAIL] $1"; fail=$((fail + 1)); }
 
 cat > "$work/layout.c" <<'EOF'
+#include <limits.h>
 #include <stddef.h>
 
 struct S1 { char a; long b; char c; };
@@ -28,6 +29,23 @@ _Static_assert(sizeof(int) == 4 && _Alignof(int) == 4, "int");
 _Static_assert(sizeof(long long) == 8 && _Alignof(long long) == 8, "long long");
 _Static_assert(sizeof(float) == 4 && _Alignof(float) == 4, "float");
 _Static_assert(sizeof(double) == 8 && _Alignof(double) == 8, "double");
+
+_Static_assert(CHAR_MIN == (char)-128 - ((char)-1 > 0) * 128 && CHAR_MAX == CHAR_MIN + 255, "limits");
+_Static_assert(((char)-1 > 0) == ('\377' > 0) && (signed char)-1 < 0, "char signedness");
+_Static_assert(_Generic((char)0, signed char: 1, unsigned char: 2, char: 3) == 3, "char is its own type");
+_Static_assert(_Generic((signed char)0, char: 1, unsigned char: 2, signed char: 3) == 3, "signed char");
+_Static_assert(_Generic("", unsigned char *: 1, signed char *: 2, char *: 3) == 3, "string");
+#if ('\377' > 0) != (CHAR_MIN == 0)
+#error "the preprocessor disagrees about char"
+#endif
+#if defined(EXPECT_LINUX_ARM64) != defined(__CHAR_UNSIGNED__)
+#error "__CHAR_UNSIGNED__"
+#endif
+#ifdef EXPECT_LINUX_ARM64
+_Static_assert((char)-1 == 255, "char is unsigned");
+#else
+_Static_assert((char)-1 == -1 && '\377' == -1, "char is signed");
+#endif
 
 #if defined(EXPECT_ILP32)
 #ifndef __ILP32__

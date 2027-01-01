@@ -33,6 +33,7 @@ static const TargetConfig cfg_linux_x86_64 = {
 
 static const TargetConfig cfg_linux_arm64 = {
   .kind = TGT_LINUX_ARM64,
+  .is_char_unsigned = true,
   .ir_target_name = "LinuxArm64",
   .ptr_size = 8,
   .ptr_align = 8,

@@ -3,7 +3,8 @@
 Type *ty_void = &(Type){TY_VOID, 1, 1};
 Type *ty_bool = &(Type){TY_BOOL, 1, 1};
 
-Type *ty_char = &(Type){TY_CHAR, 1, 1};
+Type *ty_char = &(Type){TY_CHAR, 1, 1, .is_plain_char = true};
+Type *ty_schar = &(Type){TY_CHAR, 1, 1};
 Type *ty_short = &(Type){TY_SHORT, 2, 2};
 Type *ty_int = &(Type){TY_INT, 4, 4};
 Type *ty_long = &(Type){TY_LONG, 4, 4};
@@ -23,6 +24,7 @@ Type *ty_double = &(Type){TY_DOUBLE, 8, 8};
 Type *ty_ldouble = &(Type){TY_LDOUBLE, 8, 8};
 
 void init_types(void) {
+  ty_char->is_unsigned = target.is_char_unsigned;
   ty_long->size = target.long_size;
   ty_long->align = target.long_align;
   ty_ulong->size = target.long_size;
@@ -254,6 +256,7 @@ bool is_compatible(Type *t1, Type *t2) {
 
   switch (t1->kind) {
   case TY_CHAR:
+    return t1->is_plain_char == t2->is_plain_char && t1->is_unsigned == t2->is_unsigned;
   case TY_SHORT:
   case TY_INT:
   case TY_LONG:
