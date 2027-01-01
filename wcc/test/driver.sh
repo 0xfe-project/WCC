@@ -126,6 +126,10 @@ check "the program from standard input runs" exits 42 ./piped
 check "-E" sh -c '"$0" -E -Iinc deps.c | grep -q "40 + 2"' "$wcc"
 check "-DNAME and -UNAME" sh -c '"$0" -E -DFORTY=1 -UFORTY forced.c | grep -q FORTY' "$wcc"
 
+check "-arch names the processor of a macOS object" "$wcc" -arch x86_64 -c add.c -o arch.o
+check "the object is for that processor" sh -c 'test "$(od -An -tx1 -N8 arch.o | tr -d " \n")" = cffaedfe07000001'
+refuses "an unknown -arch is refused" "sparc" "$wcc" -arch sparc -c add.c -o refused.o
+
 check "--version" sh -c '"$0" --version | grep -q "^wcc [0-9]"' "$wcc"
 check "-v alone" "$wcc" -v
 for flag in -S -m32 -fsanitize=address -fshort-enums -Wa,--x -Wp,-MD,x --no-such-flag; do

@@ -417,6 +417,11 @@ static void parse_args(int argc, char **argv) {
     if (parse_dependency_flag(argc, argv, &i) || parse_linker_flag(argc, argv, &i))
       continue;
 
+    if (!strcmp(argv[i], "-arch")) {
+      opt_target = format("darwin-%s", flag_value(argc, argv, &i, "-arch"));
+      continue;
+    }
+
     if (!strcmp(argv[i], "-pedantic") || !strcmp(argv[i], "-pedantic-errors") ||
         !strcmp(argv[i], "-ansi") || !strcmp(argv[i], "-P"))
       continue;

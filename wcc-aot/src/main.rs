@@ -300,7 +300,7 @@ fn compile(
     let weak_exports = std::mem::take(&mut m.weak_exports);
     let tls_data = std::mem::take(&mut m.tls_data);
     let tls_bss_size = m.tls_bss_size;
-    njvm_ir::verify_module(&m).map_err(|e| format!("{e:?}"))?;
+    njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
     let target_kind = m.target_layout.target;
     let target = target_spec(target_kind)?;
     let mut sections = Vec::new();
