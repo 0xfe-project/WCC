@@ -1564,6 +1564,7 @@ static E *guarded(const char *ty, E *cond, E *then_val, E *else_val) {
 #define I128_SCRATCH_SLOTS 32
 static int i128_scratch_base;
 static int i128_scratch_cursor;
+static uint32_t i128_held_slots;
 
 static bool node_uses_i128(Node *n) {
   if (!n)
@@ -1593,10 +1594,18 @@ static bool fn_uses_i128(Obj *fn) {
   return node_uses_i128(fn->body);
 }
 
-static E *i128_alloc_slot(void) {
+static int i128_take_slot(void) {
+  if (i128_held_slots == UINT32_MAX)
+    unsupported(cur_tok, "a call with this many 128-bit arguments");
+  while (i128_held_slots >> i128_scratch_cursor & 1)
+    i128_scratch_cursor = (i128_scratch_cursor + 1) % I128_SCRATCH_SLOTS;
   int slot = i128_scratch_cursor;
   i128_scratch_cursor = (i128_scratch_cursor + 1) % I128_SCRATCH_SLOTS;
-  return frame_addr(i128_scratch_base + slot * 16);
+  return slot;
+}
+
+static E *i128_alloc_slot(void) {
+  return frame_addr(i128_scratch_base + i128_take_slot() * 16);
 }
 
 static E *i128_store_pair(E *lo, E *hi) {
@@ -1617,6 +1626,23 @@ static void i128_load_pair(E *ptr_expr, int *lo_out, int *hi_out) {
   e_free(p);
   *lo_out = lo;
   *hi_out = hi;
+}
+
+static E *gen_argument(Node *arg, Node *callee) {
+  E *val = gen_expr(arg);
+  if (!is_int128(arg->ty))
+    return val;
+  bool scratch_is_reused = node_uses_i128(callee);
+  for (Node *later = arg->next; later && !scratch_is_reused; later = later->next)
+    scratch_is_reused = node_uses_i128(later);
+  if (!scratch_is_reused)
+    return val;
+  int lo, hi;
+  i128_load_pair(val, &lo, &hi);
+  int slot = i128_scratch_cursor = i128_take_slot();
+  E *held = i128_store_pair(e_local((uint32_t)lo, "U64"), e_local((uint32_t)hi, "U64"));
+  i128_held_slots |= 1u << slot;
+  return held;
 }
 
 static E *i128_is_nonzero(E *ptr_expr) {
@@ -2406,6 +2432,8 @@ static E *gen_alloca(Node *node) {
   return as_type(e_local((uint32_t)t, sty), PTR_TY);
 }
 
+static E *gen_call_holding_arguments(Node *node);
+
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
@@ -2431,7 +2459,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
   for (Node *arg = node->args; arg; arg = arg->next) {
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
@@ -2520,7 +2548,7 @@ static E *gen_call_c_indirect(Node *node) {
   for (Node *arg = node->args; arg; arg = arg->next) {
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
@@ -2599,6 +2627,13 @@ static bool fn_needs_c_abi_sig(Type *fnty) {
 }
 
 static E *gen_call(Node *node) {
+  uint32_t held_by_callers = i128_held_slots;
+  E *result = gen_call_holding_arguments(node);
+  i128_held_slots = held_by_callers;
+  return result;
+}
+
+static E *gen_call_holding_arguments(Node *node) {
   Node *callee = node->lhs;
   // A call to alloca is a stack-pointer move, not a call: the name has no body,
   // no import and no definition anywhere in the program.
@@ -2658,7 +2693,7 @@ static E *gen_call(Node *node) {
     // value of the expression is already that address.
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       // The argument was converted to the type of the declaration in scope; the
       // parameter this call really lands on may be another one (call_type_of).
@@ -3823,6 +3858,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   frame_size = fn->stack_size;
   i128_scratch_base = frame_size >= I128_SCRATCH_SLOTS * 16 ? frame_size - I128_SCRATCH_SLOTS * 16 : 0;
   i128_scratch_cursor = 0;
+  i128_held_slots = 0;
   // A frame is worth taking only when something lives on the stack: a variable
   // that could not be promoted to a wasm local, or alloca, which moves the stack
   // pointer itself. Otherwise every local made it into a wasm local, and the
