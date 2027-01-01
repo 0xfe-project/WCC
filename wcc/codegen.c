@@ -2546,9 +2546,11 @@ static void emit_scope_exits(void) {
     ScopedLabel *label = scoped_labels;
     while (label && label->id != leaving->target)
       label = label->next;
+    if (!label)
+      error("internal error: a jump leaves a variable-length array for an unplaced label");
     OP(nj_op_label(out, leaving->entry));
     release_vlas(leaving->from,
-                 innermost_common_scope(leaving->from, label ? label->scope : NULL));
+                 innermost_common_scope(leaving->from, label->scope));
     OP(nj_op_jmp(out, leaving->target));
   }
 }
