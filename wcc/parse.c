@@ -3521,8 +3521,9 @@ static bool decl_prefix(Token **rest, Token *tok, VarAttr *attr) {
 }
 
 // struct-union-decl = attribute? ident? ("{" struct-members)?
-static Type *struct_union_decl(Token **rest, Token *tok) {
+static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind) {
   Type *ty = struct_type();
+  ty->kind = kind;
   tok = attribute_list(tok, ty, NULL);
 
   Token *tag = NULL;
@@ -3534,7 +3535,7 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
   if (tag && !equal(tok, "{")) {
     *rest = tok;
 
-    Type *ty2 = find_tag(tag);
+    Type *ty2 = equal(tok, ";") ? hashmap_get2(&scope->tags, tag->loc, tag->len) : find_tag(tag);
     if (ty2)
       return ty2;
 
@@ -3545,26 +3546,27 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
 
   tok = skip(tok, "{");
 
+  Type *declared = tag ? hashmap_get2(&scope->tags, tag->loc, tag->len) : NULL;
+  if (tag && !declared) {
+    declared = struct_type();
+    declared->kind = kind;
+    declared->size = -1;
+    push_tag_scope(tag, declared);
+  }
+
   struct_members(&tok, tok, ty);
   *rest = attribute_list(tok, ty, NULL);
 
-  if (tag) {
-    Type *ty2 = hashmap_get2(&scope->tags, tag->loc, tag->len);
-    if (ty2) {
-      *ty2 = *ty;
-      return ty2;
-    }
-
-    push_tag_scope(tag, ty);
-  }
-
-  return ty;
+  if (!declared)
+    return ty;
+  ty->incomplete_copies = declared->incomplete_copies;
+  *declared = *ty;
+  return declared;
 }
 
 // struct-decl = struct-union-decl
 static Type *struct_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok);
-  ty->kind = TY_STRUCT;
+  Type *ty = struct_union_decl(rest, tok, TY_STRUCT);
 
   if (ty->size < 0)
     return ty;
@@ -3600,13 +3602,13 @@ static Type *struct_decl(Token **rest, Token *tok) {
   }
 
   ty->size = align_to(bits, ty->align * 8) / 8;
+  complete_copies(ty);
   return ty;
 }
 
 // union-decl = struct-union-decl
 static Type *union_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok);
-  ty->kind = TY_UNION;
+  Type *ty = struct_union_decl(rest, tok, TY_UNION);
 
   if (ty->size < 0)
     return ty;
@@ -3621,6 +3623,7 @@ static Type *union_decl(Token **rest, Token *tok) {
       ty->size = mem->ty->size;
   }
   ty->size = align_to(ty->size, ty->align);
+  complete_copies(ty);
   return ty;
 }
 

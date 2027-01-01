@@ -119,7 +119,36 @@ Type *copy_type(Type *ty) {
   Type *ret = zeroed(sizeof(Type));
   *ret = *ty;
   ret->origin = ty;
+  ret->incomplete_copies = NULL;
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && ty->size < 0) {
+    ret->next_copy = ty->incomplete_copies;
+    ty->incomplete_copies = ret;
+  }
   return ret;
+}
+
+void complete_copies(Type *ty) {
+  for (Type *copy = ty->incomplete_copies; copy; copy = copy->next_copy) {
+    copy->kind = ty->kind;
+    copy->size = ty->size;
+    copy->align = ty->align;
+    copy->members = ty->members;
+    copy->is_flexible = ty->is_flexible;
+    copy->is_packed = ty->is_packed;
+    complete_copies(copy);
+  }
+  ty->incomplete_copies = NULL;
+}
+
+Type *qualify(Type *ty, bool is_const, bool is_volatile) {
+  if ((ty->is_const || !is_const) && (ty->is_volatile || !is_volatile))
+    return ty;
+  Type *qualified = copy_type(ty);
+  qualified->is_const |= is_const;
+  qualified->is_volatile |= is_volatile;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    qualified->base = qualify(ty->base, is_const, is_volatile);
+  return qualified;
 }
 
 Type *pointer_to(Type *base) {
