@@ -14,6 +14,8 @@ statements() { tr -d '[:space:]' | tr ';' '\n'; }
 mkdir "$work/host_cwd"
 cp -Rp test "$work/host_cwd"
 sed 's/^\(# [0-9]* "[^"]*"\) .*/\1/' test/line.c >"$work/host_cwd/test/line.c"
+sed -e 's/< include4\.h$/<include4.h/' -e 's/^#include M13 >$/#include M13>/' test/macro.c >"$work/host_cwd/test/macro.c"
+touch -r test/macro.c "$work/host_cwd/test/macro.c"
 host_preprocess() {
   (cd "$work/host_cwd" && "${CC:-cc}" -E -P -w -std=gnu11 -nostdinc "${vendor_include_flags[@]}" "$1" 2>/dev/null)
 }
