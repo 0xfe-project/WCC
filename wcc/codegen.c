@@ -1464,9 +1464,36 @@ static const char *binary_op_name(NodeKind kind) {
   }
 }
 
+static bool is_32bit_integer(const char *ty) {
+  return !strcmp(ty, "I32") || !strcmp(ty, "U32");
+}
+
+static bool is_64bit_integer(const char *ty) {
+  return !strcmp(ty, "I64") || !strcmp(ty, "U64");
+}
+
+static E *convert_integer_const(E *e, const char *want) {
+  bool from_32 = e->kind == E_CONST_I32 && is_32bit_integer(e->ty);
+  bool from_64 = e->kind == E_CONST_I64 && is_64bit_integer(e->ty);
+  if (from_32 && is_64bit_integer(want)) {
+    e->kind = E_CONST_I64;
+    e->val = !strcmp(e->ty, "U32") ? (int64_t)(uint32_t)e->val : (int32_t)e->val;
+  } else if (from_64 && is_32bit_integer(want)) {
+    e->kind = E_CONST_I32;
+    e->val = (int32_t)e->val;
+  } else if (!(from_32 && is_32bit_integer(want)) && !(from_64 && is_64bit_integer(want))) {
+    return NULL;
+  }
+  e->ty = want;
+  return e;
+}
+
 static E *as_type(E *e, const char *want) {
   if (!strcmp(e->ty, want))
     return e;
+  E *folded = convert_integer_const(e, want);
+  if (folded)
+    return folded;
   return e_convert(e->ty, want, e);
 }
 
@@ -1495,11 +1522,34 @@ static E *zero_of(const char *ty) {
 // The C truth value of a scalar, as an i32: is it non-zero. A comparison yields an
 // i32 whatever type it reads, and a NaN compares unequal to zero, which is the
 // answer C wants.
+static const char *opposite_comparison(E *v) {
+  if (v->kind != E_BINARY)
+    return NULL;
+  if (!strcmp(v->op, "Eq"))
+    return "Ne";
+  if (!strcmp(v->op, "Ne"))
+    return "Eq";
+  if (!strcmp(v->op_ty, "F32") || !strcmp(v->op_ty, "F64"))
+    return NULL;
+  return !strcmp(v->op, "Lt")   ? "Ge"
+         : !strcmp(v->op, "Le") ? "Gt"
+         : !strcmp(v->op, "Gt") ? "Le"
+         : !strcmp(v->op, "Ge") ? "Lt"
+                                : NULL;
+}
+
 static E *truthy(E *v) {
+  if (opposite_comparison(v))
+    return v;
   return e_binary("Ne", v->ty, v, zero_of(v->ty));
 }
 
 static E *falsy(E *v) {
+  const char *opposite = opposite_comparison(v);
+  if (opposite) {
+    v->op = opposite;
+    return v;
+  }
   return e_binary("Eq", v->ty, v, zero_of(v->ty));
 }
 
