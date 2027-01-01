@@ -233,6 +233,7 @@ struct Obj {
 
   bool is_inline;
   bool is_noinline;
+  bool is_noreturn;
   bool is_externally_defined;
   bool has_internal_linkage;
   Obj *params;
@@ -512,6 +513,7 @@ struct Type {
   Type *return_ty;
   Type *params;
   bool is_variadic;
+  bool is_noreturn;
   Type *next;
 };
 
