@@ -25,7 +25,7 @@ def for_this_architecture(header):
 text = {name: for_this_architecture((HEADERS / name).read_text()) for name in names}
 public = [name for name in names if not name.startswith("bits/")]
 includes = (
-    "#define _REENTRANT 1\n#include <stddef.h>\n"
+    "#define _REENTRANT 1\n#define __APPLE_USE_RFC_3542 1\n#include <stddef.h>\n"
     + "".join(f"#include <{name}>\n" for name in public)
     + "#ifndef __wcc__\n#include <sys/random.h>\nextern char **environ;\nint ___mb_cur_max(void);\n#endif\n"
 )
@@ -63,7 +63,7 @@ for name in names:
         aggregates.append((kind, members, bit_fields))
     if not TOKENS_NOT_VALUES.search(name):
         for macro in re.findall(r"^#define[ \t]+(\w+)[ \t]+(?!\1\$)\S", body, re.M):
-            skipped = macro in spelled_members | TAKES_ANY_MACRO_VALUE | STREAMS | {"errno", "math_errhandling", "LC_ALL_MASK"}
+            skipped = macro in spelled_members | TAKES_ANY_MACRO_VALUE | STREAMS | {"errno", "h_addr", "math_errhandling", "LC_ALL_MASK"}
             if not skipped and not SPELLED_BY_THIS_COMPILER.search(macro) and not INITIALIZER.search(macro):
                 values.append(macro)
     for enumerators in re.findall(r"\benum(?: \w+)? \{(.*?)\}", code, re.S):
