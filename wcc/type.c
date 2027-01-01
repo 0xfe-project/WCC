@@ -294,6 +294,20 @@ static Type *conditional_pointer_type(Node *then, Node *els) {
                             t1->base->is_volatile || t2->base->is_volatile));
 }
 
+static bool is_aggregate(Type *ty) {
+  return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+void require_assignable(Type *to, Node *from) {
+  if ((is_aggregate(to) || is_aggregate(from->ty)) && !is_compatible(to, from->ty))
+    error_tok(from->tok, "incompatible types");
+}
+
+static void require_operand(Node *node, Node *operand, bool (*accepts)(Type *)) {
+  if (!accepts(operand->ty))
+    error_tok(node->tok, "invalid operands");
+}
+
 static Type *atomic_value_type(Node *object) {
   if (object->ty->kind != TY_PTR)
     error_tok(object->tok, "pointer expected");
@@ -337,25 +351,37 @@ void add_type(Node *node) {
   case ND_NUM:
     node->ty = ty_int;
     return;
-  case ND_ADD:
-  case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+    require_operand(node, node->lhs, is_numeric);
+    require_operand(node, node->rhs, is_numeric);
+    usual_arith_conv(&node->lhs, &node->rhs);
+    node->ty = node->lhs->ty;
+    return;
   case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
+    require_operand(node, node->lhs, is_integer);
+    require_operand(node, node->rhs, is_integer);
+    usual_arith_conv(&node->lhs, &node->rhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_ADD:
+  case ND_SUB:
     usual_arith_conv(&node->lhs, &node->rhs);
     node->ty = node->lhs->ty;
     return;
   case ND_NEG:
+    require_operand(node, node->lhs, is_numeric);
     node->lhs = promote_integer(node->lhs);
     node->ty = node->lhs->ty;
     return;
   case ND_ASSIGN:
     if (node->lhs->ty->kind == TY_ARRAY)
       error_tok(node->lhs->tok, "not an lvalue");
-    if (node->lhs->ty->kind != TY_STRUCT)
+    require_assignable(node->lhs->ty, node->rhs);
+    if (!is_aggregate(node->lhs->ty))
       node->rhs = new_cast(node->rhs, node->lhs->ty);
     node->ty = node->lhs->ty;
     return;
@@ -374,9 +400,15 @@ void add_type(Node *node) {
   case ND_LOGAND:
     node->ty = ty_int;
     return;
-  case ND_BITNOT:
   case ND_SHL:
   case ND_SHR:
+    require_operand(node, node->lhs, is_integer);
+    require_operand(node, node->rhs, is_integer);
+    node->lhs = promote_integer(node->lhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_BITNOT:
+    require_operand(node, node->lhs, is_integer);
     node->lhs = promote_integer(node->lhs);
     node->ty = node->lhs->ty;
     return;

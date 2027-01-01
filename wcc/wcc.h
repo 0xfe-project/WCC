@@ -564,6 +564,7 @@ bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
+void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
 void complete_copies(Type *ty);
 Type *qualify(Type *ty, bool is_const, bool is_volatile);

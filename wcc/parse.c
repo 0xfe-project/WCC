@@ -821,7 +821,21 @@ static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
     return vla_of(ty, expr);
-  return array_of(ty, eval(expr));
+
+  int64_t len = eval(expr);
+  if (len < 0 || len > INT32_MAX || (ty->size > 0 && len > INT32_MAX / ty->size))
+    error_tok(expr->tok, "array size is negative or too large");
+  return array_of(ty, len);
+}
+
+static void reject_static_vla(Type *ty) {
+  if (ty->kind == TY_VLA)
+    error_tok(ty->name_pos, "a variable length array needs automatic storage");
+}
+
+static void reject_redeclaration(Token *name) {
+  if (hashmap_get2(&scope->vars, name->loc, name->len))
+    error_tok(name, "redeclaration in the same scope");
 }
 
 // type-suffix = "(" func-params
@@ -1076,8 +1090,10 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared
       error_tok(tok, "variable declared void");
     if (!ty->name)
       error_tok(ty->name_pos, "variable name omitted");
+    reject_redeclaration(ty->name);
 
     if (attr.is_static) {
+      reject_static_vla(ty);
       Obj *var = new_anon_gvar(ty);
       var->is_tls = attr.is_tls;
       if (attr.is_used)
@@ -1571,7 +1587,7 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
 
     Node *expr = assign(rest, tok);
     add_type(expr);
-    if (expr->ty->kind == TY_STRUCT) {
+    if (is_compatible(expr->ty, init->ty)) {
       initialize_whole(init);
       init->expr = expr;
       return;
@@ -1585,7 +1601,7 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
     if (!equal(tok, "{")) {
       Node *expr = assign(rest, tok);
       add_type(expr);
-      if (expr->ty->kind == TY_UNION) {
+      if (is_compatible(expr->ty, init->ty)) {
         initialize_whole(init);
         init->expr = expr;
         return;
@@ -1622,6 +1638,8 @@ static Type *copy_struct_type(Type *ty) {
 }
 
 static Initializer *initializer(Token **rest, Token *tok, Type *ty, Type **new_ty) {
+  if (ty->kind != TY_ARRAY && ty->size < 0)
+    error_tok(tok, "initializer for an incomplete type");
   Initializer *init = new_initializer(ty, true);
   initializer2(rest, tok, init);
 
@@ -2120,6 +2138,17 @@ static Node *tail_return(Token **rest, Token *tok) {
   return node;
 }
 
+static bool starts_after(int64_t begin, int64_t end, bool is_unsigned) {
+  return is_unsigned ? (uint64_t)begin > (uint64_t)end : begin > end;
+}
+
+static void reject_duplicate_case(Node *node, Node *others, bool is_unsigned) {
+  for (Node *other = others; other; other = other->case_next)
+    if (!starts_after(node->begin, other->end, is_unsigned) &&
+        !starts_after(other->begin, node->end, is_unsigned))
+      error_tok(node->tok, "duplicate case value");
+}
+
 // stmt = "return" expr? ";"
 //      | "if" "(" expr ")" stmt ("else" stmt)?
 //      | "switch" "(" expr ")" stmt
@@ -2146,6 +2175,8 @@ static Node *stmt(Token **rest, Token *tok) {
 
     add_type(exp);
     Type *ty = current_fn->ty->return_ty;
+    if (ty->kind != TY_VOID)
+      require_assignable(ty, exp);
     if (ty->kind != TY_STRUCT && ty->kind != TY_UNION)
       exp = new_cast(exp, current_fn->ty->return_ty);
 
@@ -2210,6 +2241,7 @@ static Node *stmt(Token **rest, Token *tok) {
     node->lhs = stmt(rest, tok);
     node->begin = begin;
     node->end = end;
+    reject_duplicate_case(node, current_switch->case_next, controlling->is_unsigned);
     node->case_next = current_switch->case_next;
     current_switch->case_next = node;
     return node;
@@ -2223,6 +2255,8 @@ static Node *stmt(Token **rest, Token *tok) {
     tok = skip(tok->next, ":");
     node->label = new_unique_name();
     node->lhs = stmt(rest, tok);
+    if (current_switch->default_case)
+      error_tok(node->tok, "multiple default labels in one switch");
     current_switch->default_case = node;
     return node;
   }
@@ -3078,6 +3112,11 @@ static Node *shift(Token **rest, Token *tok) {
   }
 }
 
+static void require_complete_pointee(Type *ty, Token *tok) {
+  if (ty->base && ty->base->size < 0)
+    error_tok(tok, "arithmetic on a pointer to an incomplete type");
+}
+
 // In C, `+` operator is overloaded to perform the pointer arithmetic.
 // If p is a pointer, p+n adds not n but sizeof(*p)*n to the value of p,
 // so that p+n points to the location n elements (not bytes) ahead of p.
@@ -3099,6 +3138,9 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
     rhs = tmp;
   }
 
+  if (!lhs->ty->base || !is_integer(rhs->ty))
+    error_tok(tok, "invalid operands");
+  require_complete_pointee(lhs->ty, tok);
   rhs = widen_ptr_index(rhs);
 
   if (lhs->ty->base->kind == TY_VLA) {
@@ -3122,6 +3164,8 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
 
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_SUB, lhs, rhs, tok);
+
+  require_complete_pointee(lhs->ty, tok);
 
   if (lhs->ty->base && lhs->ty->base->kind == TY_VLA && is_integer(rhs->ty)) {
     rhs = widen_ptr_index(rhs);
@@ -3276,6 +3320,29 @@ static Node *unary(Token **rest, Token *tok) {
   return postfix(rest, tok);
 }
 
+static int bit_field_width(Token **rest, Token *tok, Member *mem) {
+  Token *start = tok;
+  int64_t width = const_expr(rest, tok);
+  if (!is_integer(mem->ty))
+    error_tok(start, "a bit-field needs an integer type");
+  int limit = mem->ty->kind == TY_BOOL ? 1 : mem->ty->size * 8;
+  if (width < 0 || width > limit || (width == 0 && mem->name))
+    error_tok(start, "invalid bit-field width");
+  return width;
+}
+
+static void check_member_type(Member *mem, Token *tok) {
+  if (mem->name)
+    tok = mem->name;
+  if (mem->ty->kind == TY_VLA)
+    error_tok(tok, "a variable length array cannot be a member");
+  if (mem->ty->kind == TY_FUNC)
+    error_tok(tok, "a function cannot be a member");
+  bool is_flexible_array = !mem->next && mem->ty->kind == TY_ARRAY && mem->ty->array_len < 0;
+  if (mem->ty->kind == TY_VOID || (mem->ty->size < 0 && !is_flexible_array))
+    error_tok(tok, "member has incomplete type");
+}
+
 // struct-members = (declspec declarator (","  declarator)* ";")*
 static void struct_members(Token **rest, Token *tok, Type *ty) {
   Member head = {};
@@ -3314,7 +3381,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
 
       if (consume(&tok, tok, ":")) {
         mem->is_bitfield = true;
-        mem->bit_width = const_expr(&tok, tok);
+        mem->bit_width = bit_field_width(&tok, tok, mem);
       }
 
       VarAttr attr = shared_attr;
@@ -3325,6 +3392,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       cur = cur->next = mem;
     }
   }
+
+  for (Member *mem = head.next; mem; mem = mem->next)
+    check_member_type(mem, tok);
 
   // If the last element is an array of incomplete type, it's
   // called a "flexible array member". It should behave as if
@@ -3755,6 +3825,8 @@ static Node *struct_ref(Node *node, Token *tok) {
     error_tok(node->tok, "not a struct nor a union");
 
   Type *ty = node->ty;
+  if (ty->size < 0)
+    error_tok(tok, "member of an incomplete type");
 
   for (;;) {
     Member *mem = get_struct_member(ty, tok);
@@ -3944,6 +4016,7 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
       error_tok(tok, "too many arguments");
 
     if (param_ty) {
+      require_assignable(param_ty, arg);
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
       param_ty = param_ty->next;
@@ -5296,9 +5369,25 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
   if (!ty->name)
     error_tok(ty->name_pos, "variable name omitted");
 
+  reject_static_vla(ty);
+
   char *name = get_ident(ty->name);
   Obj *previous = find_global(name);
+  if (previous && previous->is_alloca_builtin)
+    previous = NULL;
+  if (previous && previous->is_function)
+    error_tok(ty->name, "redeclared as a different kind of symbol");
+  if (previous && previous->init_data && equal(tok, "="))
+    error_tok(ty->name, "redefinition of %s", name);
+  if (previous && previous->ty->kind == TY_ARRAY && ty->kind == TY_ARRAY) {
+    if (ty->array_len < 0)
+      ty = previous->ty;
+    else if (previous->ty->array_len < 0)
+      previous->ty = ty;
+  }
+
   Obj *var = new_gvar(name, ty);
+  var->tok = ty->name_pos;
   if (attr->asm_label)
     var->name = attr->asm_label;
   else if (previous)
@@ -5392,6 +5481,10 @@ static void scan_globals(void) {
     // and codegen resolves a reference that is not a definition by name -- which
     // is how "int y = 7; int y;" reads 7 instead of reading from address zero.
     if (!var2) {
+      if (var->ty->kind == TY_ARRAY && var->ty->array_len < 0)
+        var->ty = array_of(var->ty->base, 1);
+      if (var->ty->size < 0)
+        error_tok(var->tok, "variable has incomplete type");
       cur = cur->next = var;
     } else {
       var->is_definition = false;
