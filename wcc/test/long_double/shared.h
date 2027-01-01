@@ -44,6 +44,7 @@ typedef Real (*Binary)(Real, Real);
   extern _Thread_local Real PASTE(SIDE, _thread); \
   Real PASTE(SIDE, _many)(int a, Real b, double c, Real d, long e, Real f, float g, Real h, Real i, Real j, Real k, \
                           Real l, Real m, Real n, Real o, char p); \
+  Real PASTE(SIDE, _after_ints)(int a, int b, int c, int d, int e, int f, int g, int h, int i, Real x, int j); \
   Real PASTE(SIDE, _apply)(Binary f, Real a, Real b); \
   Real PASTE(SIDE, _subtract)(Real a, Real b); \
   Binary PASTE(SIDE, _operation)(void); \

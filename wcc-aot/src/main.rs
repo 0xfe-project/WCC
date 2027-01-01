@@ -780,19 +780,46 @@ fn link_linux_x86_64_mold(out: &Path, args: &[LinkArg]) -> Result<()> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+const LINUX_X86_64_LIBRARY_DIRS: [&str; 5] = [
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib64",
+    "/lib",
+];
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn find_libatomic(gcc_dir: Option<&Path>) -> Option<PathBuf> {
+    let in_gcc_dir = gcc_dir
+        .into_iter()
+        .flat_map(|dir| ["libatomic.so", "libatomic.a"].map(|name| dir.join(name)));
+    let in_library_dirs = LINUX_X86_64_LIBRARY_DIRS.iter().flat_map(|dir| {
+        ["libatomic.so", "libatomic.so.1", "libatomic.a"].map(|name| Path::new(dir).join(name))
+    });
+    in_gcc_dir.chain(in_library_dirs).find(|p| p.exists())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn explain_missing_libatomic(kind: TargetKind, object: &[u8], args: &[OsString]) {
+    let calls_it = |bytes: &[u8]| bytes.windows(10).any(|w| w == b"\0__atomic_");
+    if matches!(kind, TargetKind::LinuxX86_64)
+        && find_libatomic(find_gcc_crt_dir().as_deref()).is_none()
+        && (calls_it(object) || args.iter().any(|a| fs::read(a).is_ok_and(|b| calls_it(&b))))
+    {
+        eprintln!(
+            "wcc-aot: atomics on 16-byte or odd-sized objects call libatomic, which is not installed"
+        );
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn linux_x86_64_linker_argv(
     out: &Path,
     args: &[LinkArg],
     gcc_dir: Option<PathBuf>,
 ) -> Result<Vec<OsString>> {
     let shared = args.contains(&LinkArg::Shared);
-    let crt_dirs = [
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
-        "/lib64",
-        "/lib",
-    ];
+    let crt_dirs = LINUX_X86_64_LIBRARY_DIRS;
     let find_crt = |name: &str| -> Option<PathBuf> {
         crt_dirs
             .iter()
@@ -847,6 +874,11 @@ fn linux_x86_64_linker_argv(
     }
     if let Some(d) = &gcc_dir {
         argv.push(format!("-L{}", d.display()).into());
+    }
+    if let Some(libatomic) = find_libatomic(gcc_dir.as_deref()) {
+        argv.extend(["--push-state".into(), "--as-needed".into()]);
+        argv.push(libatomic.into_os_string());
+        argv.push("--pop-state".into());
     }
     argv.push("-lc".into());
     argv.push("-lm".into());
@@ -1037,14 +1069,18 @@ impl Drop for TemporaryObject {
 }
 
 fn link_program(kind: TargetKind, out: &Path, object: &[u8], args: &[OsString]) -> Result<bool> {
-    let object = TemporaryObject::create(object)?;
+    let temporary = TemporaryObject::create(object)?;
     let status = Command::new(env::current_exe()?)
         .arg(format!("--link={kind:?}"))
         .arg(out)
         .arg("--")
-        .arg(&object.0)
+        .arg(&temporary.0)
         .args(args)
         .status()?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !status.success() {
+        explain_missing_libatomic(kind, object, args);
+    }
     Ok(status.success())
 }
 
@@ -1163,6 +1199,24 @@ mod tests {
         assert!(at("--export-dynamic").is_some());
         assert!(at("out dir/lib.so").is_some());
         assert!(at("a b.o") < at("-lfoo") && at("-lfoo") < at("-lc"));
+    }
+
+    #[test]
+    fn linux_links_libatomic_only_when_needed_and_present() {
+        let gcc_dir = env::temp_dir().join(format!("wcc-aot-libatomic-{}", std::process::id()));
+        fs::create_dir_all(&gcc_dir).unwrap();
+        let library = gcc_dir.join("libatomic.so");
+        fs::write(&library, b"").unwrap();
+        let found = find_libatomic(Some(&gcc_dir));
+        let argv =
+            linux_x86_64_linker_argv(Path::new("out"), &[LinkArg::Shared], Some(gcc_dir.clone()))
+                .unwrap();
+        fs::remove_dir_all(&gcc_dir).unwrap();
+        assert_eq!(found.as_deref(), Some(library.as_path()));
+        let at = argv.iter().position(|a| a == library.as_os_str()).unwrap();
+        assert_eq!(argv[at - 1], "--as-needed");
+        assert_eq!(argv[at + 1], "--pop-state");
+        assert!(at < argv.iter().position(|a| a == "-lc").unwrap());
     }
 
     #[test]

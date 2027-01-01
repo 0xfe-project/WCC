@@ -180,6 +180,7 @@ static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind);
 static Node *postfix(Token **rest, Token *tok);
 static Node *funcall(Token **rest, Token *tok, Node *node);
+static Obj *find_global(char *name);
 static Node *unary(Token **rest, Token *tok);
 static Node *primary(Token **rest, Token *tok);
 static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr, Node **cur);
@@ -715,10 +716,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     tok = tok->next;
   }
 
-  if (is_atomic) {
-    ty = copy_type(ty);
-    ty->is_atomic = true;
-  }
+  if (is_atomic)
+    ty = atomic_type(ty);
   ty = qualify(ty, is_const, is_volatile);
 
   *rest = tok;
@@ -2827,9 +2826,9 @@ static Node *atomic_update(Node *binary, bool yields_old) {
   Node *cur = &head;
 
   Obj *addr = new_lvar("", pointer_to(binary->lhs->ty));
-  Obj *val = new_lvar("", binary->rhs->ty);
-  Obj *old = new_lvar("", binary->lhs->ty);
-  Obj *new = new_lvar("", binary->lhs->ty);
+  Obj *val = new_lvar("", without_atomic(binary->rhs->ty));
+  Obj *old = new_lvar("", without_atomic(binary->lhs->ty));
+  Obj *new = new_lvar("", without_atomic(binary->lhs->ty));
 
   cur = cur->next =
     new_unary(ND_EXPR_STMT,
@@ -3796,8 +3795,9 @@ static void lay_out(Type *ty) {
   for (Member *mem = ty->members; mem; mem = mem->next) {
     int end = place_member(ty, mem, ty->kind == TY_UNION ? 0 : bits);
     bits = MAX(bits, end);
-    ty->align = MAX(ty->align, mem->align);
+    ty->member_align = MAX(ty->member_align, mem->align);
   }
+  ty->align = ty->struct_align = MAX(ty->align, ty->member_align);
   ty->size = align_to(bits, ty->align * 8) / 8;
   for (Member *mem = ty->members; mem; mem = mem->next)
     if (mem->is_bitfield)
@@ -4226,29 +4226,60 @@ static Node *atomic_compare_exchange(Node *object, Node *expected, Node *desired
   return node;
 }
 
-#define ATOMIC_RMW_SPELLINGS(word, op)                                         \
-  {"__sync_fetch_and_" word, op, false, false, false},                         \
-  {"__sync_" word "_and_fetch", op, true, false, false},                       \
-  {"__atomic_fetch_" word, op, false, false, true},                            \
-  {"__atomic_" word "_fetch", op, true, false, true},                          \
-  {"__c11_atomic_fetch_" word, op, false, true, true}
+#define ATOMIC_RMW_SPELLINGS(word, op, kind)                                   \
+  {"__sync_fetch_and_" word, op, kind, false, false, false},                   \
+  {"__sync_" word "_and_fetch", op, kind, true, false, false},                 \
+  {"__atomic_fetch_" word, op, kind, false, false, true},                      \
+  {"__atomic_" word "_fetch", op, kind, true, false, true},                    \
+  {"__c11_atomic_fetch_" word, op, kind, false, true, true}
+
+static Node *ask_atomic_library(int64_t size, Node *object, Token *tok) {
+  char *name = "__atomic_is_lock_free";
+  Obj *fn = find_global(name);
+  if (!fn) {
+    Type *ty = func_type(ty_bool);
+    ty->params = copy_type(ty_ulong);
+    ty->params->next = pointer_to(ty_void);
+    fn = new_gvar(name, ty);
+    fn->is_function = true;
+    fn->is_definition = false;
+    fn->is_static = false;
+  }
+  Node *call = new_unary(ND_FUNCALL, new_var_node(fn, tok), tok);
+  call->func_ty = fn->ty;
+  call->ty = fn->ty->return_ty;
+  call->args = new_cast(new_num(size, tok), ty_ulong);
+  call->args->next = new_cast(object, pointer_to(ty_void));
+  return new_cast(call, ty_int);
+}
+
+static Node *lock_free_answer(int64_t size, Node *object, Token *tok) {
+  Type *whole = copy_type(ty_int128);
+  whole->size = whole->align = size;
+  AtomicAccess access = atomic_access(whole);
+  if (object && access == ATOMIC_LIBRARY && target.kind != TGT_DARWIN_ARM64)
+    return ask_atomic_library(size, object, tok);
+  bool is_word = size == 1 || size == 2 || size == 4 || size == 8;
+  return new_num(is_word || access == ATOMIC_PAIR, tok);
+}
 
 static Node *atomic_builtin(Token **rest, Token *tok) {
   static const struct {
     char *name;
     char *op;
+    NodeKind kind;
     bool yields_new;
     bool scales_pointer;
     bool has_order;
   } rmw[] = {
-    ATOMIC_RMW_SPELLINGS("add", "Add"),
-    ATOMIC_RMW_SPELLINGS("sub", "Sub"),
-    ATOMIC_RMW_SPELLINGS("and", "And"),
-    ATOMIC_RMW_SPELLINGS("or", "Or"),
-    ATOMIC_RMW_SPELLINGS("xor", "Xor"),
-    {"__sync_lock_test_and_set", "Xchg", false, false, false},
-    {"__atomic_exchange_n", "Xchg", false, false, true},
-    {"__c11_atomic_exchange", "Xchg", false, false, true},
+    ATOMIC_RMW_SPELLINGS("add", "Add", ND_ADD),
+    ATOMIC_RMW_SPELLINGS("sub", "Sub", ND_SUB),
+    ATOMIC_RMW_SPELLINGS("and", "And", ND_BITAND),
+    ATOMIC_RMW_SPELLINGS("or", "Or", ND_BITOR),
+    ATOMIC_RMW_SPELLINGS("xor", "Xor", ND_BITXOR),
+    {"__sync_lock_test_and_set", "Xchg", ND_EXCH, false, false, false},
+    {"__atomic_exchange_n", "Xchg", ND_EXCH, false, false, true},
+    {"__c11_atomic_exchange", "Xchg", ND_EXCH, false, false, true},
   };
 
   Token *start = tok;
@@ -4264,6 +4295,9 @@ static Node *atomic_builtin(Token **rest, Token *tok) {
     if (rmw[i].scales_pointer && value->kind == TY_PTR)
       node->rhs = new_binary(ND_MUL, new_cast(operand, ty_llong),
                              new_num(value->base->size, start), start);
+    if (rmw[i].kind != ND_EXCH && value->kind == TY_INT128)
+      node = atomic_update(new_binary(rmw[i].kind, deref(object), operand, start),
+                           !rmw[i].yields_new);
     if (rmw[i].has_order)
       node = atomic_order(&tok, skip(tok, ","), node);
     *rest = skip(tok, ")");
@@ -4398,16 +4432,17 @@ static Node *atomic_builtin(Token **rest, Token *tok) {
   }
 
   if (equal(tok, "__atomic_always_lock_free") || equal(tok, "__atomic_is_lock_free")) {
+    bool asks_library = equal(tok, "__atomic_is_lock_free");
     int64_t size = const_expr(&tok, skip(tok->next, "("));
-    assign(&tok, skip(tok, ","));
+    Node *object = assign(&tok, skip(tok, ","));
     *rest = skip(tok, ")");
-    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+    return lock_free_answer(size, asks_library ? object : NULL, start);
   }
 
   if (equal(tok, "__c11_atomic_is_lock_free")) {
     int64_t size = const_expr(&tok, skip(tok->next, "("));
     *rest = skip(tok, ")");
-    return new_num(size == 1 || size == 2 || size == 4 || size == 8, start);
+    return lock_free_answer(size, new_num(0, start), start);
   }
 
   return NULL;
@@ -5327,7 +5362,6 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) 
     prologue->next = fn->body->body;
     fn->body->body = prologue;
   }
-  fn->locals = locals;
   leave_scope();
   resolve_goto_labels();
   mark_escapes(fn);
@@ -5413,9 +5447,48 @@ static void note_escapes_list(Node *node) {
     note_escapes(node);
 }
 
+static Type *atomic_object(Node *node) {
+  switch (node->kind) {
+  case ND_VAR:
+    return node->var->ty->is_atomic ? node->var->ty : NULL;
+  case ND_MEMBER:
+  case ND_DEREF:
+    return node->ty->is_atomic ? node->ty : NULL;
+  case ND_ASSIGN:
+    return node->lhs->ty->is_atomic ? node->lhs->ty : NULL;
+  case ND_CAS:
+    return node->cas_addr->ty->base;
+  case ND_ATOMIC_CAS:
+  case ND_ATOMIC_CAS_BOOL:
+  case ND_ATOMIC_LOAD:
+  case ND_ATOMIC_STORE:
+  case ND_ATOMIC_RMW:
+  case ND_EXCH:
+    return node->lhs->ty->base;
+  default:
+    return NULL;
+  }
+}
+
+static void reserve_atomic_storage(Node *node) {
+  Type *object = atomic_object(node);
+  if (!object || object->size < 0 || node->atomic_storage)
+    return;
+  AtomicAccess access = atomic_access(object);
+  bool holds_operands = access == ATOMIC_PAIR || access == ATOMIC_LIBRARY ||
+                        object->kind == TY_STRUCT || object->kind == TY_UNION;
+  if (access == ATOMIC_UNSUPPORTED || !holds_operands)
+    return;
+  Obj *storage = new_lvar("", array_of(object, 2));
+  storage->in_frame = true;
+  node->atomic_storage = storage;
+}
+
 static void note_escapes(Node *node) {
   if (!node)
     return;
+
+  reserve_atomic_storage(node);
 
   if ((node->kind == ND_ADD || node->kind == ND_SUB) &&
       (is_address_of_local(node->lhs) || is_address_of_local(node->rhs)))
@@ -5448,6 +5521,7 @@ void mark_escapes(Obj *fn) {
 
   addr_in_arithmetic = false;
   note_escapes(fn->body);
+  fn->locals = locals;
   bool gc_scans_shadow_stack = target.kind != TGT_GPU64 && !native_link;
 
   for (Obj *var = fn->locals; var; var = var->next) {

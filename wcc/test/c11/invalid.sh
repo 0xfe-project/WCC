@@ -86,4 +86,8 @@ for target in linux-x86_64 linux-arm64; do
   reject "an atomic object" "void f(long double *x) { __atomic_store_n(x, 1, 5); }"
 done
 
+target=wasm32-wasi
+reject "an atomic object" "_Atomic __int128 x; int main(void) { x = 3; return (int)x; }"
+reject "an atomic object" "_Atomic struct { long long a, b; } x, y; int main(void) { __c11_atomic_store(&x, y, 5); return 0; }"
+
 exit $fail

@@ -72,6 +72,10 @@ Real MINE(_many)(int a, Real b, double c, Real d, long e, Real f, float g, Real 
   return a + b * 2 + c - d + e * f - g + h * i - j + k - l * m + *spilled - o + p;
 }
 
+Real MINE(_after_ints)(int a, int b, int c, int d, int e, int f, int g, int h, int i, Real x, int j) {
+  return a + b + c + d + e + f + g + h + i * x + j;
+}
+
 Real MINE(_apply)(Binary f, Real a, Real b) { return f(a, b) + 1; }
 Real MINE(_subtract)(Real a, Real b) { return a - b; }
 static Real multiply(Real a, Real b) { return a * b; }
@@ -188,6 +192,7 @@ void MINE(_exercise)(void) {
   THEIRS(_scale)(&lone, 1, 4);
   SHOW("pointers %Lg %Lg %Lg %Lg\n", reals[0], reals[1], reals[2], lone);
 
+  SHOW("%Lg\n", THEIRS(_after_ints)(1, 2, 3, 4, 5, 6, 7, 8, 9, 2.5L, 100));
   SHOW("many %Lg\n", THEIRS(_many)(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16));
   SHOW("calls %Lg %Lg %Lg %Lg %Lg\n", THEIRS(_apply)(multiply, 3, 4), THEIRS(_operation)()(5, 6),
        MINE(_apply)(THEIRS(_subtract), THEIRS(_subtract)(9, 1), THEIRS(_subtract)(5, 2)), MINE(_jump)(2, 10), THEIRS(_jump)(3, 5));
