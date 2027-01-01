@@ -23,7 +23,8 @@
 #define F_TLOCK 2
 #define F_TEST  3
 
-#define _POSIX_VERSION 200112L
+#define _POSIX_VERSION  200112L
+#define _POSIX_VDISABLE ((unsigned char)'\377')
 
 #define _SC_ARG_MAX           1
 #define _SC_CHILD_MAX         2
