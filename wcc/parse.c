@@ -3753,7 +3753,8 @@ static int place_member(Type *ty, Member *mem, int bits) {
 }
 
 static Type *bit_unit(Type *ty, Member *mem) {
-  if (!ignores_bit_units(ty, mem))
+  bool fits = mem->bit_offset + mem->bit_width <= mem->ty->size * 8;
+  if (fits && !ignores_bit_units(ty, mem))
     return mem->ty;
   Type *units[] = {ty_uchar, ty_ushort, ty_uint, ty_ullong};
   for (int i = 0; i < 4; i++) {

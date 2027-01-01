@@ -27,6 +27,9 @@ struct Member { char c; int x : 20 __attribute__((packed)); int y : 20; int i __
 struct Unnamed { char c; int : 5; char d; };
 struct Raised { char c; long l __attribute__((aligned(2))); };
 
+struct Crossing { char a : 1; int b : 25 __attribute__((aligned(2))); short c : 15; };
+struct WideCrossing { _Bool a; unsigned long long b : 53 __attribute__((aligned(4))); _Bool c; };
+
 static struct One one = {1, 0xabcde, 0x1234567890};
 static struct Spread spread = {5, 0x8123456789abcdef, 1};
 
@@ -70,5 +73,12 @@ int main(void) {
   s.y = -s.y;
   s.z *= 3;
   printf("%d %d %d %ld\n", s.c, s.x, s.y, (long)s.z);
+
+  struct Crossing crossing = {-1, 11188838, -7};
+  struct WideCrossing wide = {1, 5800777230883880, 1};
+  crossing.b++;
+  wide.b--;
+  printf("%d %d %d %d\n", (int)sizeof crossing, crossing.a, crossing.b, crossing.c);
+  printf("%d %d %llu %d\n", (int)sizeof wide, wide.a, (unsigned long long)wide.b, wide.c);
   return 0;
 }
