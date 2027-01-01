@@ -197,6 +197,25 @@ check "the status of wcc-aot is the status of wcc" exits 7 capture/wcc -c add.c 
 rm capture/wcc-aot
 refuses "a missing wcc-aot is named" "capture/wcc-aot" capture/wcc -c add.c -o unused.o
 
+cat >module.c <<'EOF'
+int puts(const char *);
+struct S { int a[9]; };
+static int twice(int x) { return 2 * x; }
+static int zeros[4], *last = &zeros[3];
+int main(void) {
+  struct S a = {{0, 21}}, b;
+  int (*f)(int) = twice;
+  b = a;
+  return f(b.a[1]) + *last;
+}
+EOF
+for level in 0 2; do
+  check "--emit-njvm writes a module" "$wcc" --target=native --emit-njvm module.c -o module.nir
+  check "wcc-aot reads it, -O$level" sh -c '"$0" -O'$level' -c module.o <module.nir' "$aot"
+  check "its object links" "$host_cc" module.o -o module
+  check "the program runs" exits 42 ./module
+done
+
 for i in $(seq 400); do echo "int f$i(int x) { return x * $i; }"; done >large.c
 for mode in "-c" "--target=native --emit-njvm" "-E"; do
   rm -f large.out
