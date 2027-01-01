@@ -6,10 +6,11 @@ wcc=${WCC:-./wcc}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
+target=native
 
 expect_diagnostic() {
   local name=$1 expected=$2 input=$3 status=0
-  "$wcc" --target=native -c "$input" -o "$work/out.o" >"$work/log" 2>&1 || status=$?
+  "$wcc" --target=$target -c "$input" -o "$work/out.o" >"$work/log" 2>&1 || status=$?
   if ((status == 1)) && grep -qF -- "$expected" "$work/log"; then
     echo "[PASS] $name"
   else
@@ -21,6 +22,16 @@ expect_diagnostic() {
 reject() {
   printf '%s\n' "$2" >"$work/input.c"
   expect_diagnostic "$2" "$1" "$work/input.c"
+}
+
+accept() {
+  printf '%s\n' "$2" >"$work/input.c"
+  if "$wcc" --target=$target -c "$work/input.c" -o "$work/out.o" >"$work/log" 2>&1; then
+    echo "[PASS] $1"
+  else
+    echo "[FAIL] $1: $(tail -1 "$work/log")"
+    fail=1
+  fi
 }
 
 mkdir "$work/directory"
@@ -78,5 +89,21 @@ reject "incompatible" "struct A { int x; }; void g(struct A); void f(void) { g(1
 reject "nested functions" "int f(void) { int g(void) { return 1; } return g(); }"
 reject "compile-time constant" "int x; char a[2]; int f(int y) { switch (y) { case (long)&x: return 1; } return 0; }"
 reject "compile-time constant" "int f(void) { int a[2]; static int *p = a; return *p; }"
+reject "compile-time constant" "int f(void) { static const int t[] = {&&a - &&b}; a: b: return t[0]; }"
+
+target=linux-x86_64
+long_double="long double passed between wcc and other C code"
+reject "$long_double" "int printf(const char *, ...); void f(long double x) { printf(\"%Lg\", x); }"
+reject "$long_double" "int sscanf(const char *, const char *, ...); long double f(void) { static long double x; sscanf(\"1\", \"%Lg\", &x); return x; }"
+reject "$long_double" "long double sqrtl(long double); static double f(double x) { return sqrtl(x); } double g(void) { return f(1); }"
+reject "$long_double" "struct S { long double x[2]; }; void g(struct S); void f(void) { struct S s = {{1}}; g(s); }"
+reject "$long_double" "double f(long double (*g)(int)) { return g(1); }"
+reject "$long_double" "long double exported(void) { return 1; }"
+accept "a long double that stays within wcc" "
+typedef struct { long long a; long double b; } max_align_t;
+long double strtold(const char *, char **); int printf(const char *, ...); void *memcpy(void *, const void *, unsigned long);
+static long double half(long double x) { return x / 2; }
+static double sum(int n, ...) { __builtin_va_list ap; (void)ap; return n; }
+int main(void) { long double x = half(3), y; memcpy(&y, &x, sizeof x); return printf(\"%g\", (double)y) + (int)sum(1, x); }"
 
 exit $fail

@@ -877,7 +877,7 @@ Token *tokenize_text(char *name, char *contents) {
   char *p = strdup(contents);
 
   // UTF-8 texts may start with a 3-byte "BOM" marker sequence, as a file may.
-  if (!memcmp(p, "\xef\xbb\xbf", 3))
+  if (!strncmp(p, "\xef\xbb\xbf", 3))
     p += 3;
 
   canonicalize_newline(p);
@@ -896,7 +896,7 @@ Token *tokenize_file(char *path) {
   // If exists, just skip them because they are useless bytes.
   // (It is actually not recommended to add BOM markers to UTF-8
   // texts, but it's not uncommon particularly on Windows.)
-  if (!memcmp(p, "\xef\xbb\xbf", 3))
+  if (!strncmp(p, "\xef\xbb\xbf", 3))
     p += 3;
 
   canonicalize_newline(p);

@@ -326,6 +326,7 @@ typedef enum {
   ND_CTZ,       // __builtin_ctz, __builtin_ctzll
   ND_POPCOUNT,  // __builtin_popcount, __builtin_popcountll
   ND_ISNAN,     // __builtin_isnan
+  ND_FABS,
   ND_MEMCPY,    // __builtin_memcpy, __builtin_memmove
   ND_MEMSET,    // __builtin_memset
   ND_ATOMIC_CAS,      // __sync_val_compare_and_swap: yields the old value
@@ -521,6 +522,7 @@ struct Type {
   bool is_variadic;
   bool is_oldstyle;
   Obj *param_var;
+  struct Scope *param_scope;
   bool is_noreturn;
   Type *next;
 };
@@ -533,10 +535,13 @@ struct Member {
   int idx;
   int align;
   int offset;
+  int explicit_align;
+  bool is_packed;
 
   bool is_bitfield;
   int bit_offset;
   int bit_width;
+  Type *bit_unit;
 };
 
 extern Type *ty_void;

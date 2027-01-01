@@ -82,10 +82,13 @@ make -j CC="/path/to/wcc/wcc --target=native"
 
 Header dependencies (`-MD`, `-MMD`, `-MP`, `-MF`, `-MT`, `-MQ`) are written as GNU C writes them. Options that would change the program and are not implemented, such as `-m32` or `-fsanitize=`, are refused; `-g`, `-W*` and the other `-f*`/`-m*` options are accepted without effect.
 
-Use `--emit-njvm` or a `.nir` output filename to emit NJVM Binary IR directly (which can also be executed with `njvm-jit` from NJVM):
+Use `--emit-njvm` or a `.nir` output filename to emit NJVM Binary IR directly. `--target=native` writes the module that `wcc-aot` compiles; `--target=njvm` writes a self-contained one, with its own stack and memory, for `njvm-jit` from NJVM:
 
 ```bash
 wcc/wcc --target=native prog.c --emit-njvm -o prog.nir
+wcc/wcc-aot -c prog.o < prog.nir
+
+wcc/wcc --target=njvm prog.c -o prog.nir
 njvm-jit prog.nir -O2
 ```
 

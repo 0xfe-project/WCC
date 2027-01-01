@@ -28,7 +28,17 @@ b:
   return 20;
 }
 
+static int label_constants(int i) {
+  static const int distances[] = {&&a - &&a, &&b - &&b, 7};
+  goto *(i ? &&b : &&a);
+a:
+  return distances[0] * 10 + distances[2];
+b:
+  return distances[1] * 10 + distances[2];
+}
+
 int main(void) {
+  printf("%d %d\n", label_constants(0), label_constants(1));
   printf("%d\n", run(3));
   printf("%d %d\n", choose(0), choose(1));
   return 0;

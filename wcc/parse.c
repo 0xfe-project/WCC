@@ -17,6 +17,7 @@
 // parser.
 
 #include "wcc.h"
+#include <math.h>
 
 typedef struct {
   Obj *var;
@@ -175,8 +176,7 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok);
 static Node *mul(Token **rest, Token *tok);
 static Node *cast(Token **rest, Token *tok);
 static Member *get_struct_member(Type *ty, Token *tok);
-static Type *struct_decl(Token **rest, Token *tok);
-static Type *union_decl(Token **rest, Token *tok);
+static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind);
 static Node *postfix(Token **rest, Token *tok);
 static Node *funcall(Token **rest, Token *tok, Node *node);
 static Node *unary(Token **rest, Token *tok);
@@ -236,6 +236,14 @@ static void enter_scope(void) {
   Scope *sc = zeroed(sizeof(Scope));
   sc->next = scope;
   scope = sc;
+}
+
+static void enter_param_scope(Type *fn_ty) {
+  enter_scope();
+  if (fn_ty->param_scope) {
+    scope->vars = fn_ty->param_scope->vars;
+    scope->tags = fn_ty->param_scope->tags;
+  }
 }
 
 static void leave_scope(void) {
@@ -585,9 +593,9 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
         break;
 
       if (equal(tok, "struct")) {
-        ty = struct_decl(&tok, tok->next);
+        ty = struct_union_decl(&tok, tok->next, TY_STRUCT);
       } else if (equal(tok, "union")) {
-        ty = union_decl(&tok, tok->next);
+        ty = struct_union_decl(&tok, tok->next, TY_UNION);
       } else if (equal(tok, "enum")) {
         ty = enum_specifier(&tok, tok->next);
       } else if (is_typeof_kw(tok)) {
@@ -796,8 +804,10 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
       declare_parameter(cur);
   }
 
+  Scope *param_scope = scope;
   leave_scope();
   ty = func_type(ty);
+  ty->param_scope = param_scope;
   ty->params = head.next;
   ty->is_variadic = is_variadic;
   *rest = tok->next;
@@ -1075,12 +1085,12 @@ static Node *new_alloca(Node *sz) {
   return node;
 }
 
-static Node *new_vla_storage(Type *ty, Token *tok) {
+static Node *new_vla_storage(Type *ty, int align, Token *tok) {
   Type *element = ty;
   while (element->kind == TY_VLA)
     element = element->base;
   Node *storage = new_alloca(new_var_node(ty->vla_size, tok));
-  storage->alloca_align = element->align;
+  storage->alloca_align = MAX(align, element->align);
   return storage;
 }
 
@@ -1142,7 +1152,7 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared
       Obj *var = new_lvar(get_ident(ty->name), ty);
       Token *tok = ty->name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, tok),
-                              new_vla_storage(ty, tok),
+                              new_vla_storage(ty, attr.align, tok),
                               tok);
 
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, tok);
@@ -1803,16 +1813,10 @@ static Node *lvar_initializer(Token **rest, Token *tok, Obj *var) {
   return new_binary(ND_COMMA, lhs, rhs, tok);
 }
 
-static uint64_t read_buf(char *buf, int sz) {
-  if (sz == 1)
-    return *buf;
-  if (sz == 2)
-    return *(uint16_t *)buf;
-  if (sz == 4)
-    return *(uint32_t *)buf;
-  if (sz == 8)
-    return *(uint64_t *)buf;
-  unreachable();
+static void write_bits(char *buf, int first, int width, uint64_t val) {
+  for (int i = 0; i < width; i++)
+    if (val >> i & 1)
+      buf[(first + i) / 8] |= 1 << (first + i) % 8;
 }
 
 static void write_buf(char *buf, uint64_t val, int sz) {
@@ -1853,12 +1857,8 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
         if (!expr)
           continue;
 
-        char *loc = buf + offset + mem->offset;
-        uint64_t oldval = read_buf(loc, mem->ty->size);
-        uint64_t newval = eval(new_cast(expr, mem->ty));
-        uint64_t mask = mem->bit_width == 64 ? ~0ull : (1ull << mem->bit_width) - 1;
-        uint64_t combined = oldval | ((newval & mask) << mem->bit_offset);
-        write_buf(loc, combined, mem->ty->size);
+        write_bits(buf + offset + mem->offset, mem->bit_offset, mem->bit_width,
+                   eval(new_cast(expr, mem->ty)));
       } else {
         cur = write_gvar_data(cur, init->children[mem->idx], mem->ty, buf,
                               offset + mem->offset);
@@ -1940,21 +1940,6 @@ static Token *synth_ident(char *name) {
   return tok;
 }
 
-// __builtin_va_list, spelled as a pointer into the register save area a variadic
-// call leaves behind: two counters into that area, then the two pointers va_arg
-// walks. The layout is the one include/stdarg.h used to write out by hand.
-//
-// The type lives in the compiler because it has to mean one thing. wasi-libc's
-// <bits/alltypes.h> says "typedef __builtin_va_list va_list;" and this frontend's
-// own <stdarg.h> says the same; if the two were different types, a function
-// compiled against one could not be called with a va_list built by the other, and
-// the diagnostic would be about struct assignment rather than about anything real.
-//
-// A pointer rather than the array GCC uses, because what va_list denotes here is
-// a position in a save area, not an object to copy: va_start points it at the
-// area, va_copy copies the pointer, and the va_arg helpers in the header walk it.
-// GCC's array spelling exists so that va_list decays to a pointer at a call
-// boundary, which a pointer already does.
 static Type *builtin_va_list_type(void) {
   static Type *ty;
   if (ty)
@@ -2008,17 +1993,8 @@ static Type *builtin_va_list_type(void) {
   elem->size = align_to(cur->offset + cur->ty->size, va_align);
   elem->align = va_align;
 
-  // The type is the struct, not a pointer to it: "va_list ap;" has to be
-  // storage for a cursor, so that va_copy is a struct copy with an independent
-  // position. musl's vfprintf copies its va_list to walk the format twice, and
-  // a pointer would make both copies share one position.
-  ty = elem;
+  ty = target.kind == TGT_LINUX_ARM64 ? elem : array_of(elem, 1);
   return ty;
-}
-
-static bool is_va_list_array(Type *ty) {
-  return ty->kind == TY_STRUCT && target.kind != TGT_LINUX_ARM64 &&
-         is_compatible(ty, builtin_va_list_type());
 }
 
 static bool is_typename(Token *tok) {
@@ -2438,14 +2414,9 @@ static Node *compound_stmt(Token **rest, Token *tok) {
   enter_scope();
 
   while (!equal(tok, "}")) {
-    if (equal(tok, "__wcc_pragma_pack_1__")) {
-      pragma_pack_align = 1;
-      tok = tok->next;
-      continue;
-    }
-    if (equal(tok, "__wcc_pragma_pack_pop__")) {
-      pragma_pack_align = 0;
-      tok = tok->next;
+    if (equal(tok, "__wcc_pragma_pack__")) {
+      pragma_pack_align = tok->next->val;
+      tok = tok->next->next;
       continue;
     }
     if (equal(tok, "_Static_assert")) {
@@ -2535,8 +2506,16 @@ static bool eval_truth(Node *node) {
   return label || val != 0;
 }
 
+static Node *first_address_of_label(Node *node) {
+  Node *first = node;
+  for (Node *other = gotos; other; other = other->goto_next)
+    if (other->kind == ND_LABEL_VAL && !strcmp(other->label, node->label))
+      first = other;
+  return first;
+}
+
 static bool names_same_object(char **a, char **b) {
-  return a == b || (a && b && !strcmp(*a, *b));
+  return a == b || (a && b && *a && *b && !strcmp(*a, *b));
 }
 
 static bool eval_comparison(Node *node) {
@@ -2683,7 +2662,7 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_LABEL_VAL:
     if (!label)
       error_tok(node->tok, "not a compile-time constant");
-    *label = &node->unique_label;
+    *label = &first_address_of_label(node)->unique_label;
     eval_gave_label = true;
     return 0;
   case ND_DEREF:
@@ -2764,6 +2743,7 @@ static bool is_const_expr(Node *node) {
   case ND_NEG:
   case ND_NOT:
   case ND_BITNOT:
+  case ND_FABS:
   case ND_CAST:
     return is_const_expr(node->lhs);
   case ND_ADDR:
@@ -2795,6 +2775,8 @@ static double eval_double_operation(Node *node) {
     return eval_double(node->lhs) / eval_double(node->rhs);
   case ND_NEG:
     return -eval_double(node->lhs);
+  case ND_FABS:
+    return fabs(eval_double(node->lhs));
   case ND_COND:
     return eval_truth(node->cond) ? eval_double(node->then) : eval_double(node->els);
   case ND_COMMA:
@@ -3197,6 +3179,13 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
 }
 
 // Like `+`, `-` is overloaded for the pointer type.
+static Node *pointee_size(Type *lhs, Type *rhs, Type *difference, Token *tok) {
+  Type *pointee = rhs->base->kind == TY_VLA ? rhs->base : lhs->base;
+  if (pointee->kind == TY_VLA)
+    return new_cast(new_var_node(pointee->vla_size, tok), difference);
+  return new_ptr_scale(pointee->size, tok);
+}
+
 static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
@@ -3227,7 +3216,7 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = target.ptr_size == 8 ? (target.long_size == 8 ? ty_long : ty_llong) : ty_long;
-    return new_binary(ND_DIV, node, new_ptr_scale(lhs->ty->base->size, tok), tok);
+    return new_binary(ND_DIV, node, pointee_size(lhs->ty, rhs->ty, node->ty, tok), tok);
   }
 
   error_tok(tok, "invalid operands");
@@ -3403,7 +3392,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       Member *mem = zeroed(sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
-      mem->align = shared_attr.align ? shared_attr.align : mem->ty->align;
+      mem->explicit_align = shared_attr.align;
       cur = cur->next = mem;
       continue;
     }
@@ -3426,7 +3415,8 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       VarAttr attr = shared_attr;
       Type layout = {};
       tok = attribute_list(tok, &layout, &attr);
-      mem->align = attr.align ? attr.align : layout.is_packed ? 1 : mem->ty->align;
+      mem->explicit_align = attr.align;
+      mem->is_packed = layout.is_packed;
 
       cur = cur->next = mem;
     }
@@ -3725,6 +3715,72 @@ static bool decl_prefix(Token **rest, Token *tok, VarAttr *attr) {
   return false;
 }
 
+static bool ignores_bit_units(Type *ty, Member *mem) {
+  return ty->is_packed || mem->is_packed || pragma_pack_align;
+}
+
+static int place_bit_field(Type *ty, Member *mem, int bits) {
+  int unit = mem->ty->size * 8;
+  if (mem->bit_width == 0)
+    return align_to(bits, unit);
+
+  bool is_dense = ignores_bit_units(ty, mem);
+  if (!is_dense && bits / unit != (bits + mem->bit_width - 1) / unit)
+    bits = align_to(bits, unit);
+  if (mem->explicit_align && mem->explicit_align <= mem->align)
+    bits = align_to(bits, mem->explicit_align * 8);
+
+  mem->offset = is_dense ? bits / 8 : align_down(bits / 8, mem->ty->size);
+  mem->bit_offset = bits - mem->offset * 8;
+  return bits + mem->bit_width;
+}
+
+static int natural_alignment(Type *ty, Member *mem) {
+  bool counts = mem->name || !mem->is_bitfield || target.kind == TGT_LINUX_ARM64;
+  return ty->is_packed || mem->is_packed || !counts ? 1 : mem->ty->align;
+}
+
+static int place_member(Type *ty, Member *mem, int bits) {
+  mem->align = MAX(mem->explicit_align, natural_alignment(ty, mem));
+  if (pragma_pack_align)
+    mem->align = MIN(mem->align, pragma_pack_align);
+
+  if (mem->is_bitfield)
+    return place_bit_field(ty, mem, bits);
+  bits = align_to(bits, mem->align * 8);
+  mem->offset = bits / 8;
+  return bits + mem->ty->size * 8;
+}
+
+static Type *bit_unit(Type *ty, Member *mem) {
+  bool fits = mem->bit_offset + mem->bit_width <= mem->ty->size * 8;
+  if (fits && !ignores_bit_units(ty, mem))
+    return mem->ty;
+  Type *units[] = {ty_uchar, ty_ushort, ty_uint, ty_ullong};
+  for (int i = 0; i < 4; i++) {
+    int shift = MAX(0, mem->offset + units[i]->size - ty->size);
+    if (shift <= mem->offset && mem->bit_offset + shift * 8 + mem->bit_width <= units[i]->size * 8) {
+      mem->offset -= shift;
+      mem->bit_offset += shift * 8;
+      return qualify(units[i], false, mem->ty->is_volatile);
+    }
+  }
+  return NULL;
+}
+
+static void lay_out(Type *ty) {
+  int bits = 0;
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    int end = place_member(ty, mem, ty->kind == TY_UNION ? 0 : bits);
+    bits = MAX(bits, end);
+    ty->align = MAX(ty->align, mem->align);
+  }
+  ty->size = align_to(bits, ty->align * 8) / 8;
+  for (Member *mem = ty->members; mem; mem = mem->next)
+    if (mem->is_bitfield)
+      mem->bit_unit = bit_unit(ty, mem);
+}
+
 // struct-union-decl = attribute? ident? ("{" struct-members)?
 static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind) {
   Type *ty = struct_type();
@@ -3761,75 +3817,15 @@ static Type *struct_union_decl(Token **rest, Token *tok, TypeKind kind) {
 
   struct_members(&tok, tok, ty);
   *rest = attribute_list(tok, ty, NULL);
+  ty->kind = kind;
+  lay_out(ty);
 
   if (!declared)
     return ty;
   ty->incomplete_copies = declared->incomplete_copies;
   *declared = *ty;
+  complete_copies(declared);
   return declared;
-}
-
-// struct-decl = struct-union-decl
-static Type *struct_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok, TY_STRUCT);
-
-  if (ty->size < 0)
-    return ty;
-
-  if (pragma_pack_align == 1)
-    ty->is_packed = true;
-
-  // Assign offsets within the struct to members.
-  int bits = 0;
-
-  for (Member *mem = ty->members; mem; mem = mem->next) {
-    if (mem->is_bitfield && mem->bit_width == 0) {
-      // Zero-width anonymous bitfield has a special meaning.
-      // It affects only alignment.
-      bits = align_to(bits, mem->ty->size * 8);
-    } else if (mem->is_bitfield) {
-      int sz = mem->ty->size;
-      if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
-        bits = align_to(bits, sz * 8);
-
-      mem->offset = align_down(bits / 8, sz);
-      mem->bit_offset = bits % (sz * 8);
-      bits += mem->bit_width;
-    } else {
-      if (!ty->is_packed)
-        bits = align_to(bits, mem->align * 8);
-      mem->offset = bits / 8;
-      bits += mem->ty->size * 8;
-    }
-
-    if (!ty->is_packed && ty->align < mem->align)
-      ty->align = mem->align;
-  }
-
-  ty->size = align_to(bits, ty->align * 8) / 8;
-  complete_copies(ty);
-  return ty;
-}
-
-// union-decl = struct-union-decl
-static Type *union_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok, TY_UNION);
-
-  if (ty->size < 0)
-    return ty;
-
-  // If union, we don't have to assign offsets because they
-  // are already initialized to zero. We need to compute the
-  // alignment and the size though.
-  for (Member *mem = ty->members; mem; mem = mem->next) {
-    if (ty->align < mem->align)
-      ty->align = mem->align;
-    if (ty->size < mem->ty->size)
-      ty->size = mem->ty->size;
-  }
-  ty->size = align_to(ty->size, ty->align);
-  complete_copies(ty);
-  return ty;
 }
 
 static Member *get_struct_member(Type *ty, Token *tok) {
@@ -4066,9 +4062,6 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
       error_tok(tok, "too many arguments");
 
     if (param_ty) {
-      if (param_ty->kind == TY_PTR && is_va_list_array(arg->ty))
-        arg = new_unary(ND_ADDR, arg, arg->tok);
-      add_type(arg);
       require_assignable(param_ty, arg);
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
@@ -4518,15 +4511,53 @@ static Node *builtin_call(Token **rest, Token *tok) {
     return new_num(0, start);
   }
 
-  // NAN, and the payload argument nobody here reads.
-  if (equal(tok, "__builtin_nanf") || equal(tok, "__builtin_nan")) {
-    bool is_float = equal(tok, "__builtin_nanf");
-    assign(&tok, skip(tok->next, "("));
-    *rest = skip(tok, ")");
-    Node *node = new_num(0, start);
-    node->ty = is_float ? ty_float : ty_double;
-    node->fval = strtod("nan", NULL);
-    return node;
+  {
+    struct {
+      char *name;
+      Type *ty;
+      bool takes_payload;
+      double val;
+    } constants[] = {
+      {"__builtin_nan", ty_double, true, NAN},
+      {"__builtin_nanf", ty_float, true, NAN},
+      {"__builtin_nanl", ty_ldouble, true, NAN},
+      {"__builtin_inf", ty_double, false, HUGE_VAL},
+      {"__builtin_inff", ty_float, false, HUGE_VAL},
+      {"__builtin_infl", ty_ldouble, false, HUGE_VAL},
+      {"__builtin_huge_val", ty_double, false, HUGE_VAL},
+      {"__builtin_huge_valf", ty_float, false, HUGE_VAL},
+      {"__builtin_huge_vall", ty_ldouble, false, HUGE_VAL},
+    };
+    for (int i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
+      if (!equal(tok, constants[i].name))
+        continue;
+      tok = skip(tok->next, "(");
+      if (constants[i].takes_payload)
+        assign(&tok, tok);
+      *rest = skip(tok, ")");
+      Node *node = new_num(0, start);
+      node->ty = constants[i].ty;
+      node->fval = constants[i].val;
+      return node;
+    }
+  }
+
+  {
+    struct {
+      char *name;
+      Type *ty;
+    } magnitudes[] = {
+      {"__builtin_fabs", ty_double},
+      {"__builtin_fabsf", ty_float},
+      {"__builtin_fabsl", ty_ldouble},
+    };
+    for (int i = 0; i < sizeof(magnitudes) / sizeof(*magnitudes); i++) {
+      if (!equal(tok, magnitudes[i].name))
+        continue;
+      Node *arg = assign(&tok, skip(tok->next, "("));
+      *rest = skip(tok, ")");
+      return new_unary(ND_FABS, new_cast(arg, magnitudes[i].ty), start);
+    }
   }
 
   // The TLS and stack intrinsics. This runtime has one main execution context,
@@ -5231,7 +5262,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) 
   locals = NULL;
   region = fn->regions = zeroed(sizeof(FrameRegion));
   next_region = &region->next;
-  enter_scope();
+  enter_param_scope(ty);
   create_param_lvars(ty->params);
 
   // A buffer for a struct/union return value is passed
@@ -5559,6 +5590,7 @@ Obj *parse(Token *tok, int tu) {
   // visible in another, and a struct tag or typedef belongs to its unit.
   cur_tu = tu;
   scope = &(Scope){};
+  pragma_pack_align = 0;
   declare_builtin_functions();
   globals = NULL;
 
@@ -5571,14 +5603,9 @@ Obj *parse(Token *tok, int tu) {
       }
       continue;
     }
-    if (equal(tok, "__wcc_pragma_pack_1__")) {
-      pragma_pack_align = 1;
-      tok = tok->next;
-      continue;
-    }
-    if (equal(tok, "__wcc_pragma_pack_pop__")) {
-      pragma_pack_align = 0;
-      tok = tok->next;
+    if (equal(tok, "__wcc_pragma_pack__")) {
+      pragma_pack_align = tok->next->val;
+      tok = tok->next->next;
       continue;
     }
     VarAttr attr = {};

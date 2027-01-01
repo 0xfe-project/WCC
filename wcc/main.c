@@ -33,6 +33,7 @@ static bool opt_dump_ast;
 static bool opt_emit_njvm;
 static bool explicit_ir;
 bool native_link;
+static bool runs_wcc_aot;
 bool opt_c;
 bool opt_no_warnings;
 static bool opt_function_sections;
@@ -765,19 +766,20 @@ int main(int argc, char **argv) {
   if ((opt_c || link_args.len) && !opt_target)
     opt_target = "native";
   init_target(opt_target);
+  native_link = opt_emit_njvm && target.kind != TGT_WASM32 && target.kind != TGT_GPU64 &&
+                opt_target && strcmp(opt_target, "njvm") != 0;
 #if HOSTS_NATIVE_DRIVER
-  bool is_native_target = target.kind != TGT_WASM32 && target.kind != TGT_GPU64 && opt_target && strcmp(opt_target, "njvm") != 0;
-  native_link = opt_emit_njvm && !explicit_ir && is_native_target &&
-                !(opt_o && (has_suffix(opt_o, ".nir") || has_suffix(opt_o, ".njvm")));
-  if (native_link && opt_c && !opt_o && inputs.len > 1)
+  runs_wcc_aot = native_link && !explicit_ir &&
+                 !(opt_o && (has_suffix(opt_o, ".nir") || has_suffix(opt_o, ".njvm")));
+  if (runs_wcc_aot && opt_c && !opt_o && inputs.len > 1)
     compile_each_input_in_a_child();
-  if (native_link && !opt_o)
+  if (runs_wcc_aot && !opt_o)
     opt_o = opt_c ? default_object(inputs.data[0]) : "a.out";
 #endif
-  if ((linked_files || opt_shared) && !native_link)
+  if ((linked_files || opt_shared) && !runs_wcc_aot)
     error("linking needs a native target and a macOS or Linux host");
 #if HOSTS_NATIVE_DRIVER
-  if (native_link && !inputs.len)
+  if (runs_wcc_aot && !inputs.len)
     run_native_driver(NULL);
 #endif
 
@@ -895,7 +897,7 @@ int main(int argc, char **argv) {
     if (opt_MD)
       write_dependencies();
 #if HOSTS_NATIVE_DRIVER
-    if (native_link)
+    if (runs_wcc_aot)
       run_native_driver(&mod);
 #endif
     FILE *out = open_file(opt_o);

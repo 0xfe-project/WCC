@@ -45,6 +45,21 @@ static int typed_statics(void) {
   return odd++ + past(&line, 64) + past(&block, 128);
 }
 
+static int aligned_statics(void) {
+  static char odd;
+  static _Alignas(64) char line[3];
+  static _Alignas(4096) int zero;
+  static _Alignas(256) int set = 5;
+  return odd++ + past(line, 64) + past(&zero, 4096) + past(&set, 256);
+}
+
+__attribute__((noinline)) static int aligned_lengths(int n) {
+  char odd[n];
+  _Alignas(128) char line[n];
+  _Alignas(64) int rows[n][n];
+  return past(odd, 1) + past(line, 128) + past(rows, 64) + (n > 1 ? aligned_lengths(n - 1) : 0);
+}
+
 __attribute__((noinline)) static int typed_locals(int depth) {
   char odd[3];
   _Alignas(32) int number;
@@ -89,6 +104,7 @@ int main(void) {
   printf("%d %d %d %d %d\n", odd_data, cache_line, shared_page, more_data, page);
   printf("%d %d %d\n", odd_local, local_line, odd_zero + more_zero + odd_local_zero);
   printf("%d\n", automatic(9));
+  printf("%d %d\n", aligned_statics(), aligned_lengths(7));
   printf("%d %d %d %d\n", typed_globals(), typed_statics(), typed_locals(7), typed_lengths(7));
   return 0;
 }

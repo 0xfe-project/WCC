@@ -1410,9 +1410,30 @@ static E *extract_bits(E *unit, Type *ty, int bit_offset, int bit_width) {
   return as_type(v, ir_ty(ty));
 }
 
+static Type *bits_access_type(Node *node) {
+  Type *byte = qualify(ty_uchar, false, node->ty->is_volatile);
+  return node->member->bit_unit ? node->member->bit_unit : byte;
+}
+
+static E *load_spread_bits(Node *node, int base) {
+  Member *mem = node->member;
+  Type *byte = bits_access_type(node);
+  E *bits = NULL;
+  for (int at = 0; at * 8 < mem->bit_offset + mem->bit_width; at++) {
+    int shift = at * 8 - mem->bit_offset;
+    E *piece = as_type(gen_load(node, byte, e_addr(e_local((uint32_t)base, PTR_TY), at)), "U64");
+    piece = e_binary(shift < 0 ? "Shr" : "Shl", "U64", piece, as_type(e_i64(shift < 0 ? -shift : shift), "U64"));
+    bits = bits ? e_binary("Or", "U64", bits, piece) : piece;
+  }
+  return bits;
+}
+
 static E *load_bitfield(Node *node, E *addr) {
   Member *mem = node->member;
-  return extract_bits(gen_load(node, node->ty, addr), node->ty, mem->bit_offset, mem->bit_width);
+  if (mem->bit_unit)
+    return extract_bits(gen_load(node, bits_access_type(node), addr), node->ty, mem->bit_offset, mem->bit_width);
+  addr = to_temp(addr);
+  return extract_bits(load_spread_bits(node, addr->idx), node->ty, 0, mem->bit_width);
 }
 
 static E *wide_const(uint64_t v, const char *ty) {
@@ -2619,8 +2640,47 @@ static bool declares_vla(Node *block) {
   return false;
 }
 
+static bool holds_long_double(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return holds_long_double(ty->base);
+  if (is_aggregate(ty))
+    for (Member *mem = ty->members; mem; mem = mem->next)
+      if (holds_long_double(mem->ty))
+        return true;
+  return ty->kind == TY_LDOUBLE;
+}
+
+static bool exchanges_long_double(Type *ty) {
+  while (ty->kind == TY_PTR)
+    ty = ty->base;
+  return holds_long_double(ty);
+}
+
+static void refuse_long_double_in_c(Token *tok, Type *ty) {
+  if (target.ldouble_size > 8 && exchanges_long_double(ty))
+    error_tok(tok, "a long double passed between wcc and other C code is unsupported on this target: "
+                   "wcc computes with a double where the C ABI has a wider type");
+}
+
+static void refuse_long_double_signature(Token *tok, Type *fnty) {
+  refuse_long_double_in_c(tok, fnty->return_ty);
+  for (Type *param = fnty->params; param; param = param->next)
+    refuse_long_double_in_c(tok, param);
+}
+
+static void refuse_long_double_call(Node *node, Type *fnty) {
+  refuse_long_double_signature(node->tok, fnty);
+  Type *param = fnty->params;
+  for (Node *arg = node->args; arg; arg = arg->next) {
+    if (!param)
+      refuse_long_double_in_c(arg->tok, arg->ty);
+    param = param ? param->next : NULL;
+  }
+}
+
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
+  refuse_long_double_call(node, fnty);
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
   uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
   uint32_t base_sig = extern_funcs[ef_idx].sig;
@@ -2842,8 +2902,10 @@ static E *gen_call_holding_arguments(Node *node) {
     if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
       return gen_call_c_indirect(node);
   }
-  if (!direct && (native_link || target.kind == TGT_GPU64))
+  if (!direct && (native_link || target.kind == TGT_GPU64)) {
+    refuse_long_double_call(node, node->func_ty);
     return gen_call_c_indirect(node);
+  }
   uint32_t idx = 0;
   uint32_t type_idx = 0;
   if (direct) {
@@ -2969,6 +3031,29 @@ static E *gen_call_holding_arguments(Node *node) {
   return result;
 }
 
+static void store_bits(Node *place, int base, int at, int value) {
+  Member *mem = place->member;
+  Type *unit = bits_access_type(place);
+  const char *ity = ir_ty(unit);
+  int shift = at * 8 - mem->bit_offset;
+  uint64_t field = mem->bit_width >= 64 ? ~0ULL : (1ULL << mem->bit_width) - 1;
+  uint64_t mask = shift < 0 ? field << -shift : field >> shift;
+
+  E *bits = as_type(e_local((uint32_t)value, local_ty[value]), "U64");
+  bits = e_binary(shift < 0 ? "Shl" : "Shr", "U64", bits, as_type(e_i64(shift < 0 ? -shift : shift), "U64"));
+  E *put = e_binary("And", ity, as_type(bits, ity), wide_const(mask, ity));
+  E *kept = gen_load(place, unit, e_addr(e_local((uint32_t)base, local_ty[base]), at));
+  E *merged = e_binary("Or", ity, e_binary("And", ity, kept, wide_const(~mask, ity)), put);
+  E *stored = store_value(merged, mem_ty(unit));
+  E *addr = e_addr(e_local((uint32_t)base, local_ty[base]), at);
+  if (unit->is_volatile)
+    OP(nj_op_volatile_store(out, mem_ty(unit), addr, stored));
+  else
+    OP(nj_op_store(out, mem_ty(unit), addr, stored, 0, 0));
+  e_free(stored);
+  e_free(addr);
+}
+
 static bool is_promoted(Node *node) {
   return node->kind == ND_VAR && node->var->is_local && node->var->promoted >= 0;
 }
@@ -3066,6 +3151,9 @@ static E *gen_expr(Node *node) {
       return e_convert(oty, "I32", r);
     return r;
   }
+
+  case ND_FABS:
+    return e_unary("Abs", ir_ty(node->ty), gen_expr(node->lhs));
 
   // x != x is true only for a NaN, and the operand is read once.
   case ND_ISNAN: {
@@ -3411,30 +3499,11 @@ static E *gen_expr(Node *node) {
     set_local((uint32_t)t, val);
     e_free(val);
     if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-      // Read the unit, clear the field's bits, or the new value in, write it back
-      // (chibicc's merge, codegen.c:781). The value of the assignment is the value
-      // stored, not the merged word.
       Member *mem = node->lhs->member;
-      Type *mf = node->lhs->ty;
-      const char *ity = ir_ty(mf);
-      uint64_t field = mem->bit_width >= 64 ? ~0ULL : ((1ULL << mem->bit_width) - 1);
-      uint64_t mask = field << mem->bit_offset;
-      const char *aty = local_ty[addr->idx];
-      E *cur = gen_load(node->lhs, mf, e_local(addr->idx, aty));
-      E *keep = e_binary("And", ity, cur, wide_const(~mask, ity));
-      E *put = e_binary("Shl", ity,
-                        e_binary("And", ity, as_type(e_local((uint32_t)t, local_ty[t]), ity),
-                                 wide_const(field, ity)),
-                        wide_const(mem->bit_offset, ity));
-      E *merged = e_binary("Or", ity, keep, put);
-      E *msval = store_value(merged, mem_ty(mf));
-      if (mf->is_volatile)
-        OP(nj_op_volatile_store(out, mem_ty(mf), e_local(addr->idx, aty), msval));
-      else
-        OP(nj_op_store(out, mem_ty(mf), e_local(addr->idx, aty), msval, 0, 0));
-      e_free(msval);
+      for (int at = 0; at * 8 < mem->bit_offset + mem->bit_width; at += bits_access_type(node->lhs)->size)
+        store_bits(node->lhs, addr->idx, at, t);
       e_free(addr);
-      return extract_bits(e_local((uint32_t)t, local_ty[t]), mf, 0, mem->bit_width);
+      return extract_bits(e_local((uint32_t)t, local_ty[t]), node->lhs->ty, 0, mem->bit_width);
     }
     E *sval = store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty));
     if (node->lhs->ty->is_volatile)
@@ -4293,6 +4362,8 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
+  if (native_link && opt_c && !fn->is_static)
+    refuse_long_double_signature(fn->tok, fn->ty);
   if (native_link && frame_size) {
     int align = frame_align(fn);
     int reserved = frame_size + align - NATIVE_STACK_ALIGN;
