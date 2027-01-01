@@ -287,6 +287,34 @@ fn target_spec(kind: TargetKind) -> Result<TargetSpec> {
     }
 }
 
+const MACHO_DATA_SECTIONS: usize = 200;
+
+fn bound_name(symbol: &DataSymbol) -> Option<&String> {
+    let referenced_by_own_name = symbol.weak && !symbol.is_local;
+    symbol
+        .bind_name
+        .as_ref()
+        .filter(|_| !referenced_by_own_name)
+}
+
+fn bindings_within(data_symbols: &[DataSymbol], is_bss: bool) -> Vec<(String, u64)> {
+    data_symbols
+        .iter()
+        .filter(|s| !s.is_tls && s.is_bss == is_bss)
+        .filter_map(|s| Some((bound_name(s)?.clone(), s.offset)))
+        .collect()
+}
+
+fn name_section_start(artifact: &mut CompiledArtifact, name: &str, section: SectionId) {
+    let symbols = &artifact.object.symbols;
+    if !symbols
+        .iter()
+        .any(|s| s.section == section && s.offset == 0)
+    {
+        artifact.define_data_symbol(name, section, 0, 0, SymbolLinkage::Local);
+    }
+}
+
 fn compile(
     input: &[u8],
     emit_obj_only: bool,
@@ -304,10 +332,13 @@ fn compile(
     let target_kind = m.target_layout.target;
     let target = target_spec(target_kind)?;
     let mut sections = Vec::new();
-    let split_data = data_symbols
+    let named_objects = data_symbols
         .iter()
-        .any(|s| !s.is_tls && s.bind_name.is_some())
-        && !matches!(target.os, TargetOs::Darwin | TargetOs::Ios);
+        .filter(|s| !s.is_tls && s.bind_name.is_some())
+        .count();
+    let split_data = named_objects > 0
+        && (named_objects <= MACHO_DATA_SECTIONS
+            || !matches!(target.os, TargetOs::Darwin | TargetOs::Ios));
 
     enum SecTag {
         MonolithicData,
@@ -342,11 +373,7 @@ fn compile(
             } else {
                 format!(".data.{}", ds.name)
             };
-            let bind_opt = if !ds.is_local && ds.weak {
-                None
-            } else {
-                Some(bname.clone())
-            };
+            let bind_opt = bound_name(ds).cloned();
             if ds.is_bss {
                 sections.push(StaticDataInput::bss(sec_name, align, ds.size, bind_opt));
             } else {
@@ -387,21 +414,16 @@ fn compile(
             || data_symbols.iter().any(|s| !s.is_tls && s.is_bss)
             || m.extern_globals.iter().any(|g| g.name == "__wcc_bss");
         if need_data {
-            sections.push(StaticDataInput::data(
-                ".data",
-                16,
-                data,
-                Some("__wcc_data".into()),
-            ));
+            let mut section = StaticDataInput::data(".data", 16, data, Some("__wcc_data".into()));
+            section.symbol_bindings = bindings_within(&data_symbols, false);
+            sections.push(section);
             sec_tags.push(SecTag::MonolithicData);
         }
         if need_bss {
-            sections.push(StaticDataInput::bss(
-                ".bss",
-                16,
-                bss_size.max(16),
-                Some("__wcc_bss".into()),
-            ));
+            let mut section =
+                StaticDataInput::bss(".bss", 16, bss_size.max(16), Some("__wcc_bss".into()));
+            section.symbol_bindings = bindings_within(&data_symbols, true);
+            sections.push(section);
             sec_tags.push(SecTag::MonolithicBss);
         }
     }
@@ -443,7 +465,7 @@ fn compile(
     let mut tbss_sec_id = None;
     let mut split_sec_by_ds: std::collections::HashMap<usize, SectionId> =
         std::collections::HashMap::new();
-    let mut bind_to_sec: std::collections::HashMap<String, SectionId> =
+    let mut bind_to_place: std::collections::HashMap<String, (SectionId, u64)> =
         std::collections::HashMap::new();
     let mut split_data_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
     let mut split_bss_ranges: Vec<(u64, u64, SectionId)> = Vec::new();
@@ -459,7 +481,7 @@ fn compile(
                 split_sec_by_ds.insert(ds_idx, sid);
                 let ds = &data_symbols[ds_idx];
                 if let Some(ref bname) = ds.bind_name {
-                    bind_to_sec.insert(bname.clone(), sid);
+                    bind_to_place.insert(bname.clone(), (sid, 0));
                 }
                 if ds.size > 0 {
                     if ds.is_bss {
@@ -468,6 +490,14 @@ fn compile(
                         split_data_ranges.push((ds.offset, ds.offset + ds.size, sid));
                     }
                 }
+            }
+        }
+    }
+    if !split_data {
+        for (is_bss, section) in [(false, data_sec_id), (true, bss_sec_id)] {
+            let Some(section) = section else { continue };
+            for (name, offset) in bindings_within(&data_symbols, is_bss) {
+                bind_to_place.insert(name, (section, offset));
             }
         }
     }
@@ -557,11 +587,8 @@ fn compile(
                 RelocTarget::LocalSymbol(sym_id)
             }
             DataRelocTarget::ExternSymbol(name) => {
-                if let Some(&tsec) = bind_to_sec.get(&name) {
-                    RelocTarget::SectionOffset {
-                        section: tsec,
-                        offset: 0,
-                    }
+                if let Some(&(section, offset)) = bind_to_place.get(&name) {
+                    RelocTarget::SectionOffset { section, offset }
                 } else {
                     let ext_id = artifact.intern_extern_symbol(&name, ExternSymbolKind::Data);
                     RelocTarget::ExternSymbol(ext_id)
@@ -596,6 +623,14 @@ fn compile(
                 data_sec_id.ok_or("Data symbol without .data section")?
             };
             artifact.define_data_symbol(&ds.name, sec, ds.offset, ds.size, linkage);
+        }
+    }
+
+    if matches!(target.os, TargetOs::Darwin | TargetOs::Ios) {
+        for (name, section) in [("__wcc_data", data_sec_id), ("__wcc_bss", bss_sec_id)] {
+            if let Some(section) = section {
+                name_section_start(&mut artifact, name, section);
+            }
         }
     }
 

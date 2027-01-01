@@ -99,6 +99,39 @@ printf '#include "once.h"\nint first(void); int main(void) { return first() + PA
 check "#pragma once holds for one source, not for the command" "$wcc" --target=native once1.c once2.c -o once
 check "both sources saw the header" exits 4 ./once
 
+data_program() {
+  echo 'extern int shared_value; int answer = 42; static int hidden = 7; int zeros[4]; static int hidden_zeros[4];'
+  echo '__attribute__((weak)) int replaceable = 5; int unused_object[64] = {1};'
+  for ((i = 0; i < $1; i++)); do echo "int object$i = $i; static int *pointer$i = &object$i; int zero$i;"; done
+  echo 'int *to_answer = &answer, *to_hidden = &hidden, *to_zero = &zeros[2], *to_hidden_zero = &hidden_zeros[3];'
+  echo 'int *to_replaceable = &replaceable, *to_shared = &shared_value;'
+  echo 'int main(void) {'
+  echo '  zeros[2] = 3; hidden_zeros[3] = 4; hidden++; replaceable++;'
+  echo '  if (*to_answer != 42 || *to_hidden != 8 || *to_zero != 3 || *to_hidden_zero != 4) return 1;'
+  echo '  if (*to_replaceable != 6 || *to_shared != 9 || shared_value != 9) return 2;'
+  for ((i = 0; i < $1; i++)); do echo "  zero$i = $i; if (object$i != $i || *pointer$i != zero$i) return 3;"; done
+  echo '  return answer; }'
+}
+echo 'int shared_value = 9;' >shared_value.c
+"$host_cc" -c shared_value.c -o shared_value.o
+echo 'static int *first; int exported; int *pointer = &exported; int main(void) { return *pointer; }' >start.c
+check "zero data that begins with a static object compiles" "$wcc" -c start.c -o start.o
+check "it links" "$host_cc" start.o -o start
+check "it runs" exits 0 ./start
+strip_dead=-Wl,--gc-sections
+[ "$(uname)" = Darwin ] && strip_dead=-Wl,-dead_strip
+for count in 0 20 300; do
+  data_program $count >data.c
+  for level in 0 2; do
+    check "-fdata-sections with $count more objects, -O$level" "$wcc" -O$level -c -fdata-sections data.c -o data.o
+    check "it links ($count, -O$level)" "$host_cc" "$strip_dead" data.o shared_value.o -o data
+    check "it runs ($count, -O$level)" exits 42 ./data
+    if [ $count != 300 ]; then
+      check "the unused object is stripped ($count, -O$level)" sh -c '! nm data | grep -q unused_object'
+    fi
+  done
+done
+
 mkdir -p inc
 echo '#define FORTY 40' >inc/forty.h
 echo '#define TWO 2' >'two parts.h'
