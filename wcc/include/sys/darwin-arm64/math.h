@@ -16,6 +16,13 @@ typedef double double_t;
 #define FP_SUBNORMAL 5
 #define FP_NORMAL    4
 
+#define FP_ILOGB0   (-2147483647 - 1)
+#define FP_ILOGBNAN (-2147483647 - 1)
+
+#define MATH_ERRNO       1
+#define MATH_ERREXCEPT   2
+#define math_errhandling MATH_ERREXCEPT
+
 #define M_E        2.7182818284590452354
 #define M_LOG2E    1.4426950408889634074
 #define M_LOG10E   0.43429448190325182765
@@ -181,5 +188,57 @@ long double sinl(long double x);
 long double cosl(long double x);
 long double tanl(long double x);
 long double atan2l(long double y, long double x);
+long double acosl(long double x);
+long double asinl(long double x);
+long double atanl(long double x);
+long double acoshl(long double x);
+long double asinhl(long double x);
+long double atanhl(long double x);
+long double coshl(long double x);
+long double sinhl(long double x);
+long double tanhl(long double x);
+long double exp2l(long double x);
+long double expm1l(long double x);
+long double log10l(long double x);
+long double log1pl(long double x);
+long double log2l(long double x);
+long double logbl(long double x);
+long double cbrtl(long double x);
+long double erfl(long double x);
+long double erfcl(long double x);
+long double lgammal(long double x);
+long double tgammal(long double x);
+long double nearbyintl(long double x);
+long double rintl(long double x);
+long double hypotl(long double x, long double y);
+long double remainderl(long double x, long double y);
+long double nextafterl(long double x, long double y);
+long double fdiml(long double x, long double y);
+long double fmaxl(long double x, long double y);
+long double fminl(long double x, long double y);
+int ilogbl(long double x);
+long lrintl(long double x);
+long long llrintl(long double x);
+long lroundl(long double x);
+long long llroundl(long double x);
+long double modfl(long double x, long double *iptr);
+long double remquol(long double x, long double y, int *quo);
+long double fmal(long double x, long double y, long double z);
+long double nanl(const char *tagp);
+double scalbln(double x, long n);
+float scalblnf(float x, long n);
+long double scalblnl(long double x, long n);
+double nexttoward(double x, long double y);
+float nexttowardf(float x, long double y);
+long double nexttowardl(long double x, long double y);
+
+double j0(double x);
+double j1(double x);
+double jn(int n, double x);
+double y0(double x);
+double y1(double x);
+double yn(int n, double x);
+double lgamma_r(double x, int *sign);
+extern int signgam;
 
 #endif

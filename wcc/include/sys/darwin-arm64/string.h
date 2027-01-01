@@ -2,11 +2,13 @@
 #define _WCC_DARWIN_STRING_H
 
 #include <stddef.h>
+#include <strings.h>
 
 void *memcpy(void *restrict dest, const void *restrict src, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
 void *memset(void *s, int c, size_t n);
 int memcmp(const void *s1, const void *s2, size_t n);
+int memset_s(void *s, size_t size, int c, size_t n);
 void *memchr(const void *s, int c, size_t n);
 void *memccpy(void *restrict dest, const void *restrict src, int c, size_t n);
 void *memmem(const void *haystack, size_t haystacklen,
@@ -30,6 +32,7 @@ size_t strcspn(const char *s, const char *reject);
 size_t strspn(const char *s, const char *accept);
 char *strpbrk(const char *s, const char *accept);
 char *strstr(const char *haystack, const char *needle);
+char *strnstr(const char *haystack, const char *needle, size_t len);
 char *strcasestr(const char *haystack, const char *needle);
 char *strtok(char *restrict str, const char *restrict delim);
 char *strtok_r(char *restrict str, const char *restrict delim, char **restrict saveptr);
