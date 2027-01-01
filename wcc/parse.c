@@ -834,7 +834,8 @@ static void reject_static_vla(Type *ty) {
 }
 
 static void reject_redeclaration(Token *name) {
-  if (hashmap_get2(&scope->vars, name->loc, name->len))
+  VarScope *previous = hashmap_get2(&scope->vars, name->loc, name->len);
+  if (previous && previous->var)
     error_tok(name, "redeclaration in the same scope");
 }
 
@@ -1995,6 +1996,11 @@ static Type *builtin_va_list_type(void) {
   // a pointer would make both copies share one position.
   ty = elem;
   return ty;
+}
+
+static bool is_va_list_array(Type *ty) {
+  return ty->kind == TY_STRUCT && target.kind != TGT_LINUX_ARM64 &&
+         is_compatible(ty, builtin_va_list_type());
 }
 
 static bool is_typename(Token *tok) {
@@ -4023,6 +4029,9 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
       error_tok(tok, "too many arguments");
 
     if (param_ty) {
+      if (param_ty->kind == TY_PTR && is_va_list_array(arg->ty))
+        arg = new_unary(ND_ADDR, arg, arg->tok);
+      add_type(arg);
       require_assignable(param_ty, arg);
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
