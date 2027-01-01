@@ -129,9 +129,9 @@ for (const name of benches) {
   if (!existsSync(src)) throw new Error(`no such benchmark: ${name}`);
   const module = join(work, `${name}.nir`);
   if (rebuild || !existsSync(module)) {
-    const units = sh("bash", ["-c", `. ${join("njvm-cc", "test", "libc-units.sh")}; libc_units ${join("njvm-cc-libc")}; echo "$units"`])
+    const units = sh("bash", ["-c", `. ${join("wcc", "test", "libc-units.sh")}; libc_units ${join("wcc-libc")}; echo "$units"`])
       .stdout.trim().split(/\s+/).filter(Boolean);
-    sh(join(root, "njvm-cc", "wcc"), ["-o", module, ...units, join("njvm-cc", "bench", `${name}.c`)]);
+    sh(join(root, "wcc", "wcc"), ["-o", module, ...units, join("wcc", "bench", `${name}.c`)]);
   }
   const dumpDir = join(work, `dump-${name}`);
   rmSync(dumpDir, { recursive: true, force: true });

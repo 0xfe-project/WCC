@@ -429,6 +429,7 @@ struct Node {
   // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
   bool yields_new;
+  Node *postfix_assign;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;
@@ -541,6 +542,7 @@ extern Type *ty_int;
 extern Type *ty_long;
 extern Type *ty_llong;
 extern Type *ty_int128;
+extern bool program_names_int128;
 
 extern Type *ty_uchar;
 extern Type *ty_ushort;

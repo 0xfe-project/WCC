@@ -1464,9 +1464,36 @@ static const char *binary_op_name(NodeKind kind) {
   }
 }
 
+static bool is_32bit_integer(const char *ty) {
+  return !strcmp(ty, "I32") || !strcmp(ty, "U32");
+}
+
+static bool is_64bit_integer(const char *ty) {
+  return !strcmp(ty, "I64") || !strcmp(ty, "U64");
+}
+
+static E *convert_integer_const(E *e, const char *want) {
+  bool from_32 = e->kind == E_CONST_I32 && is_32bit_integer(e->ty);
+  bool from_64 = e->kind == E_CONST_I64 && is_64bit_integer(e->ty);
+  if (from_32 && is_64bit_integer(want)) {
+    e->kind = E_CONST_I64;
+    e->val = !strcmp(e->ty, "U32") ? (int64_t)(uint32_t)e->val : (int32_t)e->val;
+  } else if (from_64 && is_32bit_integer(want)) {
+    e->kind = E_CONST_I32;
+    e->val = (int32_t)e->val;
+  } else if (!(from_32 && is_32bit_integer(want)) && !(from_64 && is_64bit_integer(want))) {
+    return NULL;
+  }
+  e->ty = want;
+  return e;
+}
+
 static E *as_type(E *e, const char *want) {
   if (!strcmp(e->ty, want))
     return e;
+  E *folded = convert_integer_const(e, want);
+  if (folded)
+    return folded;
   return e_convert(e->ty, want, e);
 }
 
@@ -1495,11 +1522,34 @@ static E *zero_of(const char *ty) {
 // The C truth value of a scalar, as an i32: is it non-zero. A comparison yields an
 // i32 whatever type it reads, and a NaN compares unequal to zero, which is the
 // answer C wants.
+static const char *opposite_comparison(E *v) {
+  if (v->kind != E_BINARY)
+    return NULL;
+  if (!strcmp(v->op, "Eq"))
+    return "Ne";
+  if (!strcmp(v->op, "Ne"))
+    return "Eq";
+  if (!strcmp(v->op_ty, "F32") || !strcmp(v->op_ty, "F64"))
+    return NULL;
+  return !strcmp(v->op, "Lt")   ? "Ge"
+         : !strcmp(v->op, "Le") ? "Gt"
+         : !strcmp(v->op, "Gt") ? "Le"
+         : !strcmp(v->op, "Ge") ? "Lt"
+                                : NULL;
+}
+
 static E *truthy(E *v) {
+  if (opposite_comparison(v))
+    return v;
   return e_binary("Ne", v->ty, v, zero_of(v->ty));
 }
 
 static E *falsy(E *v) {
+  const char *opposite = opposite_comparison(v);
+  if (opposite) {
+    v->op = opposite;
+    return v;
+  }
   return e_binary("Eq", v->ty, v, zero_of(v->ty));
 }
 
@@ -1585,6 +1635,8 @@ static bool node_uses_i128(Node *n) {
 }
 
 static bool fn_uses_i128(Obj *fn) {
+  if (!program_names_int128)
+    return false;
   if (fn->ty && fn->ty->return_ty && fn->ty->return_ty->kind == TY_INT128)
     return true;
   for (Obj *v = fn->locals; v; v = v->next)
@@ -2748,6 +2800,21 @@ static E *gen_call(Node *node) {
   return result;
 }
 
+static bool is_promoted(Node *node) {
+  return node->kind == ND_VAR && node->var->is_local && node->var->promoted >= 0;
+}
+
+static E *gen_postfix_step(Node *assign) {
+  uint32_t var = (uint32_t)assign->lhs->var->promoted;
+  const char *ty = local_ty[var];
+  uint32_t before = (uint32_t)new_temp(ty);
+  set_local(before, e_local(var, ty));
+  E *after = as_type(gen_expr(assign->rhs), ty);
+  set_local(var, after);
+  e_free(after);
+  return e_local(before, ty);
+}
+
 static E *gen_expr(Node *node) {
   if (!node)
     return e_i32(0);
@@ -3245,6 +3312,8 @@ static E *gen_expr(Node *node) {
       e_free(gen_expr(node->lhs));
       return e_i32(0);
     }
+    if (node->postfix_assign && is_promoted(node->postfix_assign->lhs))
+      return gen_postfix_step(node->postfix_assign);
     if (is_int128(node->ty) && is_int128(node->lhs->ty))
       return gen_expr(node->lhs);
     if (is_int128(node->ty))
@@ -3308,6 +3377,117 @@ static E *gen_expr(Node *node) {
   default:
     unsupported(node->tok, "this expression");
   }
+}
+
+typedef struct {
+  uint64_t begin;
+  uint64_t end;
+  uint32_t label;
+} CaseRange;
+
+typedef struct {
+  int selector;
+  const char *ty;
+  uint64_t sign_bit;
+  uint32_t no_match;
+} Dispatch;
+
+enum { MAX_COMPARED_RANGES = 6 };
+
+static uint64_t switch_order(int64_t v, const char *ty, uint64_t sign_bit) {
+  if (!strcmp(ty, "I32"))
+    v = (int32_t)v;
+  else if (!strcmp(ty, "U32"))
+    v = (uint32_t)v;
+  return (uint64_t)v ^ sign_bit;
+}
+
+static int compare_case_ranges(const void *a, const void *b) {
+  uint64_t x = ((const CaseRange *)a)->begin, y = ((const CaseRange *)b)->begin;
+  return (x > y) - (x < y);
+}
+
+static E *dispatch_bound(Dispatch *d, uint64_t order) {
+  return switch_const((int64_t)(order ^ d->sign_bit), d->ty);
+}
+
+static uint32_t shared_case_label(Node *node) {
+  while (node->lhs && node->lhs->kind == ND_CASE)
+    node = node->lhs;
+  return case_id(node);
+}
+
+static int merge_adjacent_ranges(CaseRange *ranges, int n) {
+  int last = 0;
+  for (int i = 1; i < n; i++) {
+    if (ranges[i].label == ranges[last].label && ranges[i].begin == ranges[last].end + 1)
+      ranges[last].end = ranges[i].end;
+    else
+      ranges[++last] = ranges[i];
+  }
+  return n ? last + 1 : 0;
+}
+
+static void emit_range_tests(Dispatch *d, CaseRange *ranges, int n) {
+  for (int i = 0; i < n; i++) {
+    E *begin = dispatch_bound(d, ranges[i].begin);
+    if (ranges[i].begin == ranges[i].end) {
+      OP(nj_op_jmpif(out, e_binary("Eq", d->ty, e_local(d->selector, d->ty), begin), ranges[i].label));
+      continue;
+    }
+    bool wide = !strcmp(d->ty, "I64") || !strcmp(d->ty, "U64");
+    const char *unsigned_ty = wide ? "U64" : "U32";
+    E *above_begin = e_binary("Sub", unsigned_ty, as_type(e_local(d->selector, d->ty), unsigned_ty),
+                              as_type(begin, unsigned_ty));
+    E *length = switch_const((int64_t)(ranges[i].end - ranges[i].begin), unsigned_ty);
+    OP(nj_op_jmpif(out, e_binary("Le", unsigned_ty, above_begin, length), ranges[i].label));
+  }
+  OP(nj_op_jmp(out, d->no_match));
+}
+
+static void emit_dispatch(Dispatch *d, CaseRange *ranges, int n) {
+  if (n <= MAX_COMPARED_RANGES) {
+    emit_range_tests(d, ranges, n);
+    return;
+  }
+  int middle = n / 2;
+  uint32_t lower = fresh_label();
+  OP(nj_op_jmpif(out, e_binary("Lt", d->ty, e_local(d->selector, d->ty),
+                               dispatch_bound(d, ranges[middle].begin)), lower));
+  emit_dispatch(d, ranges + middle, n - middle);
+  OP(nj_op_label(out, lower));
+  emit_dispatch(d, ranges, middle);
+}
+
+static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint32_t no_match) {
+  int ncase = 0;
+  for (Node *n = node->case_next; n; n = n->case_next)
+    ncase++;
+  if (ncase <= MAX_COMPARED_RANGES)
+    return false;
+
+  Dispatch d = {selector, ty, 0, no_match};
+  if (!strcmp(ty, "I32") || !strcmp(ty, "I64"))
+    d.sign_bit = 1ull << 63;
+  CaseRange *ranges = malloc((size_t)ncase * sizeof(*ranges));
+  if (!ranges)
+    error("out of memory");
+  int count = 0;
+  for (Node *n = node->case_next; n; n = n->case_next) {
+    CaseRange range = {switch_order(n->begin, ty, d.sign_bit), switch_order(n->end, ty, d.sign_bit),
+                       shared_case_label(n)};
+    if (range.begin <= range.end)
+      ranges[count++] = range;
+  }
+  qsort(ranges, count, sizeof(*ranges), compare_case_ranges);
+
+  bool disjoint = true;
+  for (int i = 1; i < count; i++)
+    disjoint &= ranges[i - 1].end < ranges[i].begin;
+  if (disjoint)
+    emit_dispatch(&d, ranges, merge_adjacent_ranges(ranges, count));
+  free(ranges);
+  return disjoint;
 }
 
 // ───────────────────────── statements ─────────────────────────
@@ -3450,6 +3630,13 @@ static void gen_stmt_inner(Node *node) {
     if (node->default_case)
       add_case(node->default_case, fresh_label());
 
+    uint32_t no_match = node->default_case ? case_id(node->default_case) : l_end;
+    if (native_link && emit_sorted_dispatch(node, s_local, sty, no_match)) {
+      gen_stmt(node->then);
+      OP(nj_op_label(out, l_end));
+      return;
+    }
+
     for (Node *n = node->case_next; n; n = n->case_next) {
       uint32_t id = case_id(n);
       E *begin = switch_const(n->begin, sty);
@@ -3462,7 +3649,7 @@ static void gen_stmt_inner(Node *node) {
         OP(nj_op_jmpif(out, e_binary("And", "I32", ge, le), id));
       }
     }
-    OP(nj_op_jmp(out, node->default_case ? case_id(node->default_case) : l_end));
+    OP(nj_op_jmp(out, no_match));
 
     gen_stmt(node->then);
     OP(nj_op_label(out, l_end));
@@ -3939,9 +4126,10 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
       OP(nj_op_memorycopy(out, frame_addr(p->offset), e_local((uint32_t)i, local_ty[i]),
                           e_i32(p->ty->size)));
     } else if (p->promoted < 0) {
-      // A promoted parameter is already where it belongs, so there is no copy.
       OP(nj_op_store(out, mem_ty(p->ty), frame_addr(p->offset),
                      store_value(e_local((uint32_t)i, local_ty[i]), mem_ty(p->ty)), 0, 0));
+    } else if (p->ty->size < 4) {
+      set_local((uint32_t)i, to_narrow(e_local((uint32_t)i, local_ty[i]), p->ty));
     }
     i++;
   }

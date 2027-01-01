@@ -8,6 +8,7 @@ Type *ty_short = &(Type){TY_SHORT, 2, 2};
 Type *ty_int = &(Type){TY_INT, 4, 4};
 Type *ty_long = &(Type){TY_LONG, 4, 4};
 Type *ty_llong = &(Type){TY_LLONG, 8, 8};
+bool program_names_int128;
 Type *ty_int128 = &(Type){TY_INT128, 16, 16};
 
 Type *ty_uchar = &(Type){TY_CHAR, 1, 1, true};

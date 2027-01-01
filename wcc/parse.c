@@ -675,9 +675,11 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     case INT128:
     case SIGNED + INT128:
       ty = ty_int128;
+      program_names_int128 = true;
       break;
     case UNSIGNED + INT128:
       ty = ty_uint128;
+      program_names_int128 = true;
       break;
     case FLOAT:
       ty = ty_float;
@@ -3545,12 +3547,54 @@ static Node *struct_ref(Node *node, Token *tok) {
   return node;
 }
 
-// Convert A++ to `(typeof A)((A += 1) - 1)`
+static Node *same_place(Node *node, Obj *addr, Token *tok) {
+  Node *place = new_unary(ND_DEREF, new_var_node(addr, tok), tok);
+  if (node->kind != ND_MEMBER)
+    return place;
+  place = new_unary(ND_MEMBER, place, tok);
+  place->member = node->member;
+  return place;
+}
+
+static Node *step_saving_old_value(Node *node, Token *tok, int addend) {
+  Type *value_ty = copy_type(node->ty);
+  value_ty->is_volatile = false;
+  Obj *old = new_lvar("", value_ty);
+
+  Node *take_addr = NULL;
+  Node *read = node;
+  Node *write;
+  if (node->kind == ND_VAR && node->var->is_local) {
+    write = new_var_node(node->var, tok);
+  } else {
+    Node *object = node->kind == ND_MEMBER ? node->lhs : node;
+    Obj *addr = new_lvar("", pointer_to(object->ty));
+    take_addr = new_binary(ND_ASSIGN, new_var_node(addr, tok),
+                           new_unary(ND_ADDR, object, tok), tok);
+    read = same_place(node, addr, tok);
+    write = same_place(node, addr, tok);
+  }
+
+  Node *save = new_binary(ND_ASSIGN, new_var_node(old, tok), read, tok);
+  Node *step = new_binary(ND_ASSIGN, write,
+                          new_add(new_var_node(old, tok), new_num(addend, tok), tok), tok);
+  Node *result = new_binary(ND_COMMA, save,
+                            new_binary(ND_COMMA, step, new_var_node(old, tok), tok), tok);
+  result = take_addr ? new_binary(ND_COMMA, take_addr, result, tok) : result;
+  return new_cast(result, node->ty);
+}
+
 static Node *new_inc_dec(Node *node, Token *tok, int addend) {
   add_type(node);
-  return new_cast(new_add(to_assign(new_add(node, new_num(addend, tok), tok)),
-                          new_num(-addend, tok), tok),
-                  node->ty);
+  bool is_bitfield = node->kind == ND_MEMBER && node->member->is_bitfield;
+  if ((is_flonum(node->ty) || node->ty->kind == TY_BOOL || is_bitfield) && !node->ty->is_atomic)
+    return step_saving_old_value(node, tok, addend);
+
+  Node *step = to_assign(new_add(node, new_num(addend, tok), tok));
+  Node *value_before = new_cast(new_add(step, new_num(-addend, tok), tok), node->ty);
+  if (step->kind == ND_ASSIGN)
+    value_before->postfix_assign = step;
+  return value_before;
 }
 
 // postfix = "(" type-name ")" "{" initializer-list "}"
@@ -3990,6 +4034,7 @@ static Node *widened_overflow(int operation, Node *lhs, Node *rhs, Node *result,
   NodeKind kind = operation == OVF_ADD ? ND_ADD : operation == OVF_SUB ? ND_SUB : ND_MUL;
   Type *narrow = result->ty->base;
   Obj *where = new_lvar("", result->ty);
+  program_names_int128 = true;
   Obj *exact = new_lvar("", ty_int128);
   Node *point = new_binary(ND_ASSIGN, new_var_node(where, tok), result, tok);
   Node *compute = new_binary(ND_ASSIGN, new_var_node(exact, tok),
@@ -4808,6 +4853,23 @@ static void note_place(Node *node) {
   }
 }
 
+static bool designates_local(Node *node) {
+  switch (node->kind) {
+  case ND_VAR:
+    return node->var->is_local;
+  case ND_MEMBER:
+    return designates_local(node->lhs);
+  case ND_DEREF:
+    return false;
+  default:
+    return true;
+  }
+}
+
+static bool is_address_of_local(Node *node) {
+  return node && node->kind == ND_ADDR && designates_local(node->lhs);
+}
+
 static void note_escapes_list(Node *node) {
   for (; node; node = node->next)
     note_escapes(node);
@@ -4818,8 +4880,7 @@ static void note_escapes(Node *node) {
     return;
 
   if ((node->kind == ND_ADD || node->kind == ND_SUB) &&
-      ((node->lhs && node->lhs->kind == ND_ADDR) ||
-       (node->rhs && node->rhs->kind == ND_ADDR)))
+      (is_address_of_local(node->lhs) || is_address_of_local(node->rhs)))
     addr_in_arithmetic = true;
 
   if (node->kind == ND_ADDR || (node->kind == ND_ASSIGN && node->lhs &&
@@ -4849,6 +4910,7 @@ void mark_escapes(Obj *fn) {
 
   addr_in_arithmetic = false;
   note_escapes(fn->body);
+  bool gc_scans_shadow_stack = target.kind != TGT_GPU64 && !native_link;
 
   for (Obj *var = fn->locals; var; var = var->next) {
     Type *ty = var->ty;
@@ -4860,12 +4922,10 @@ void mark_escapes(Obj *fn) {
     // (that is what makes it atomic), and a narrow integer is stored through a
     // store of its own width, which is where its truncation happens -- a wasm
     // local of the word size would lose it.
-    // Pointer locals stay in linear memory as well: the conservative GC scans
-    // Wasm's shadow stack, not engine-held Wasm locals.
-    if ((ty->kind == TY_PTR && target.kind != TGT_GPU64 && strcmp(var->name, "__alloca_size__") != 0) ||
+    if ((ty->kind == TY_PTR && gc_scans_shadow_stack && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
         ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic || ty->is_volatile ||
-        (ty->size != 4 && ty->size != 8))
+        (ty->size != 4 && ty->size != 8 && !(native_link && is_integer(ty) && ty->size < 4)))
       var->in_frame = true;
     // The objects the compiler builds for itself are read and written through
     // addresses codegen constructs directly, never by naming them.
