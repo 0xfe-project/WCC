@@ -3545,12 +3545,54 @@ static Node *struct_ref(Node *node, Token *tok) {
   return node;
 }
 
-// Convert A++ to `(typeof A)((A += 1) - 1)`
+static Node *same_place(Node *node, Obj *addr, Token *tok) {
+  Node *place = new_unary(ND_DEREF, new_var_node(addr, tok), tok);
+  if (node->kind != ND_MEMBER)
+    return place;
+  place = new_unary(ND_MEMBER, place, tok);
+  place->member = node->member;
+  return place;
+}
+
+static Node *step_saving_old_value(Node *node, Token *tok, int addend) {
+  Type *value_ty = copy_type(node->ty);
+  value_ty->is_volatile = false;
+  Obj *old = new_lvar("", value_ty);
+
+  Node *take_addr = NULL;
+  Node *read = node;
+  Node *write;
+  if (node->kind == ND_VAR && node->var->is_local) {
+    write = new_var_node(node->var, tok);
+  } else {
+    Node *object = node->kind == ND_MEMBER ? node->lhs : node;
+    Obj *addr = new_lvar("", pointer_to(object->ty));
+    take_addr = new_binary(ND_ASSIGN, new_var_node(addr, tok),
+                           new_unary(ND_ADDR, object, tok), tok);
+    read = same_place(node, addr, tok);
+    write = same_place(node, addr, tok);
+  }
+
+  Node *save = new_binary(ND_ASSIGN, new_var_node(old, tok), read, tok);
+  Node *step = new_binary(ND_ASSIGN, write,
+                          new_add(new_var_node(old, tok), new_num(addend, tok), tok), tok);
+  Node *result = new_binary(ND_COMMA, save,
+                            new_binary(ND_COMMA, step, new_var_node(old, tok), tok), tok);
+  result = take_addr ? new_binary(ND_COMMA, take_addr, result, tok) : result;
+  return new_cast(result, node->ty);
+}
+
 static Node *new_inc_dec(Node *node, Token *tok, int addend) {
   add_type(node);
-  return new_cast(new_add(to_assign(new_add(node, new_num(addend, tok), tok)),
-                          new_num(-addend, tok), tok),
-                  node->ty);
+  bool is_bitfield = node->kind == ND_MEMBER && node->member->is_bitfield;
+  if ((is_flonum(node->ty) || node->ty->kind == TY_BOOL || is_bitfield) && !node->ty->is_atomic)
+    return step_saving_old_value(node, tok, addend);
+
+  Node *step = to_assign(new_add(node, new_num(addend, tok), tok));
+  Node *value_before = new_cast(new_add(step, new_num(-addend, tok), tok), node->ty);
+  if (step->kind == ND_ASSIGN)
+    value_before->postfix_assign = step;
+  return value_before;
 }
 
 // postfix = "(" type-name ")" "{" initializer-list "}"

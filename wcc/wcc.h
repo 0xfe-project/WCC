@@ -429,6 +429,7 @@ struct Node {
   // "Xchg"). The GNU builtins differ only in this name.
   const char *atomic_op;
   bool yields_new;
+  Node *postfix_assign;
   Node *cas_addr;
   Node *cas_old;
   Node *cas_new;

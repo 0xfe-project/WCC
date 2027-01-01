@@ -2748,6 +2748,21 @@ static E *gen_call(Node *node) {
   return result;
 }
 
+static bool is_promoted(Node *node) {
+  return node->kind == ND_VAR && node->var->is_local && node->var->promoted >= 0;
+}
+
+static E *gen_postfix_step(Node *assign) {
+  uint32_t var = (uint32_t)assign->lhs->var->promoted;
+  const char *ty = local_ty[var];
+  uint32_t before = (uint32_t)new_temp(ty);
+  set_local(before, e_local(var, ty));
+  E *after = as_type(gen_expr(assign->rhs), ty);
+  set_local(var, after);
+  e_free(after);
+  return e_local(before, ty);
+}
+
 static E *gen_expr(Node *node) {
   if (!node)
     return e_i32(0);
@@ -3245,6 +3260,8 @@ static E *gen_expr(Node *node) {
       e_free(gen_expr(node->lhs));
       return e_i32(0);
     }
+    if (node->postfix_assign && is_promoted(node->postfix_assign->lhs))
+      return gen_postfix_step(node->postfix_assign);
     if (is_int128(node->ty) && is_int128(node->lhs->ty))
       return gen_expr(node->lhs);
     if (is_int128(node->ty))
