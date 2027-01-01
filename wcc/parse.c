@@ -3704,11 +3704,6 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
         p = p->next;
         continue;
       }
-      // An array decays to its address here, as it does everywhere else; a
-      // struct or union through "..." has no convention yet.
-      if (arg->ty->kind == TY_STRUCT || arg->ty->kind == TY_UNION ||
-          arg->ty->kind == TY_VLA)
-        error_tok(arg->tok, "a struct, union or variable-length array passed through \"...\"");
       nextra++;
       bytes += 16 + align_to(arg->ty->size, 8);
     }

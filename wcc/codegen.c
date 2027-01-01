@@ -2397,6 +2397,10 @@ static Type *vararg_promoted(Type *ty) {
 // rounded to eight bytes, and a wider alignment pads before it.
 static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
   E *addr = e_addr(frame_addr(vb->offset), off);
+  if (is_aggregate(ty) && ty->kind != TY_ARRAY) {
+    OP(nj_op_memorycopy(out, addr, val, e_i32(ty->size)));
+    return;
+  }
   // An address — a pointer, or an array that decayed to one — is 32 bits wide in
   // a 64-bit slot, and va_arg reads the whole slot as a pointer, so the upper
   // half has to be a defined zero.
@@ -2830,7 +2834,7 @@ static E *gen_call_holding_arguments(Node *node) {
       val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
                                 : e_convert("F32", "F64", val);
     }
-    int align = pty->align < 8 ? 8 : pty->align;
+    int align = pty->align > 8 ? 16 : 8;
     slot = align_to(slot, align);
     store_va_arg(vb, slot, pty, val);
     slot += align_to(pty->size, 8);
