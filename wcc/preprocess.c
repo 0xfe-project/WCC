@@ -128,7 +128,7 @@ struct Hideset {
 static HashMap macros;
 static CondIncl *cond_incl;
 static HashMap pragma_once;
-static int include_next_idx;
+static bool in_condition;
 
 static Token *preprocess2(Token *tok);
 static Macro *find_macro(Token *tok);
@@ -303,51 +303,42 @@ static Token *new_num_token(int val, Token *tmpl) {
   return tokenize(new_file(tmpl->file->name, tmpl->file->file_no, buf));
 }
 
-static Token *read_const_expr(Token **rest, Token *tok) {
-  tok = copy_line(rest, tok);
+static Token *defined_operator(Token *tok) {
+  Token *start = tok;
+  bool has_paren = consume(&tok, tok->next, "(");
 
-  Token head = {};
-  Token *cur = &head;
+  if (tok->kind != TK_IDENT)
+    error_tok(start, "macro name must be an identifier");
+  Token *value = new_num_token(find_macro(tok) ? 1 : 0, start);
+  tok = tok->next;
 
-  while (tok->kind != TK_EOF) {
-    // "defined(foo)" or "defined foo" becomes "1" if macro "foo"
-    // is defined. Otherwise "0".
-    if (equal(tok, "defined")) {
-      Token *start = tok;
-      bool has_paren = consume(&tok, tok->next, "(");
-
-      if (tok->kind != TK_IDENT)
-        error_tok(start, "macro name must be an identifier");
-      Macro *m = find_macro(tok);
-      tok = tok->next;
-
-      if (has_paren)
-        tok = skip(tok, ")");
-
-      cur = cur->next = new_num_token(m ? 1 : 0, start);
-      continue;
-    }
-
-    cur = cur->next = tok;
-    tok = tok->next;
-  }
-
-  cur->next = tok;
-  return head.next;
+  if (has_paren)
+    tok = skip(tok, ")");
+  value->next = tok;
+  return value;
 }
 
-static long eval_const_expr(Token **rest, Token *tok) {
+static Token *preprocess_condition(Token *tok) {
+  bool outer = in_condition;
+  in_condition = true;
+  tok = preprocess2(tok);
+  in_condition = outer;
+  return tok;
+}
+
+static void widen_to_intmax(Token *tok) {
+  for (Token *t = tok; t->kind != TK_EOF; t = t->next)
+    if (t->kind == TK_NUM && is_integer(t->ty))
+      t->ty = t->ty->is_unsigned && t->ty->size >= 4 ? ty_ullong : ty_llong;
+}
+
+static bool eval_condition(Token **rest, Token *tok) {
   Token *start = tok;
-  Token *expr = read_const_expr(rest, tok->next);
-  expr = preprocess2(expr);
+  Token *expr = preprocess_condition(copy_line(rest, tok->next));
 
   if (expr->kind == TK_EOF)
     error_tok(start, "no expression");
 
-  // [https://www.sigbus.info/n1570#6.10.1p4] The standard requires
-  // we replace remaining non-macro identifiers with "0" before
-  // evaluating a constant expression. For example, `#if foo` is
-  // equivalent to `#if 0` if foo is not defined.
   for (Token *t = expr; t->kind != TK_EOF; t = t->next) {
     if (t->kind == TK_IDENT) {
       Token *next = t->next;
@@ -356,14 +347,14 @@ static long eval_const_expr(Token **rest, Token *tok) {
     }
   }
 
-  // Convert pp-numbers to regular numbers
   convert_pp_tokens(expr);
+  widen_to_intmax(expr);
 
   Token *rest2;
-  long val = const_expr(&rest2, expr);
+  bool holds = const_expr(&rest2, expr) != 0;
   if (rest2->kind != TK_EOF)
     error_tok(rest2, "extra token");
-  return val;
+  return holds;
 }
 
 static CondIncl *push_cond_incl(Token *tok, bool included) {
@@ -459,7 +450,7 @@ static MacroArg *read_macro_arg_one(Token **rest, Token *tok, bool read_rest) {
       Token *hash = tok;
       Token *dir  = tok->next;   /* the directive keyword */
       if (equal(dir, "if")) {
-        long val = eval_const_expr(&dir, dir);
+        bool val = eval_condition(&dir, dir);
         push_cond_incl(hash, val);
         tok = val ? dir : skip_cond_incl(dir);
         continue;
@@ -484,7 +475,7 @@ static MacroArg *read_macro_arg_one(Token **rest, Token *tok, bool read_rest) {
         if (!cond_incl || cond_incl->ctx == IN_ELSE)
           error_tok(hash, "stray #elif");
         cond_incl->ctx = IN_ELIF;
-        if (!cond_incl->included && eval_const_expr(&dir, dir))
+        if (!cond_incl->included && eval_condition(&dir, dir))
           cond_incl->included = true;
         else
           dir = skip_cond_incl(dir);
@@ -889,15 +880,27 @@ char *search_include_paths(char *filename) {
     if (!source_exists(path))
       continue;
     hashmap_put(&cache, filename, path);
-    include_next_idx = i + 1;
     return path;
   }
   return NULL;
 }
 
-static char *search_include_next(char *filename) {
-  for (; include_next_idx < include_paths.len; include_next_idx++) {
-    char *path = format("%s/%s", include_paths.data[include_next_idx], filename);
+static int include_path_holding(char *path) {
+  int holder = -1;
+  size_t longest = 0;
+  for (int i = 0; i < include_paths.len; i++) {
+    size_t len = strlen(include_paths.data[i]);
+    if (len > longest && !strncmp(path, include_paths.data[i], len) && path[len] == '/') {
+      holder = i;
+      longest = len;
+    }
+  }
+  return holder;
+}
+
+static char *search_include_next(char *filename, char *including_file) {
+  for (int i = include_path_holding(including_file) + 1; i < include_paths.len; i++) {
+    char *path = format("%s/%s", include_paths.data[i], filename);
     if (source_exists(path))
       return path;
   }
@@ -950,7 +953,6 @@ static char *read_include_filename(Token **rest, Token *tok, bool *is_dquote) {
 //   ...
 //   #endif
 static char *detect_include_guard(Token *tok) {
-  // Detect the first two lines.
   if (!is_hash(tok) || !equal(tok->next, "ifndef"))
     return NULL;
   tok = tok->next->next;
@@ -964,22 +966,10 @@ static char *detect_include_guard(Token *tok) {
   if (!is_hash(tok) || !equal(tok->next, "define") || !equal(tok->next->next, macro))
     return NULL;
 
-  // Read until the end of the file.
-  while (tok->kind != TK_EOF) {
-    if (!is_hash(tok)) {
-      tok = tok->next;
-      continue;
-    }
-
-    if (equal(tok->next, "endif") && tok->next->next->kind == TK_EOF)
-      return macro;
-
-    if (equal(tok, "if") || equal(tok, "ifdef") || equal(tok, "ifndef"))
-      tok = skip_cond_incl(tok->next);
-    else
-      tok = tok->next;
-  }
-  return NULL;
+  tok = skip_cond_incl(tok);
+  bool guards_whole_file = is_hash(tok) && equal(tok->next, "endif") &&
+                           tok->next->next->kind == TK_EOF;
+  return guards_whole_file ? macro : NULL;
 }
 
 // The files one unit read, for the cache entry that will stand for it. Starting
@@ -1055,7 +1045,7 @@ static void read_line_marker(Token **rest, Token *tok) {
 
   if (tok->kind != TK_NUM || tok->ty->kind != TY_INT)
     error_tok(tok, "invalid line marker");
-  start->file->line_delta = tok->val - start->line_no;
+  start->file->line_delta = tok->val - start->line_no - 1;
 
   tok = tok->next;
   if (tok->kind == TK_EOF)
@@ -1066,13 +1056,32 @@ static void read_line_marker(Token **rest, Token *tok) {
   start->file->display_name = tok->str;
 }
 
-// Visit all tokens in `tok` while evaluating preprocessing
-// macros and directives.
+static Token *pragma_operator(Token *tok) {
+  Token *text = skip(tok->next, "(");
+  if (text->kind != TK_STR || text->ty->base->kind != TY_CHAR)
+    error_tok(text, "_Pragma takes a string literal");
+  char *line = format("#pragma %s\n", text->str);
+  Token *produced = preprocess2(tokenize(new_file(tok->file->name, tok->file->file_no, line)));
+  return append(produced, skip(text->next, ")"));
+}
+
 static Token *preprocess2(Token *tok) {
   Token head = {};
   Token *cur = &head;
 
   while (tok->kind != TK_EOF) {
+    if (in_condition && equal(tok, "defined")) {
+      Token *value = defined_operator(tok);
+      cur = cur->next = value;
+      tok = value->next;
+      continue;
+    }
+
+    if (equal(tok, "_Pragma") && equal(tok->next, "(")) {
+      tok = pragma_operator(tok);
+      continue;
+    }
+
     if (expand_macro(&tok, tok))
       continue;
 
@@ -1107,7 +1116,7 @@ static Token *preprocess2(Token *tok) {
     if (equal(tok, "include_next")) {
       bool ignore;
       char *filename = read_include_filename(&tok, tok->next, &ignore);
-      char *path = search_include_next(filename);
+      char *path = search_include_next(filename, start->file->name);
       tok = include_file(tok, path ? path : filename, start->next->next);
       continue;
     }
@@ -1127,7 +1136,7 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "if")) {
-      long val = eval_const_expr(&tok, tok);
+      bool val = eval_condition(&tok, tok);
       push_cond_incl(start, val);
       if (!val)
         tok = skip_cond_incl(tok);
@@ -1157,7 +1166,7 @@ static Token *preprocess2(Token *tok) {
         error_tok(start, "stray #elif");
       cond_incl->ctx = IN_ELIF;
 
-      if (!cond_incl->included && eval_const_expr(&tok, tok))
+      if (!cond_incl->included && eval_condition(&tok, tok))
         cond_incl->included = true;
       else
         tok = skip_cond_incl(tok);
@@ -1263,6 +1272,12 @@ static Token *preprocess2(Token *tok) {
 
     if (equal(tok, "error"))
       error_tok(tok, "error");
+
+    if (equal(tok, "warning")) {
+      warn_tok(tok, "warning");
+      tok = tok->next;
+      continue;
+    }
 
     // `#`-only line is legal. It's called a null directive.
     if (tok->at_bol)
@@ -1539,7 +1554,7 @@ typedef enum {
 } StringKind;
 
 static StringKind getStringKind(Token *tok) {
-  if (!strcmp(tok->loc, "u8"))
+  if (!strncmp(tok->loc, "u8", 2))
     return STR_UTF8;
 
   switch (tok->loc[0]) {
