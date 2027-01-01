@@ -6,11 +6,11 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [dependencies]
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
 
 
 [target.'cfg(unix)'.dependencies]

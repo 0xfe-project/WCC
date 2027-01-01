@@ -9,4 +9,4 @@ name = "njvm_gpu_rt"
 crate-type = ["staticlib"]
 
 [dependencies]
-njvm-gpu-rt = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/aot-default-gpu-rt" }
+njvm-gpu-rt = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }

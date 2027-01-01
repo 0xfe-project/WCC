@@ -23,7 +23,7 @@
   </p>
 </div>
 
-> **WCC** compiles C to **NJVM Binary IR** (`.nir`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm-link`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
+> **WCC** compiles C to **NJVM Binary IR** (`.nir`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
 
 ## Overview
 
@@ -94,7 +94,7 @@ njvm-jit prog.nir -O2
 
 ## WebAssembly target
 
-For `wasm32-wasip1`, `wcc` emits NJVM Binary IR (`.nir`) which NJVM's `njvm-io` / `njvm-link` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
+For `wasm32-wasip1`, `wcc` emits NJVM Binary IR (`.nir`) which NJVM's `njvm --target wasm` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
 
 ```bash
 wcc/wcc prog.c                                     # produces prog.nir
