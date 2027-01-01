@@ -488,7 +488,10 @@ struct Type {
   bool is_unsigned;
   bool is_atomic;
   bool is_volatile;
+  bool is_const;
   Type *origin;       // for type compatibility check
+  Type *incomplete_copies;
+  Type *next_copy;
 
   // Pointer-to or array-of type. We intentionally use the same member
   // to represent pointer/array duality in C.
@@ -515,6 +518,8 @@ struct Type {
   Type *return_ty;
   Type *params;
   bool is_variadic;
+  bool is_oldstyle;
+  Obj *param_var;
   bool is_noreturn;
   Type *next;
 };
@@ -561,7 +566,10 @@ bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
+void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
+void complete_copies(Type *ty);
+Type *qualify(Type *ty, bool is_const, bool is_volatile);
 Type *pointer_to(Type *base);
 Type *func_type(Type *return_ty);
 Type *array_of(Type *base, int size);

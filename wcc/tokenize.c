@@ -249,19 +249,23 @@ static int read_escaped_char(char **new_pos, char *p) {
   }
 }
 
-static char *string_literal_end(char *p) {
-  char *start = p;
-  for (; *p != '"'; p++) {
-    if (*p == '\n' || *p == '\0')
-      error_at(start, "unclosed string literal");
-    if (*p == '\\')
+static char *closing_quote(char *opening) {
+  for (char *p = opening + 1; *p && *p != '\n'; p++) {
+    if (*p == *opening)
+      return p;
+    if (*p == '\\' && p[1])
       p++;
   }
-  return p;
+  return NULL;
+}
+
+static bool starts_literal(char *p, char *prefix) {
+  int len = strlen(prefix);
+  return startswith(p, prefix) && closing_quote(p + len - 1);
 }
 
 static Token *read_string_literal(char *start, char *quote) {
-  char *end = string_literal_end(quote + 1);
+  char *end = closing_quote(quote);
   char *buf = calloc(1, end - quote);
   int len = 0;
 
@@ -286,7 +290,7 @@ static Token *read_string_literal(char *start, char *quote) {
 // in the 4 byte sequence is called "surrogate", and a 4 byte sequence
 // is called a "surrogate pair".
 static Token *read_utf16_string_literal(char *start, char *quote) {
-  char *end = string_literal_end(quote + 1);
+  char *end = closing_quote(quote);
   uint16_t *buf = calloc(2, end - start);
   int len = 0;
 
@@ -317,7 +321,7 @@ static Token *read_utf16_string_literal(char *start, char *quote) {
 // UTF-32 is a fixed-width encoding for Unicode. Each code point is
 // encoded in 4 bytes.
 static Token *read_utf32_string_literal(char *start, char *quote, Type *ty) {
-  char *end = string_literal_end(quote + 1);
+  char *end = closing_quote(quote);
   uint32_t *buf = calloc(4, end - quote);
   int len = 0;
 
@@ -334,24 +338,44 @@ static Token *read_utf32_string_literal(char *start, char *quote, Type *ty) {
   return tok;
 }
 
+static Type *wide_char_type(void) {
+  return target.kind == TGT_LINUX_ARM64 ? ty_uint : ty_int;
+}
+
 static Token *read_char_literal(char *start, char *quote, Type *ty) {
-  char *p = quote + 1;
-  if (*p == '\0')
-    error_at(start, "unclosed char literal");
+  char *end = closing_quote(quote);
+  if (end == quote + 1)
+    error_at(start, "empty char literal");
 
-  int c;
-  if (*p == '\\')
-    c = read_escaped_char(&p, p + 1);
-  else
-    c = decode_utf8(&p, p);
-
-  char *end = strchr(p, '\'');
-  if (!end)
-    error_at(p, "unclosed char literal");
+  uint32_t c = 0;
+  for (char *p = quote + 1; p < end;) {
+    if (*p == '\\')
+      c = read_escaped_char(&p, p + 1);
+    else
+      c = decode_utf8(&p, p);
+  }
 
   Token *tok = new_token(TK_NUM, start, end + 1);
-  tok->val = c;
+  tok->val = ty->is_unsigned ? (int64_t)c : (int32_t)c;
   tok->ty = ty;
+  return tok;
+}
+
+static Token *read_plain_char_literal(char *quote) {
+  char *end = closing_quote(quote);
+  if (end == quote + 1)
+    error_at(quote, "empty char literal");
+
+  uint32_t packed = 0;
+  int count = 0;
+  for (char *p = quote + 1; p < end; count++) {
+    unsigned char c = *p == '\\' ? read_escaped_char(&p, p + 1) : *p++;
+    packed = packed << 8 | c;
+  }
+
+  Token *tok = new_token(TK_NUM, quote, end + 1);
+  tok->val = count == 1 ? (signed char)packed : (int32_t)packed;
+  tok->ty = ty_int;
   return tok;
 }
 
@@ -369,7 +393,7 @@ static bool convert_pp_int(Token *tok) {
     base = 8;
   }
 
-  int64_t val = strtoul(p, &p, base);
+  int64_t val = strtoull(p, &p, base);
 
   bool l = false;
   bool ll = false;
@@ -484,8 +508,19 @@ static void convert_pp_number(Token *tok) {
   tok->ty = ty;
 }
 
+static void reject_stray(Token *tok) {
+  if (*tok->loc == '"')
+    error_tok(tok, "unclosed string literal");
+  if (*tok->loc == '\'')
+    error_tok(tok, "unclosed char literal");
+  if (!ispunct((unsigned char)*tok->loc))
+    error_tok(tok, "invalid token");
+}
+
 void convert_pp_tokens(Token *tok) {
   for (Token *t = tok; t->kind != TK_EOF; t = t->next) {
+    if (t->kind == TK_PUNCT)
+      reject_stray(t);
     if (is_keyword(t))
       t->kind = TK_KEYWORD;
     else if (t->kind == TK_PP_NUM)
@@ -532,7 +567,7 @@ Token *tokenize(File *file) {
     // Skip line comments.
     if (startswith(p, "//")) {
       p += 2;
-      while (*p != '\n')
+      while (*p && *p != '\n')
         p++;
       has_space = true;
       continue;
@@ -605,63 +640,61 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    if (*p == '"') {
+    if (starts_literal(p, "\"")) {
       cur = cur->next = read_string_literal(p, p);
       p += cur->len;
       continue;
     }
 
-    if (startswith(p, "u8\"")) {
+    if (starts_literal(p, "u8\"")) {
       cur = cur->next = read_string_literal(p, p + 2);
       p += cur->len;
       continue;
     }
 
     // UTF-16 string literal
-    if (startswith(p, "u\"")) {
+    if (starts_literal(p, "u\"")) {
       cur = cur->next = read_utf16_string_literal(p, p + 1);
       p += cur->len;
       continue;
     }
 
     // Wide string literal
-    if (startswith(p, "L\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_int);
+    if (starts_literal(p, "L\"")) {
+      cur = cur->next = read_utf32_string_literal(p, p + 1, wide_char_type());
       p += cur->len;
       continue;
     }
 
     // UTF-32 string literal
-    if (startswith(p, "U\"")) {
+    if (starts_literal(p, "U\"")) {
       cur = cur->next = read_utf32_string_literal(p, p + 1, ty_uint);
       p += cur->len;
       continue;
     }
 
-    if (*p == '\'') {
-      cur = cur->next = read_char_literal(p, p, ty_int);
-      cur->val = (char)cur->val;
+    if (starts_literal(p, "'")) {
+      cur = cur->next = read_plain_char_literal(p);
       p += cur->len;
       continue;
     }
 
     // UTF-16 character literal
-    if (startswith(p, "u'")) {
+    if (starts_literal(p, "u'")) {
       cur = cur->next = read_char_literal(p, p + 1, ty_ushort);
       cur->val &= 0xffff;
       p += cur->len;
       continue;
     }
 
-    // Wide character literal
-    if (startswith(p, "L'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_int);
+    if (starts_literal(p, "L'")) {
+      cur = cur->next = read_char_literal(p, p + 1, wide_char_type());
       p += cur->len;
       continue;
     }
 
     // UTF-32 character literal
-    if (startswith(p, "U'")) {
+    if (starts_literal(p, "U'")) {
       cur = cur->next = read_char_literal(p, p + 1, ty_uint);
       p += cur->len;
       continue;
@@ -681,7 +714,10 @@ Token *tokenize(File *file) {
       continue;
     }
 
-    error_at(p, "invalid token");
+    char *stray_end;
+    decode_utf8(&stray_end, p);
+    cur = cur->next = new_token(TK_PUNCT, p, stray_end);
+    p = stray_end;
   }
 
   cur = cur->next = new_token(TK_EOF, p, p);
@@ -696,6 +732,9 @@ static char *read_file(char *path) {
     // By convention, read from stdin if a given filename is "-".
     fp = stdin;
   } else {
+    struct stat st;
+    if (stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+      error("%s: cannot read file: %s", path, strerror(EISDIR));
     fp = fopen(path, "r");
     if (!fp)
       return NULL;
