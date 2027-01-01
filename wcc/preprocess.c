@@ -1238,12 +1238,12 @@ static Token *preprocess2(Token *tok) {
           if (!t->at_bol && equal(t, ",")) {
             t = t->next;
             if (!t->at_bol && t->kind == TK_PP_NUM)
-              pack_val = atoi(strndup(t->loc, t->len));
+              pack_val = strtol(strndup(t->loc, t->len), NULL, 10);
           }
         } else if (!t->at_bol && equal(t, "pop")) {
           is_pop = true;
         } else if (!t->at_bol && t->kind == TK_PP_NUM) {
-          pack_val = atoi(strndup(t->loc, t->len));
+          pack_val = strtol(strndup(t->loc, t->len), NULL, 10);
         } else if (!t->at_bol && equal(t, ")")) {
           is_pop = true;
         }
