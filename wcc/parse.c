@@ -2606,6 +2606,13 @@ static int64_t eval_cast(Node *node, char ***label) {
   return is_integer(node->ty) ? wrap_to_type((uint64_t)val, node->ty) : val;
 }
 
+static uint64_t swap_bytes(uint64_t val, int size) {
+  uint64_t swapped = 0;
+  for (int i = 0; i < size; i++)
+    swapped = swapped << 8 | (val >> 8 * i & 0xff);
+  return swapped;
+}
+
 static int64_t eval2(Node *node, char ***label) {
   add_type(node);
 
@@ -2651,6 +2658,8 @@ static int64_t eval2(Node *node, char ***label) {
     return !eval_truth(node->lhs);
   case ND_BITNOT:
     return wrap_to_type(~(uint64_t)eval(node->lhs), node->ty);
+  case ND_BSWAP:
+    return wrap_to_type(swap_bytes(eval(node->lhs), node->ty->size), node->ty);
   case ND_LOGAND:
     return eval_truth(node->lhs) && eval_truth(node->rhs);
   case ND_LOGOR:
@@ -2744,6 +2753,7 @@ static bool is_const_expr(Node *node) {
   case ND_NOT:
   case ND_BITNOT:
   case ND_FABS:
+  case ND_BSWAP:
   case ND_CAST:
     return is_const_expr(node->lhs);
   case ND_ADDR:

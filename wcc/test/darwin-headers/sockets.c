@@ -27,7 +27,7 @@ static void *echo_until_closed(void *listener) {
   char buf[64];
   ssize_t count;
   while ((count = recv(fd, buf, sizeof buf, 0)) > 0)
-    send(fd, buf, count, MSG_NOSIGNAL);
+    send(fd, buf, count, 0);
   close(fd);
   return NULL;
 }
@@ -209,6 +209,17 @@ static void name_addresses(void) {
   printf("order %04x %08x %016llx\n", htons(0x1234), htonl(0x12345678), (unsigned long long)htonll(0x123456789abcdef0ULL));
 }
 
+static struct sockaddr_in configured = {.sin_family = AF_INET, .sin_port = htons(80), .sin_addr = {htonl(INADDR_LOOPBACK)}};
+
+static void use_constant_orders(void) {
+  _Static_assert(ntohs(htons(0x1234)) == 0x1234 && ntohl(htonl(1)) == 1, "there and back");
+  printf("configured %s %d\n", inet_ntoa(configured.sin_addr), ntohs(configured.sin_port));
+  switch (configured.sin_port) {
+  case htons(5): printf("rje\n"); break;
+  case htons(80): printf("http\n"); break;
+  }
+}
+
 static void look_up_local_databases(void) {
   struct protoent *protocol = getprotobyname("tcp");
   printf("protocol %s %d\n", protocol->p_name, protocol->p_proto);
@@ -237,6 +248,7 @@ int main(void) {
   pass_descriptors();
   exchange_datagrams_by_path();
   name_addresses();
+  use_constant_orders();
   look_up_local_databases();
   return 0;
 }
