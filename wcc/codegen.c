@@ -2390,7 +2390,17 @@ static Type *vararg_promoted(Type *ty) {
     return ty_double;
   if (is_integer(ty) && ty->size < 4)
     return ty_int;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    return pointer_to(ty->base);
+  if (ty->kind == TY_FUNC)
+    return pointer_to(ty);
   return ty;
+}
+
+static E *promote_vararg(E *val, Type *ty) {
+  if (ty->kind == TY_FLOAT)
+    return e_convert("F32", "F64", val);
+  return is_integer(ty) && ty->size < 4 ? to_narrow(val, ty) : val;
 }
 
 // One "..." argument, stored into the caller's buffer at `off`. The callee reads
@@ -2398,7 +2408,7 @@ static Type *vararg_promoted(Type *ty) {
 // rounded to eight bytes, and a wider alignment pads before it.
 static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
   E *addr = e_addr(frame_addr(vb->offset), off);
-  if (is_aggregate(ty) && ty->kind != TY_ARRAY) {
+  if (is_aggregate(ty)) {
     OP(nj_op_memorycopy(out, addr, val, e_i32(ty->size)));
     return;
   }
@@ -2594,10 +2604,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
     }
     // Variadic or unprototyped argument: apply C default argument promotions.
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
+    val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
@@ -2682,10 +2689,7 @@ static E *gen_call_c_indirect(Node *node) {
       continue;
     }
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
+    val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
@@ -2827,14 +2831,7 @@ static E *gen_call_holding_arguments(Node *node) {
     if (!vb)
       unsupported(arg->tok, "an argument with no parameter to travel in");
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      // Widen the value itself, not only the slot it lands in: to_narrow
-      // normalizes to the argument's own width and signedness in the i32 this
-      // frontend carries every integer in, and the float-to-double conversion
-      // goes through the IR.
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
+    val = promote_vararg(val, arg->ty);
     int align = pty->align > 8 ? 16 : 8;
     slot = align_to(slot, align);
     store_va_arg(vb, slot, pty, val);
