@@ -212,6 +212,7 @@ typedef struct {
   const char *name;
   uint32_t sig;
   bool is_noreturn;
+  bool is_cold;
 } ExternFuncEnt;
 
 typedef struct {
@@ -1019,6 +1020,7 @@ static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noretur
   extern_funcs[nextern_funcs].name = name;
   extern_funcs[nextern_funcs].sig = sig;
   extern_funcs[nextern_funcs].is_noreturn = is_noreturn;
+  extern_funcs[nextern_funcs].is_cold = false;
   return (uint32_t)nextern_funcs++;
 }
 
@@ -2889,6 +2891,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
   uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
+  extern_funcs[ef_idx].is_cold |= fn->is_cold;
   uint32_t base_sig = extern_funcs[ef_idx].sig;
 
   Type *ret_ty = fnty ? fnty->return_ty : node->ty;
@@ -5183,6 +5186,15 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     sec_meta.words[hint_count_pos]++;
   }
 
+  size_t cold_count_pos = sec_meta.len;
+  nir_push(&sec_meta, 0);
+  for (Obj *fn = prog; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_definition || !fn->is_cold)
+      continue;
+    nir_push(&sec_meta, func_index(fn));
+    sec_meta.words[cold_count_pos]++;
+  }
+
   // 4. ABI_INFO section.
   NirBuf sec_abi;
   nir_buf_init(&sec_abi);
@@ -5210,7 +5222,8 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   for (int i = 0; i < nextern_funcs; i++) {
     nir_push(&sec_abi, nir_strtab_intern(&strtab, extern_funcs[i].name));
     nir_push(&sec_abi, extern_funcs[i].sig);
-    nir_push(&sec_abi, extern_funcs[i].is_noreturn ? NIR_EXTERN_FUNC_NORETURN : 0u);
+    nir_push(&sec_abi, (extern_funcs[i].is_noreturn ? NIR_EXTERN_FUNC_NORETURN : 0u) |
+                           (extern_funcs[i].is_cold ? NIR_EXTERN_FUNC_COLD : 0u));
   }
   nir_push(&sec_abi, (uint32_t)nextern_globals);
   for (int i = 0; i < nextern_globals; i++) {

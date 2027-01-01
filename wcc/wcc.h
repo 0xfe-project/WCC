@@ -234,6 +234,7 @@ struct Obj {
   bool is_inline;
   bool is_noinline;
   bool is_always_inline;
+  bool is_cold;
   bool is_noreturn;
   bool is_externally_defined;
   bool has_internal_linkage;
