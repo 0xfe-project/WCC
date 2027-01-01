@@ -320,6 +320,24 @@ void nj_op_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val, 
   nir_push_record(&fb->ops, NIR_OP_STORE, p, 5);
 }
 
+void nj_op_volatile_load(NirFuncBuf *fb, const char *memty, const E *ptr, uint32_t dst) {
+  uint32_t p[3] = {
+    nir_mem_type_id(memty),
+    nj_emit_expr(fb, ptr),
+    dst
+  };
+  nir_push_record(&fb->ops, NIR_OP_VOLATILE_LOAD, p, 3);
+}
+
+void nj_op_volatile_store(NirFuncBuf *fb, const char *memty, const E *ptr, const E *val) {
+  uint32_t p[3] = {
+    nir_mem_type_id(memty),
+    nj_emit_expr(fb, ptr),
+    nj_emit_expr(fb, val)
+  };
+  nir_push_record(&fb->ops, NIR_OP_VOLATILE_STORE, p, 3);
+}
+
 void nj_op_memorycopy(NirFuncBuf *fb, const E *dest, const E *src, const E *len) {
   uint32_t p[3] = { nj_emit_expr(fb, dest), nj_emit_expr(fb, src), nj_emit_expr(fb, len) };
   nir_push_record(&fb->ops, NIR_OP_MEMORY_COPY, p, 3);

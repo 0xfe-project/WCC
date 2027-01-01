@@ -486,6 +486,7 @@ struct Type {
   int align;
   bool is_unsigned;
   bool is_atomic;
+  bool is_volatile;
   Type *origin;       // for type compatibility check
 
   // Pointer-to or array-of type. We intentionally use the same member

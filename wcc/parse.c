@@ -480,6 +480,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   Type *ty = ty_int;
   int counter = 0;
   bool is_atomic = false;
+  bool is_volatile = false;
 
   // An __attribute__ list is not a typename, but it can sit among the specifiers,
   // as in "extern hidden FILE *volatile ..." where hidden is
@@ -524,7 +525,12 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       continue;
     }
 
-    if (consume(&tok, tok, "const") || consume(&tok, tok, "volatile") ||
+    if (consume(&tok, tok, "volatile")) {
+      is_volatile = true;
+      continue;
+    }
+
+    if (consume(&tok, tok, "const") ||
         consume(&tok, tok, "auto") || consume(&tok, tok, "register") ||
         consume(&tok, tok, "restrict") || consume(&tok, tok, "__restrict") ||
         consume(&tok, tok, "__restrict__"))
@@ -689,9 +695,18 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     tok = tok->next;
   }
 
-  if (is_atomic) {
+  if (is_atomic || is_volatile) {
     ty = copy_type(ty);
-    ty->is_atomic = true;
+    if (is_atomic)
+      ty->is_atomic = true;
+    if (is_volatile) {
+      ty->is_volatile = true;
+      // C11 6.7.3p9: qualifying an array type qualifies its element type.
+      for (Type *cur = ty; cur->kind == TY_ARRAY && cur->base && !cur->base->is_volatile; cur = cur->base) {
+        cur->base = copy_type(cur->base);
+        cur->base->is_volatile = true;
+      }
+    }
   }
 
   *rest = tok;
@@ -789,8 +804,11 @@ static Type *pointers(Token **rest, Token *tok, Type *ty) {
   while (consume(&tok, tok, "*")) {
     ty = pointer_to(ty);
     while (equal(tok, "const") || equal(tok, "volatile") || equal(tok, "restrict") ||
-           equal(tok, "__restrict") || equal(tok, "__restrict__"))
+           equal(tok, "__restrict") || equal(tok, "__restrict__")) {
+      if (equal(tok, "volatile"))
+        ty->is_volatile = true;
       tok = tok->next;
+    }
   }
   *rest = tok;
   return ty;
@@ -4846,7 +4864,7 @@ void mark_escapes(Obj *fn) {
     // Wasm's shadow stack, not engine-held Wasm locals.
     if ((ty->kind == TY_PTR && target.kind != TGT_GPU64 && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
-        ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic ||
+        ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic || ty->is_volatile ||
         (ty->size != 4 && ty->size != 8))
       var->in_frame = true;
     // The objects the compiler builds for itself are read and written through

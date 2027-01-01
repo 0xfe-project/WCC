@@ -322,7 +322,12 @@ void add_type(Node *node) {
     node->ty = node->rhs->ty;
     return;
   case ND_MEMBER:
-    node->ty = node->member->ty;
+    if (node->lhs->ty->is_volatile && !node->member->ty->is_volatile) {
+      node->ty = copy_type(node->member->ty);
+      node->ty->is_volatile = true;
+    } else {
+      node->ty = node->member->ty;
+    }
     return;
   case ND_ADDR: {
     Type *ty = node->lhs->ty;
