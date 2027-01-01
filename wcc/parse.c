@@ -4849,6 +4849,7 @@ void mark_escapes(Obj *fn) {
 
   addr_in_arithmetic = false;
   note_escapes(fn->body);
+  bool gc_scans_shadow_stack = target.kind != TGT_GPU64 && !native_link;
 
   for (Obj *var = fn->locals; var; var = var->next) {
     Type *ty = var->ty;
@@ -4860,9 +4861,7 @@ void mark_escapes(Obj *fn) {
     // (that is what makes it atomic), and a narrow integer is stored through a
     // store of its own width, which is where its truncation happens -- a wasm
     // local of the word size would lose it.
-    // Pointer locals stay in linear memory as well: the conservative GC scans
-    // Wasm's shadow stack, not engine-held Wasm locals.
-    if ((ty->kind == TY_PTR && target.kind != TGT_GPU64 && strcmp(var->name, "__alloca_size__") != 0) ||
+    if ((ty->kind == TY_PTR && gc_scans_shadow_stack && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
         ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic || ty->is_volatile ||
         (ty->size != 4 && ty->size != 8))
