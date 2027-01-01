@@ -238,6 +238,14 @@ static void enter_scope(void) {
   scope = sc;
 }
 
+static void enter_param_scope(Type *fn_ty) {
+  enter_scope();
+  if (fn_ty->param_scope) {
+    scope->vars = fn_ty->param_scope->vars;
+    scope->tags = fn_ty->param_scope->tags;
+  }
+}
+
 static void leave_scope(void) {
   scope = scope->next;
 }
@@ -796,8 +804,10 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
       declare_parameter(cur);
   }
 
+  Scope *param_scope = scope;
   leave_scope();
   ty = func_type(ty);
+  ty->param_scope = param_scope;
   ty->params = head.next;
   ty->is_variadic = is_variadic;
   *rest = tok->next;
@@ -5239,7 +5249,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) 
   locals = NULL;
   region = fn->regions = zeroed(sizeof(FrameRegion));
   next_region = &region->next;
-  enter_scope();
+  enter_param_scope(ty);
   create_param_lvars(ty->params);
 
   // A buffer for a struct/union return value is passed

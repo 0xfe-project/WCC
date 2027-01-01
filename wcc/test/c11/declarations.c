@@ -43,6 +43,15 @@ static int twice(int x) {
   return 2 * x;
 }
 
+static int parameter_tags(struct Local { int a, b; } *s, enum Choice { FIRST = 4, SECOND } choice) {
+  struct Local copy = *s;
+  enum Choice other = SECOND;
+  return copy.a * 100 + copy.b * 10 + other - choice;
+}
+struct Local {
+  char only;
+};
+
 int counter = 1, bump(int), *counter_address = &counter;
 int bump(int by) {
   return counter += by;
@@ -68,6 +77,7 @@ int main(void) {
   printf("%d %d %d\n", sum(3, grid[1]), weigh(2, 3, grid), prototype_only(3, grid, grid[0], grid[0], grid[0]));
   printf("%d %d %d\n", old_style(1, "a", 2, 1.5f), unprototyped(3, 4.5f, (char)-1), call_through(digits));
   printf("%d\n", apply(twice, 21));
+  printf("%d %d\n", parameter_tags((void *)grid[1], 4), (int)sizeof(struct Local));
 
   int local = 1, unprototyped(), other = 2;
   printf("%d %d %d\n", local + other, bump(4), *counter_address);

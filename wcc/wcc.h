@@ -521,6 +521,7 @@ struct Type {
   bool is_variadic;
   bool is_oldstyle;
   Obj *param_var;
+  struct Scope *param_scope;
   bool is_noreturn;
   Type *next;
 };
