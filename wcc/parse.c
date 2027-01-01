@@ -89,6 +89,7 @@ struct Initializer {
 
   // Written as a list: a braced one, or a string filling a char array.
   bool has_list;
+  bool is_written;
 };
 
 typedef struct InitDesg InitDesg;
@@ -107,6 +108,8 @@ static Scope *scope = &(Scope){};
 
 // The translation unit being parsed, and the number the next Obj gets.
 static int cur_tu;
+
+static bool in_static_initializer;
 
 static Obj *current_fn;
 
@@ -139,7 +142,7 @@ static Type *type_suffix(Token **rest, Token *tok, Type *ty);
 static Type *declarator(Token **rest, Token *tok, Type *ty);
 static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr);
 static void array_initializer2(Token **rest, Token *tok, Initializer *init, int i);
-static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Member *mem);
+static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Member *mem, bool follows_designator);
 static void initializer2(Token **rest, Token *tok, Initializer *init);
 static Initializer *initializer(Token **rest, Token *tok, Type *ty, Type **new_ty);
 static Node *lvar_initializer(Token **rest, Token *tok, Obj *var);
@@ -1067,6 +1070,11 @@ static Token *skip_excess_element(Token *tok) {
   return tok;
 }
 
+static bool fills_char_array(Token *tok, Type *ty) {
+  return tok->kind == TK_STR && is_integer(ty->base) &&
+         tok->ty->base->size == ty->base->size;
+}
+
 // string-initializer = string-literal
 static void string_initializer(Token **rest, Token *tok, Initializer *init) {
   if (init->is_flexible)
@@ -1151,8 +1159,8 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
     error_tok(tok, "expected a field designator");
 
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    if (mem->ty->kind == TY_STRUCT && !mem->name) {
-      if (get_struct_member(mem->ty, tok)) {
+    if (!mem->name) {
+      if (!mem->is_bitfield && get_struct_member(mem->ty, tok)) {
         *rest = start;
         return mem;
       }
@@ -1168,8 +1176,17 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
   error_tok(tok, "struct has no such member");
 }
 
+static Member *skip_unnamed_bitfields(Member *mem) {
+  while (mem && mem->is_bitfield && !mem->name)
+    mem = mem->next;
+  return mem;
+}
+
 // designation = ("[" const-expr "]" | "." ident)* "="? initializer
 static void designation(Token **rest, Token *tok, Initializer *init) {
+  if (equal(tok, "[") || equal(tok, "."))
+    init->is_written = true;
+
   if (equal(tok, "[")) {
     if (init->ty->kind != TY_ARRAY)
       error_tok(tok, "array index in non-array initializer");
@@ -1187,8 +1204,7 @@ static void designation(Token **rest, Token *tok, Initializer *init) {
   if (equal(tok, ".") && init->ty->kind == TY_STRUCT) {
     Member *mem = struct_designator(&tok, tok, init->ty);
     designation(&tok, tok, init->children[mem->idx]);
-    init->expr = NULL;
-    struct_initializer2(rest, tok, init, mem->next);
+    struct_initializer2(rest, tok, init, mem->next, true);
     return;
   }
 
@@ -1246,7 +1262,7 @@ static void array_initializer1(Token **rest, Token *tok, Initializer *init) {
   // reads the braces element by element, so the string lands in a single char
   // and everything becomes zero — musl's vfprintf keeps its digit table as
   // { "0123456789ABCDEF" }, and its hexadecimal output printed spaces.
-  if (tok->kind == TK_STR && tok->ty->base->size == init->ty->base->size) {
+  if (fills_char_array(tok, init->ty) && is_end(tok->next)) {
     string_initializer(rest, tok, init);
     if (equal(*rest, ","))
       *rest = (*rest)->next;
@@ -1326,7 +1342,7 @@ static void array_initializer2(Token **rest, Token *tok, Initializer *init, int 
 static void struct_initializer1(Token **rest, Token *tok, Initializer *init) {
   tok = skip(tok, "{");
 
-  Member *mem = init->ty->members;
+  Member *mem = skip_unnamed_bitfields(init->ty->members);
   bool first = true;
 
   while (!consume_end(rest, tok)) {
@@ -1337,13 +1353,13 @@ static void struct_initializer1(Token **rest, Token *tok, Initializer *init) {
     if (equal(tok, ".")) {
       mem = struct_designator(&tok, tok, init->ty);
       designation(&tok, tok, init->children[mem->idx]);
-      mem = mem->next;
+      mem = skip_unnamed_bitfields(mem->next);
       continue;
     }
 
     if (mem) {
       initializer2(&tok, tok, init->children[mem->idx]);
-      mem = mem->next;
+      mem = skip_unnamed_bitfields(mem->next);
     } else {
       tok = skip_excess_element(tok);
     }
@@ -1351,15 +1367,16 @@ static void struct_initializer1(Token **rest, Token *tok, Initializer *init) {
 }
 
 // struct-initializer2 = initializer ("," initializer)*
-static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Member *mem) {
+static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Member *mem, bool follows_designator) {
   if (designator_after_comma(tok)) {
     *rest = tok;
     return;
   }
 
-  bool first = true;
+  bool first = !follows_designator;
 
-  for (; mem && !is_end(tok); mem = mem->next) {
+  for (mem = skip_unnamed_bitfields(mem); mem && !is_end(tok);
+       mem = skip_unnamed_bitfields(mem->next)) {
     Token *start = tok;
 
     if (!first)
@@ -1377,43 +1394,91 @@ static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Mem
 }
 
 static void union_initializer(Token **rest, Token *tok, Initializer *init) {
-  // Unlike structs, union initializers take only one initializer,
-  // and that initializes the first union member by default.
-  // You can initialize other member using a designated initializer.
-  if (equal(tok, "{") && equal(tok->next, ".")) {
-    Member *mem = struct_designator(&tok, tok->next, init->ty);
-    init->mem = mem;
-    designation(&tok, tok, init->children[mem->idx]);
-    *rest = skip(tok, "}");
+  Member *first_member = skip_unnamed_bitfields(init->ty->members);
+
+  if (!equal(tok, "{")) {
+    if (!first_member)
+      error_tok(tok, "initializer for an empty union");
+    init->mem = first_member;
+    initializer2(rest, tok, init->children[first_member->idx]);
     return;
   }
 
-  init->mem = init->ty->members;
+  Member *mem = first_member;
+  bool first = true;
+  tok = tok->next;
 
-  if (equal(tok, "{")) {
-    initializer2(&tok, tok->next, init->children[0]);
-    consume(&tok, tok, ",");
-    *rest = skip(tok, "}");
-  } else {
-    initializer2(rest, tok, init->children[0]);
+  while (!consume_end(rest, tok)) {
+    if (!first)
+      tok = skip(tok, ",");
+    first = false;
+
+    if (equal(tok, ".")) {
+      init->mem = struct_designator(&tok, tok, init->ty);
+      designation(&tok, tok, init->children[init->mem->idx]);
+      mem = NULL;
+      continue;
+    }
+
+    if (mem) {
+      init->mem = mem;
+      initializer2(&tok, tok, init->children[mem->idx]);
+      mem = NULL;
+    } else {
+      tok = skip_excess_element(tok);
+    }
   }
+}
+
+static void initialize_whole(Initializer *init) {
+  if (init->is_written)
+    *init = *new_initializer(init->ty, false);
+}
+
+static Token *open_compound_literal(Token *tok, Type *ty, int *parens) {
+  for (*parens = 0; equal(tok, "(") && equal(tok->next, "("); tok = tok->next)
+    ++*parens;
+  if (!equal(tok, "(") || !is_typename(tok->next))
+    return NULL;
+
+  Type *literal = typename(&tok, tok->next);
+  tok = skip(tok, ")");
+  bool same_type = ty->kind == TY_ARRAY
+                     ? literal->kind == TY_ARRAY && is_compatible(literal->base, ty->base)
+                     : is_compatible(literal, ty);
+  return equal(tok, "{") && same_type ? tok : NULL;
 }
 
 // initializer = string-initializer | array-initializer
 //             | struct-initializer | union-initializer
 //             | assign
 static void initializer2(Token **rest, Token *tok, Initializer *init) {
-  if (init->ty->kind == TY_ARRAY && tok->kind == TK_STR) {
-    // "char x[8] = "abc"" leaves the rest zero, so this is a list for the same
-    // reason a braced one is.
-    init->has_list = true;
+  bool is_aggregate = init->ty->kind == TY_ARRAY || init->ty->kind == TY_STRUCT ||
+                      init->ty->kind == TY_UNION;
+  if (is_aggregate && in_static_initializer) {
+    int parens;
+    Token *braces = open_compound_literal(tok, init->ty, &parens);
+    if (braces) {
+      initializer2(&tok, braces, init);
+      while (parens--)
+        tok = skip(tok, ")");
+      *rest = tok;
+      return;
+    }
+  }
+
+  if (init->ty->kind == TY_ARRAY && fills_char_array(tok, init->ty)) {
+    initialize_whole(init);
     string_initializer(rest, tok, init);
+    init->has_list = init->is_written = true;
     return;
   }
 
-  // A list at this level covers every branch below, whatever the type.
-  if (equal(tok, "{"))
+  if (equal(tok, "{")) {
+    initialize_whole(init);
     init->has_list = true;
+  }
+  init->is_written = true;
 
   if (init->ty->kind == TY_ARRAY) {
     if (equal(tok, "{"))
@@ -1429,27 +1494,24 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
       return;
     }
 
-    // A struct can be initialized with another struct. E.g.
-    // `struct T x = y;` where y is a variable of type `struct T`.
-    // Handle that case first.
     Node *expr = assign(rest, tok);
     add_type(expr);
     if (expr->ty->kind == TY_STRUCT) {
+      initialize_whole(init);
       init->expr = expr;
       return;
     }
 
-    struct_initializer2(rest, tok, init, init->ty->members);
+    struct_initializer2(rest, tok, init, init->ty->members, false);
     return;
   }
 
   if (init->ty->kind == TY_UNION) {
-    // A union can also be initialized from another union, the same way a
-    // struct can; upstream chibicc only handled the struct case.
     if (!equal(tok, "{")) {
       Node *expr = assign(rest, tok);
       add_type(expr);
       if (expr->ty->kind == TY_UNION) {
+        initialize_whole(init);
         init->expr = expr;
         return;
       }
@@ -1553,15 +1615,17 @@ static Node *create_lvar_init(Initializer *init, Type *ty, InitDesg *desg, Token
     return node;
   }
 
-  if (ty->kind == TY_STRUCT && !init->expr) {
+  if (ty->kind == TY_STRUCT) {
     int n = 0;
     for (Member *mem = ty->members; mem; mem = mem->next)
       n++;
-    Node **part = calloc(n ? n : 1, sizeof(Node *));
-    Member *mem = ty->members;
-    for (int i = 0; i < n; i++, mem = mem->next) {
+    Node **part = calloc(n + 1, sizeof(Node *));
+    n = 0;
+    if (init->expr)
+      part[n++] = new_binary(ND_ASSIGN, init_desg_expr(desg, tok), init->expr, tok);
+    for (Member *mem = ty->members; mem; mem = mem->next) {
       InitDesg desg2 = {desg, 0, mem};
-      part[i] = create_lvar_init(init->children[mem->idx], mem->ty, &desg2, tok);
+      part[n++] = create_lvar_init(init->children[mem->idx], mem->ty, &desg2, tok);
     }
     Node *node = comma_tree(part, n, tok);
     free(part);
@@ -1572,6 +1636,8 @@ static Node *create_lvar_init(Initializer *init, Type *ty, InitDesg *desg, Token
   // of members; the assignment at the end of this function handles it.
   if (ty->kind == TY_UNION && !init->expr) {
     Member *mem = init->mem ? init->mem : ty->members;
+    if (!mem)
+      return new_node(ND_NULL_EXPR, tok);
     InitDesg desg2 = {desg, 0, mem};
     return create_lvar_init(init->children[mem->idx], mem->ty, &desg2, tok);
   }
@@ -1639,11 +1705,14 @@ static void write_buf(char *buf, uint64_t val, int sz) {
     *(uint32_t *)buf = val;
   else if (sz == 8)
     *(uint64_t *)buf = val;
-  else if (sz == 16) {
-    *(uint64_t *)buf = val;
-    *(uint64_t *)(buf + 8) = 0;
-  } else
+  else
     unreachable();
+}
+
+static Node *int128_source(Node *expr) {
+  while (expr->kind == ND_CAST && expr->ty->kind == TY_INT128)
+    expr = expr->lhs;
+  return expr;
 }
 
 static Relocation *
@@ -1654,6 +1723,9 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
       cur = write_gvar_data(cur, init->children[i], ty->base, buf, offset + sz * i);
     return cur;
   }
+
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && init->expr)
+    error_tok(init->expr->tok, "not a compile-time constant");
 
   if (ty->kind == TY_STRUCT) {
     for (Member *mem = ty->members; mem; mem = mem->next) {
@@ -1702,7 +1774,9 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
   uint64_t val = eval2(expr, &label);
 
   if (!label) {
-    write_buf(buf + offset, val, ty->size);
+    write_buf(buf + offset, val, MIN(ty->size, 8));
+    if (ty->kind == TY_INT128 && (int64_t)val < 0 && !int128_source(expr)->ty->is_unsigned)
+      write_buf(buf + offset + 8, -1, 8);
     return cur;
   }
 
@@ -1723,7 +1797,10 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
 // objects to a flat byte array. It is a compile error if an
 // initializer list contains a non-constant expression.
 static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
+  bool outer = in_static_initializer;
+  in_static_initializer = true;
   Initializer *init = initializer(rest, tok, var->ty, &var->ty);
+  in_static_initializer = outer;
 
   Relocation head = {};
   char *buf = calloc(1, var->ty->size);
@@ -3546,9 +3623,8 @@ static Type *union_decl(Token **rest, Token *tok) {
 
 static Member *get_struct_member(Type *ty, Token *tok) {
   for (Member *mem = ty->members; mem; mem = mem->next) {
-    if ((mem->ty->kind == TY_STRUCT || mem->ty->kind == TY_UNION) &&
-        !mem->name) {
-      if (get_struct_member(mem->ty, tok))
+    if (!mem->name) {
+      if (!mem->is_bitfield && get_struct_member(mem->ty, tok))
         return mem;
       continue;
     }
