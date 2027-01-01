@@ -2386,6 +2386,12 @@ static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
 // the frame base downwards. Locals are addressed upwards from the frame base, so
 // moving the stack pointer down cannot disturb one, and every Return puts it back.
 static E *gen_alloca(Node *node) {
+  if (native_link) {
+    E *size = as_type(gen_expr(node->args), "U64");
+    int t = new_temp(PTR_TY);
+    OP(nj_op_alloca(out, size, 16, (uint32_t)t));
+    return e_local((uint32_t)t, PTR_TY);
+  }
   const char *sty = sp_ir_ty();
   E *size = as_type(gen_expr(node->args), sty);
   // Down, then 16-byte aligned. Rounding down leaves the region strictly below the
@@ -3821,7 +3827,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // that could not be promoted to a wasm local, or alloca, which moves the stack
   // pointer itself. Otherwise every local made it into a wasm local, and the
   // prologue would be guarding and shaping an empty region.
-  restore_needed = frame_size > 0 || fn->uses_alloca;
+  restore_needed = !native_link && (frame_size > 0 || fn->uses_alloca);
 
   // A struct or union return cannot be a wasm value, so the caller passes the
   // address of its buffer as a hidden first parameter, exactly as the C ABI
@@ -3892,8 +3898,6 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   out = &fb;
 
   // Native frames are reserved by the backend next to the local spill slots.
-  if (native_link && fn->uses_alloca)
-    error_tok(fn->tok, "native alloca is unsupported");
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
   if (native_link && frame_size) {
@@ -3922,7 +3926,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
       OP(nj_op_unreachable(out));
       OP(nj_op_label(out, ok));
     }
-  } else if (fn->uses_alloca) {
+  } else if (!native_link && fn->uses_alloca) {
     set_local((uint32_t)fp_local, as_type(e_global((uint32_t)sp_global, sp_ir_ty()), PTR_TY));
   }
   int i = arg_base;

@@ -338,6 +338,21 @@ void nj_op_volatile_store(NirFuncBuf *fb, const char *memty, const E *ptr, const
   nir_push_record(&fb->ops, NIR_OP_VOLATILE_STORE, p, 3);
 }
 
+void nj_op_alloca(NirFuncBuf *fb, const E *size, uint32_t align, uint32_t dst) {
+  uint32_t p[3] = { nj_emit_expr(fb, size), align, dst };
+  nir_push_record(&fb->ops, NIR_OP_ALLOCA, p, 3);
+}
+
+void nj_op_stack_save(NirFuncBuf *fb, uint32_t dst) {
+  uint32_t p[1] = { dst };
+  nir_push_record(&fb->ops, NIR_OP_STACK_SAVE, p, 1);
+}
+
+void nj_op_stack_restore(NirFuncBuf *fb, const E *ptr) {
+  uint32_t p[1] = { nj_emit_expr(fb, ptr) };
+  nir_push_record(&fb->ops, NIR_OP_STACK_RESTORE, p, 1);
+}
+
 void nj_op_memorycopy(NirFuncBuf *fb, const E *dest, const E *src, const E *len) {
   uint32_t p[3] = { nj_emit_expr(fb, dest), nj_emit_expr(fb, src), nj_emit_expr(fb, len) };
   nir_push_record(&fb->ops, NIR_OP_MEMORY_COPY, p, 3);
