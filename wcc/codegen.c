@@ -1369,6 +1369,7 @@ static E *gen_addr(Node *node) {
   case ND_FUNCALL:
   case ND_ASSIGN:
   case ND_COND:
+  case ND_CAST:
   case ND_STMT_EXPR:
     if (is_aggregate(node->ty))
       return to_temp(gen_expr(node));
