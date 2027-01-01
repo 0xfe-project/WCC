@@ -4471,9 +4471,10 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     Obj frame = {.name = format("__wcc_frame_%d", reserved), .align = NATIVE_STACK_ALIGN};
     uint32_t id = intern_extern_global(&frame);
     extern_globals[id].size = reserved;
-    set_local(fp_local, e_extern_global_addr(id));
+    uint32_t lowest_local = align > NATIVE_STACK_ALIGN ? (uint32_t)new_temp(PTR_TY) : (uint32_t)fp_local;
+    set_local(lowest_local, e_extern_global_addr(id));
     if (align > NATIVE_STACK_ALIGN) {
-      E *lowest = e_convert(PTR_TY, "I64", e_local((uint32_t)fp_local, PTR_TY));
+      E *lowest = e_convert(PTR_TY, "I64", e_local(lowest_local, PTR_TY));
       E *aligned = e_binary("And", "I64", e_binary("Add", "I64", lowest, e_i64(align - 1)), e_i64(-align));
       set_local(fp_local, e_convert("I64", PTR_TY, aligned));
     }

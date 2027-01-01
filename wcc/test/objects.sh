@@ -56,6 +56,15 @@ else
   fail=1
 fi
 
+for level in 0 1 2; do
+  if "$wcc" --target=native "-O$level" test/objects/merged_frames.c -o "$work/merged_frames" && "$work/merged_frames"; then
+    echo "[PASS] an inlined function's frame inside an over-aligned one, -O$level"
+  else
+    echo "[FAIL] an inlined function's frame inside an over-aligned one, -O$level"
+    fail=1
+  fi
+done
+
 if "$wcc" --target=native test/objects/overaligned_variadic.c -o "$work/overaligned" && "$work/overaligned"; then
   echo "[PASS] a variadic argument aligned to 32 bytes"
 else
