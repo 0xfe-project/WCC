@@ -36,6 +36,11 @@ long many(int a, long b, short c, char d, float e, double f, int g, int h, long 
           struct dozen l, struct pair m, int n);
 int variadic(void);
 int replaceable(void);
+int replaceable_through_library(void);
+struct pair replaceable_pair(void);
+long replaceable_pair_through_library(void);
+void may_return(void);
+int after_may_return(void);
 const char *file_static(void);
 
 inline __attribute__((noinline)) int emitted_once(int x) { return x * SCALE; }

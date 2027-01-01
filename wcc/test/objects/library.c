@@ -46,4 +46,10 @@ static int variadic_here(int count, ...) {
 }
 int variadic(void) { return variadic_here(4, 1, 2.5, 3, 4.5); }
 __attribute__((weak)) int replaceable(void) { return 1; }
+int replaceable_through_library(void) { return replaceable(); }
+__attribute__((weak)) struct pair replaceable_pair(void) { return (struct pair){1, 1}; }
+long replaceable_pair_through_library(void) { return replaceable_pair().b; }
+void exit(int);
+__attribute__((weak)) void may_return(void) { exit(9); }
+int after_may_return(void) { may_return(); return 5; }
 const char *file_static(void) { cursor[0] = 'A'; return buffer; }
