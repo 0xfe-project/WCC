@@ -671,6 +671,7 @@ extern StringArray unit_deps;
 extern StringArray unit_missing;
 void dep_begin_unit(void);
 void record_dep(char *path);
+const char *collapse_path(const char *path);
 extern bool opt_no_warnings;
 extern bool opt_fpic;
 extern bool opt_data_sections;

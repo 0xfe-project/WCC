@@ -413,9 +413,8 @@ bool cache_write_pp_named(const char *name, Token *tok,
   return write_entry(key_for_name(name, cmdline_defines), tok, cmdline_defines);
 }
 
-void cache_verify(const char *name, Token *cached, char *path, char *text) {
-  Token *fresh = preprocess(text ? tokenize_text(path, text) : tokenize_file(path));
-  Token *a = fresh;
+void cache_verify(const char *name, Token *cached, Token *source) {
+  Token *a = preprocess(source);
   Token *b = cached;
   int i = 0;
 

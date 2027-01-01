@@ -11,12 +11,16 @@ wcc: $(OBJS)
 
 $(OBJS): wcc.h njvm.h cache.h embed.h
 
+main.o: ../Cargo.toml
+main.o: CPPFLAGS += -DWCC_VERSION='"$(shell sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml)"'
+
 test: wcc
 	cd $(CURDIR) && ./test/test.sh
 	cd $(CURDIR) && ./test/dump-test.sh
 	cd $(CURDIR) && ./test/target-layout.sh
 	cd $(CURDIR) && ./test/linux-headers.sh
 	cd $(CURDIR) && ./test/njvm-v2-codegen.sh
+	cd $(CURDIR) && ./test/driver-cache.sh
 
 clean:
 	rm -f $(OBJS) wcc wcc-aot libaot_rt.a
@@ -32,3 +36,4 @@ native: wcc
 
 check-native: native
 	bash test/native.sh
+	bash test/driver.sh

@@ -12,6 +12,6 @@ char *cache_read_pp_named(const char *name, const char *cmdline_defines);
 bool cache_write_pp_named(const char *name, Token *tok,
                           const char *cmdline_defines);
 
-void cache_verify(const char *name, Token *cached, char *path, char *text);
+void cache_verify(const char *name, Token *cached, Token *source);
 
 #endif
