@@ -3327,6 +3327,117 @@ static E *gen_expr(Node *node) {
   }
 }
 
+typedef struct {
+  uint64_t begin;
+  uint64_t end;
+  uint32_t label;
+} CaseRange;
+
+typedef struct {
+  int selector;
+  const char *ty;
+  uint64_t sign_bit;
+  uint32_t no_match;
+} Dispatch;
+
+enum { MAX_COMPARED_RANGES = 6 };
+
+static uint64_t switch_order(int64_t v, const char *ty, uint64_t sign_bit) {
+  if (!strcmp(ty, "I32"))
+    v = (int32_t)v;
+  else if (!strcmp(ty, "U32"))
+    v = (uint32_t)v;
+  return (uint64_t)v ^ sign_bit;
+}
+
+static int compare_case_ranges(const void *a, const void *b) {
+  uint64_t x = ((const CaseRange *)a)->begin, y = ((const CaseRange *)b)->begin;
+  return (x > y) - (x < y);
+}
+
+static E *dispatch_bound(Dispatch *d, uint64_t order) {
+  return switch_const((int64_t)(order ^ d->sign_bit), d->ty);
+}
+
+static uint32_t shared_case_label(Node *node) {
+  while (node->lhs && node->lhs->kind == ND_CASE)
+    node = node->lhs;
+  return case_id(node);
+}
+
+static int merge_adjacent_ranges(CaseRange *ranges, int n) {
+  int last = 0;
+  for (int i = 1; i < n; i++) {
+    if (ranges[i].label == ranges[last].label && ranges[i].begin == ranges[last].end + 1)
+      ranges[last].end = ranges[i].end;
+    else
+      ranges[++last] = ranges[i];
+  }
+  return n ? last + 1 : 0;
+}
+
+static void emit_range_tests(Dispatch *d, CaseRange *ranges, int n) {
+  for (int i = 0; i < n; i++) {
+    E *begin = dispatch_bound(d, ranges[i].begin);
+    if (ranges[i].begin == ranges[i].end) {
+      OP(nj_op_jmpif(out, e_binary("Eq", d->ty, e_local(d->selector, d->ty), begin), ranges[i].label));
+      continue;
+    }
+    bool wide = !strcmp(d->ty, "I64") || !strcmp(d->ty, "U64");
+    const char *unsigned_ty = wide ? "U64" : "U32";
+    E *above_begin = e_binary("Sub", unsigned_ty, as_type(e_local(d->selector, d->ty), unsigned_ty),
+                              as_type(begin, unsigned_ty));
+    E *length = switch_const((int64_t)(ranges[i].end - ranges[i].begin), unsigned_ty);
+    OP(nj_op_jmpif(out, e_binary("Le", unsigned_ty, above_begin, length), ranges[i].label));
+  }
+  OP(nj_op_jmp(out, d->no_match));
+}
+
+static void emit_dispatch(Dispatch *d, CaseRange *ranges, int n) {
+  if (n <= MAX_COMPARED_RANGES) {
+    emit_range_tests(d, ranges, n);
+    return;
+  }
+  int middle = n / 2;
+  uint32_t lower = fresh_label();
+  OP(nj_op_jmpif(out, e_binary("Lt", d->ty, e_local(d->selector, d->ty),
+                               dispatch_bound(d, ranges[middle].begin)), lower));
+  emit_dispatch(d, ranges + middle, n - middle);
+  OP(nj_op_label(out, lower));
+  emit_dispatch(d, ranges, middle);
+}
+
+static bool emit_sorted_dispatch(Node *node, int selector, const char *ty, uint32_t no_match) {
+  int ncase = 0;
+  for (Node *n = node->case_next; n; n = n->case_next)
+    ncase++;
+  if (ncase <= MAX_COMPARED_RANGES)
+    return false;
+
+  Dispatch d = {selector, ty, 0, no_match};
+  if (!strcmp(ty, "I32") || !strcmp(ty, "I64"))
+    d.sign_bit = 1ull << 63;
+  CaseRange *ranges = malloc((size_t)ncase * sizeof(*ranges));
+  if (!ranges)
+    error("out of memory");
+  int count = 0;
+  for (Node *n = node->case_next; n; n = n->case_next) {
+    CaseRange range = {switch_order(n->begin, ty, d.sign_bit), switch_order(n->end, ty, d.sign_bit),
+                       shared_case_label(n)};
+    if (range.begin <= range.end)
+      ranges[count++] = range;
+  }
+  qsort(ranges, count, sizeof(*ranges), compare_case_ranges);
+
+  bool disjoint = true;
+  for (int i = 1; i < count; i++)
+    disjoint &= ranges[i - 1].end < ranges[i].begin;
+  if (disjoint)
+    emit_dispatch(&d, ranges, merge_adjacent_ranges(ranges, count));
+  free(ranges);
+  return disjoint;
+}
+
 // ───────────────────────── statements ─────────────────────────
 
 // Every statement is a place a temporary stops being readable: its value is gone
@@ -3467,6 +3578,13 @@ static void gen_stmt_inner(Node *node) {
     if (node->default_case)
       add_case(node->default_case, fresh_label());
 
+    uint32_t no_match = node->default_case ? case_id(node->default_case) : l_end;
+    if (native_link && emit_sorted_dispatch(node, s_local, sty, no_match)) {
+      gen_stmt(node->then);
+      OP(nj_op_label(out, l_end));
+      return;
+    }
+
     for (Node *n = node->case_next; n; n = n->case_next) {
       uint32_t id = case_id(n);
       E *begin = switch_const(n->begin, sty);
@@ -3479,7 +3597,7 @@ static void gen_stmt_inner(Node *node) {
         OP(nj_op_jmpif(out, e_binary("And", "I32", ge, le), id));
       }
     }
-    OP(nj_op_jmp(out, node->default_case ? case_id(node->default_case) : l_end));
+    OP(nj_op_jmp(out, no_match));
 
     gen_stmt(node->then);
     OP(nj_op_label(out, l_end));
