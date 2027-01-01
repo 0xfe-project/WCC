@@ -134,6 +134,8 @@ void complete_copies(Type *ty) {
     copy->kind = ty->kind;
     copy->size = ty->size;
     copy->align = ty->align;
+    copy->member_align = ty->member_align;
+    copy->struct_align = ty->struct_align;
     copy->members = ty->members;
     copy->is_flexible = ty->is_flexible;
     copy->is_packed = ty->is_packed;

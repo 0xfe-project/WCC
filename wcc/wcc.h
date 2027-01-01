@@ -491,6 +491,8 @@ struct Type {
   bool is_atomic;
   bool is_volatile;
   bool is_const;
+  int member_align;
+  int struct_align;
   Type *origin;       // for type compatibility check
   Type *incomplete_copies;
   Type *next_copy;

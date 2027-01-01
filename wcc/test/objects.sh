@@ -56,6 +56,33 @@ else
   fail=1
 fi
 
+libraries=(-pthread)
+shapes=()
+if [ "$(uname)" = Linux ]; then
+  libraries+=(-latomic)
+  "$host_cc" -dM -E -x c /dev/null | grep -q __clang__ && shapes=(-DHOST_LAYS_OUT_ODD_SIZES_ITS_OWN_WAY)
+fi
+for shared in "aligned_structs -DDEFINES_VARIADIC"; do
+  read -r unit host_only <<<"$shared"
+  source=test/objects/$unit.c
+  ours=(-w ${shapes[@]+"${shapes[@]}"} -DSIDE=ours -DOTHER=theirs -DCHECKS_ALIGNMENT)
+  "$host_cc" -w -O1 ${shapes[@]+"${shapes[@]}"} -DSIDE=theirs -DOTHER=ours $host_only -c "$source" -o "$work/theirs.o"
+  "$host_cc" -w -O1 ${shapes[@]+"${shapes[@]}"} -c "$source" -o "$work/host_main.o"
+  for level in 0 1 2; do
+    if "$wcc" --target=native "-O$level" "${ours[@]}" -c "$source" -o "$work/ours.o" &&
+       "$wcc" --target=native "-O$level" -w ${shapes[@]+"${shapes[@]}"} -c "$source" -o "$work/wcc_main.o" &&
+       "$host_cc" "$work/host_main.o" "$work/ours.o" "$work/theirs.o" "${libraries[@]}" -o "$work/shared" &&
+       "$work/shared" &&
+       "$wcc" --target=native "-O$level" "${ours[@]}" "$source" "$work/wcc_main.o" "$work/theirs.o" -o "$work/shared" &&
+       "$work/shared"; then
+      echo "[PASS] $unit shared with the host compiler, -O$level"
+    else
+      echo "[FAIL] $unit shared with the host compiler, -O$level"
+      fail=1
+    fi
+  done
+done
+
 for level in 0 1 2; do
   if "$wcc" --target=native "-O$level" test/objects/merged_frames.c -o "$work/merged_frames" && "$work/merged_frames"; then
     echo "[PASS] an inlined function's frame inside an over-aligned one, -O$level"

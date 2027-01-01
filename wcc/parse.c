@@ -3773,8 +3773,9 @@ static void lay_out(Type *ty) {
   for (Member *mem = ty->members; mem; mem = mem->next) {
     int end = place_member(ty, mem, ty->kind == TY_UNION ? 0 : bits);
     bits = MAX(bits, end);
-    ty->align = MAX(ty->align, mem->align);
+    ty->member_align = MAX(ty->member_align, mem->align);
   }
+  ty->align = ty->struct_align = MAX(ty->align, ty->member_align);
   ty->size = align_to(bits, ty->align * 8) / 8;
   for (Member *mem = ty->members; mem; mem = mem->next)
     if (mem->is_bitfield)

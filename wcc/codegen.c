@@ -791,15 +791,33 @@ static void sort_by_offset(AbiFieldEnt *fields, int n) {
   }
 }
 
+static bool is_homogeneous_float(Type *ty, AbiFieldEnt *fields, int n) {
+  if (!n || (fields[0].ty.kind != ABI_F32 && fields[0].ty.kind != ABI_F64))
+    return false;
+  int element = fields[0].ty.kind == ABI_F32 ? 4 : 8;
+  int count = 0;
+  for (int i = 0; i < n; i++) {
+    if (!abi_type_eq(fields[i].ty, fields[0].ty))
+      return false;
+    count += i == 0 || fields[i].offset != fields[i - 1].offset;
+  }
+  return count <= 4 && count * element == ty->size;
+}
+
+static int abi_alignment(Type *ty, AbiFieldEnt *fields, int n) {
+  bool is_arm = target.kind == TGT_LINUX_ARM64 || target.kind == TGT_DARWIN_ARM64 ||
+                target.kind == TGT_IOS_ARM64;
+  bool is_indirect = is_arm && ty->size > 16 && !is_homogeneous_float(ty, fields, n);
+  int align = is_indirect ? ty->align
+              : target.kind == TGT_LINUX_ARM64 ? ty->member_align : ty->struct_align;
+  int power = 1;
+  while (power < align)
+    power *= 2;
+  return power;
+}
+
 static uint32_t intern_abi_struct(Type *ty) {
   uint32_t size = ty->size > 0 ? (uint32_t)ty->size : 0;
-  uint32_t align = ty->align > 0 ? (uint32_t)ty->align : 1;
-  if ((align & (align - 1)) != 0) {
-    uint32_t p = 1;
-    while (p < align)
-      p <<= 1;
-    align = p;
-  }
   AbiFieldEnt *fields = NULL;
   int nfields = 0, cap = 0;
   for (Member *m = ty->members; m; m = m->next) {
@@ -809,6 +827,7 @@ static uint32_t intern_abi_struct(Type *ty) {
       collect_abi_fields(m->ty, (uint32_t)m->offset, &fields, &nfields, &cap);
   }
   sort_by_offset(fields, nfields);
+  uint32_t align = (uint32_t)abi_alignment(ty, fields, nfields);
 
   for (int i = 0; i < nabi_structs; i++) {
     AbiStructEnt *s = &abi_structs[i];
@@ -894,6 +913,8 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
       i128_abi_struct.kind = TY_STRUCT;
       i128_abi_struct.size = 16;
       i128_abi_struct.align = 16;
+      i128_abi_struct.member_align = 16;
+      i128_abi_struct.struct_align = 16;
       i128_abi_struct.members = &i128_m_lo;
     }
     v.kind = ABI_STRUCT;
