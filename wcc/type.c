@@ -62,6 +62,16 @@ bool is_wide_long_double(Type *ty) {
   return ty->kind == TY_LDOUBLE && target.ldouble_format != LDOUBLE_BINARY64;
 }
 
+bool holds_long_double(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return holds_long_double(ty->base);
+  if (is_record(ty))
+    for (Member *mem = ty->members; mem; mem = mem->next)
+      if (holds_long_double(mem->ty))
+        return true;
+  return ty->kind == TY_LDOUBLE;
+}
+
 typedef enum { CLASS_NONE, CLASS_INTEGER, CLASS_SSE, CLASS_X87, CLASS_MEMORY } SysvClass;
 
 typedef struct {
@@ -117,6 +127,21 @@ static SysvClasses classify_sysv(Type *ty, int offset) {
   return classes;
 }
 
+static bool is_sysv_pair_of(SysvClass class, Type *ty) {
+  if (target.ldouble_format != LDOUBLE_X87 || ty->size != 16 || ty->kind == TY_INT128 || ty->kind == TY_ARRAY)
+    return false;
+  SysvClasses classes = classify_sysv(ty, 0);
+  return classes.eightbyte[0] == class && classes.eightbyte[1] == class;
+}
+
+bool returns_on_x87_stack(Type *ty) {
+  return is_sysv_pair_of(CLASS_X87, ty);
+}
+
+bool is_integer_pair(Type *ty) {
+  return is_sysv_pair_of(CLASS_INTEGER, ty);
+}
+
 static bool is_sysv_register_record(Type *ty) {
   if (target.ldouble_format != LDOUBLE_X87 || !is_record(ty) || ty->size <= 0 || ty->size > 16)
     return false;
@@ -164,6 +189,41 @@ int va_register_layout(Type *ty) {
     return homogeneous_element(ty)->size;
   SysvClasses classes = classify_sysv(ty, 0);
   return classes.eightbyte[0] | classes.eightbyte[1] << 2;
+}
+
+static void write_word(char *buf, uint64_t word) {
+  for (int i = 0; i < 8; i++)
+    buf[i] = word >> (8 * i);
+}
+
+void write_long_double(char *buf, double value) {
+  enum { FRACTION_BITS = 52, MAX_EXPONENT = 0x7ff, REBIAS = 16383 - 1023, WIDE_MAX_EXPONENT = 0x7fff };
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  if (target.ldouble_format == LDOUBLE_BINARY64) {
+    write_word(buf, bits);
+    return;
+  }
+
+  uint64_t hidden_bit = 1ULL << FRACTION_BITS;
+  uint64_t sign = bits >> 63;
+  uint64_t fraction = bits & (hidden_bit - 1);
+  int exponent = bits >> FRACTION_BITS & MAX_EXPONENT;
+  bool is_zero = !exponent && !fraction;
+  if (!exponent && !is_zero) {
+    for (exponent = 1; !(fraction & hidden_bit); exponent--)
+      fraction <<= 1;
+    fraction -= hidden_bit;
+  }
+  uint64_t wide_exponent = is_zero ? 0 : exponent == MAX_EXPONENT ? WIDE_MAX_EXPONENT : exponent + REBIAS;
+
+  if (target.ldouble_format == LDOUBLE_X87) {
+    write_word(buf, is_zero ? 0 : 1ULL << 63 | fraction << 11);
+    write_word(buf + 8, sign << 15 | wide_exponent);
+  } else {
+    write_word(buf, fraction << 60);
+    write_word(buf + 8, sign << 63 | wide_exponent << 48 | fraction >> 4);
+  }
 }
 
 static bool same_qualifiers(Type *t1, Type *t2) {

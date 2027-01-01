@@ -56,10 +56,7 @@ run_wasm() {
 deliberate_refusal() {
   case "$1-$target" in
     asm-*) echo "this expression is not supported yet" ;;
-    function-native)
-      echo "the address of a variadic function defined here is unsupported"
-      echo "a long double passed between wcc and other C code is unsupported on this target"
-      ;;
+    function-native) echo "the address of a variadic function defined here is unsupported" ;;
     constexpr-wasm) echo "a constant shift past the width of its type" ;;
     *) return 1 ;;
   esac

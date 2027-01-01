@@ -180,6 +180,7 @@ typedef enum {
   ABI_F32,
   ABI_F64,
   ABI_PTR,
+  ABI_V128,
   ABI_STRUCT,
 } AbiKind;
 
@@ -742,6 +743,7 @@ static void emit_abi_type(NirBuf *b, AbiTypeVal t) {
   case ABI_F32: nir_push(b, 9); return;
   case ABI_F64: nir_push(b, 10); return;
   case ABI_PTR: nir_push(b, 11); return;
+  case ABI_V128: nir_push(b, 12); return;
   case ABI_STRUCT:
     nir_push(b, 13);
     nir_push(b, t.struct_id);
@@ -771,7 +773,18 @@ static void collect_abi_fields(Type *ty, uint32_t base_offset, AbiFieldEnt **fie
       collect_abi_fields(ty->base, base_offset + (uint32_t)(i * ty->base->size), fields, n, cap);
     return;
   }
-  push_abi_field(fields, n, cap, base_offset, c_type_to_abi(ty));
+  AbiTypeVal leaf = is_wide_long_double(ty) ? (AbiTypeVal){ABI_V128, 0} : c_type_to_abi(ty);
+  push_abi_field(fields, n, cap, base_offset, leaf);
+}
+
+static void collect_x87_fields(Type *ty, AbiFieldEnt **fields, int *n, int *cap) {
+  if (is_integer_pair(ty)) {
+    push_abi_field(fields, n, cap, 0, (AbiTypeVal){ABI_U64, 0});
+    push_abi_field(fields, n, cap, 8, (AbiTypeVal){ABI_U64, 0});
+    return;
+  }
+  AbiTypeVal misaligned_so_passed_in_memory = {ABI_U16, 0};
+  push_abi_field(fields, n, cap, 1, misaligned_so_passed_in_memory);
 }
 
 static void collect_bitfield_bytes(Member *m, AbiFieldEnt **fields, int *n, int *cap) {
@@ -802,7 +815,10 @@ static uint32_t intern_abi_struct(Type *ty) {
   }
   AbiFieldEnt *fields = NULL;
   int nfields = 0, cap = 0;
-  for (Member *m = ty->members; m; m = m->next) {
+  bool has_x87_part = target.ldouble_format == LDOUBLE_X87 && holds_long_double(ty);
+  if (has_x87_part)
+    collect_x87_fields(ty, &fields, &nfields, &cap);
+  for (Member *m = has_x87_part ? NULL : ty->members; m; m = m->next) {
     if (m->is_bitfield)
       collect_bitfield_bytes(m, &fields, &nfields, &cap);
     else if (m->ty->kind != TY_VOID && (uint32_t)m->offset < size)
@@ -842,6 +858,13 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
   AbiTypeVal v = {ABI_VOID, 0};
   if (!ty)
     return v;
+  if (is_wide_long_double(ty)) {
+    Member value = {.ty = ty};
+    Type wrapper = {.kind = TY_STRUCT, .size = 16, .align = 16, .members = &value};
+    v.kind = ABI_STRUCT;
+    v.struct_id = intern_abi_struct(&wrapper);
+    return v;
+  }
   switch (ty->kind) {
   case TY_VOID:
     v.kind = ABI_VOID;
@@ -909,6 +932,10 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
   return v;
 }
 
+static AbiTypeVal c_result_abi(Type *ty) {
+  return c_type_to_abi(returns_on_x87_stack(ty) ? ty_void : ty);
+}
+
 static uint32_t intern_call_c_sig(const AbiTypeVal *params, int nparams, AbiTypeVal ret,
                                   int32_t fixed_args) {
   for (int i = 0; i < ncall_c_sigs; i++) {
@@ -956,7 +983,7 @@ static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noretur
   int idx = 0;
   for (Type *p = fnty ? fnty->params : NULL; p; p = p->next)
     params[idx++] = c_type_to_abi(p);
-  AbiTypeVal ret = c_type_to_abi(fnty ? fnty->return_ty : ty_void);
+  AbiTypeVal ret = c_result_abi(fnty ? fnty->return_ty : ty_void);
   int32_t fixed = takes_varargs(fnty) ? (int32_t)np : -1;
   uint32_t sig = intern_call_c_sig(params, np, ret, fixed);
   free(params);
@@ -1378,9 +1405,50 @@ static E *gen_addr(Node *node) {
   }
 }
 
+static void call_runtime(const char *name, Type *result, Type *params, E **args, E *dst, int value) {
+  Type *fnty = func_type(result);
+  fnty->params = params;
+  size_t nargs = 0;
+  for (Type *param = params; param; param = param->next)
+    nargs++;
+  OP(nj_op_callc(out, intern_extern_func(name, fnty, false), -1, args, nargs, dst, value));
+}
+
+static E *load_long_double(E *addr) {
+  bool x87 = target.ldouble_format == LDOUBLE_X87;
+  int value = new_temp("F64");
+  call_runtime(x87 ? "__wcc_x87_load" : "__trunctfdf2", ty_double,
+               x87 ? pointer_to(ty_ldouble) : copy_type(ty_ldouble), &addr, NULL, value);
+  return e_local((uint32_t)value, "F64");
+}
+
+static void store_long_double(E *addr, E *value) {
+  Type *source = copy_type(ty_double);
+  if (target.ldouble_format == LDOUBLE_X87) {
+    Type *params = pointer_to(ty_ldouble);
+    params->next = source;
+    call_runtime("__wcc_x87_store", ty_void, params, (E *[]){addr, value}, NULL, -1);
+  } else {
+    call_runtime("__extenddftf2", ty_ldouble, source, &value, addr, -1);
+  }
+}
+
+static E *take_x87_result(Type *ty, Obj *buffer) {
+  if (ty->kind == TY_LDOUBLE) {
+    int value = new_temp("F64");
+    call_runtime("__wcc_x87_pop_double", ty_double, NULL, NULL, NULL, value);
+    return e_local((uint32_t)value, "F64");
+  }
+  E *addr = frame_addr(buffer->offset);
+  call_runtime("__wcc_x87_pop", ty_void, pointer_to(ty), &addr, NULL, -1);
+  return frame_addr(buffer->offset);
+}
+
 static E *gen_load(Node *node, Type *ty, E *addr) {
   if (!is_scalar(ty))
     unsupported(node->tok, "reading a struct, union or array by value");
+  if (is_wide_long_double(ty))
+    return load_long_double(as_type(addr, PTR_TY));
   const char *mt = mem_ty(ty);
   const char *want = ir_ty(ty);
   E *v;
@@ -2475,11 +2543,12 @@ static E *promote_vararg(E *val, Type *ty) {
   return is_integer(ty) && ty->size < 4 ? to_narrow(val, ty) : val;
 }
 
-// One "..." argument, stored into the caller's buffer at `off`. The callee reads
-// it back with va_arg, which walks the same slots in the same order: a slot is
-// rounded to eight bytes, and a wider alignment pads before it.
 static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
   E *addr = e_addr(frame_addr(vb->offset), off);
+  if (is_wide_long_double(ty)) {
+    store_long_double(addr, val);
+    return;
+  }
   if (is_aggregate(ty)) {
     OP(nj_op_memorycopy(out, addr, val, e_i32(ty->size)));
     return;
@@ -2639,53 +2708,30 @@ static bool declares_vla(Node *block) {
   return false;
 }
 
-static bool holds_long_double(Type *ty) {
-  if (ty->kind == TY_ARRAY)
-    return holds_long_double(ty->base);
-  if (is_aggregate(ty))
-    for (Member *mem = ty->members; mem; mem = mem->next)
-      if (holds_long_double(mem->ty))
-        return true;
-  return ty->kind == TY_LDOUBLE;
+static E *by_value_argument(Node *call, int position, Type *ty, E *val) {
+  if (!is_wide_long_double(ty))
+    return as_type(val, PTR_TY);
+  if (!call->ldouble_args)
+    unsupported(call->tok, "a long double parameter the declaration in scope does not mention");
+  int slot = call->ldouble_args->offset + 16 * position;
+  store_long_double(frame_addr(slot), as_type(val, "F64"));
+  return frame_addr(slot);
 }
 
-static bool exchanges_long_double(Type *ty) {
-  while (ty->kind == TY_PTR)
-    ty = ty->base;
-  return holds_long_double(ty);
-}
-
-static void refuse_long_double_in_c(Token *tok, Type *ty) {
-  if (target.ldouble_size > 8 && exchanges_long_double(ty))
-    error_tok(tok, "a long double passed between wcc and other C code is unsupported on this target: "
-                   "wcc computes with a double where the C ABI has a wider type");
-}
-
-static void refuse_long_double_signature(Token *tok, Type *fnty) {
-  refuse_long_double_in_c(tok, fnty->return_ty);
-  for (Type *param = fnty->params; param; param = param->next)
-    refuse_long_double_in_c(tok, param);
-}
-
-static void refuse_long_double_call(Node *node, Type *fnty) {
-  refuse_long_double_signature(node->tok, fnty);
-  Type *param = fnty->params;
-  for (Node *arg = node->args; arg; arg = arg->next) {
-    if (!param)
-      refuse_long_double_in_c(arg->tok, arg->ty);
-    param = param ? param->next : NULL;
-  }
+static E *result_in_buffer(Type *ty, Obj *buffer) {
+  E *addr = frame_addr(buffer->offset);
+  return is_wide_long_double(ty) ? load_long_double(addr) : addr;
 }
 
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
-  refuse_long_double_call(node, fnty);
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
   uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
   uint32_t base_sig = extern_funcs[ef_idx].sig;
 
-  Obj *rb = is_aggregate(node->ty) ? node->ret_buffer : NULL;
-  if (is_aggregate(node->ty) && !rb)
+  Type *ret_ty = fnty ? fnty->return_ty : node->ty;
+  Obj *rb = node->ret_buffer;
+  if ((is_aggregate(ret_ty) || is_wide_long_double(ret_ty)) && !rb)
     unsupported(node->tok, "a struct or union returned by this call");
 
   int nargs = 0;
@@ -2708,7 +2754,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
       if (ab.kind == ABI_STRUCT)
-        args[i] = as_type(val, PTR_TY);
+        args[i] = by_value_argument(node, i, declared, val);
       else
         args[i] = as_type(val, abi_type_ir_name(ab));
       declared = declared->next;
@@ -2716,19 +2762,18 @@ static E *gen_call_c(Node *node, Obj *fn) {
       i++;
       continue;
     }
-    // Variadic or unprototyped argument: apply C default argument promotions.
     Type *pty = vararg_promoted(arg->ty);
     val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
-      args[i] = as_type(val, PTR_TY);
+      args[i] = by_value_argument(node, i, pty, val);
     else
       args[i] = as_type(val, abi_type_ir_name(ab));
     i++;
   }
 
-  AbiTypeVal ret_abi = c_type_to_abi(fnty ? fnty->return_ty : node->ty);
+  AbiTypeVal ret_abi = c_result_abi(ret_ty);
   int32_t fixed_args = variadic ? (int32_t)nfixed : -1;
   uint32_t call_sig = intern_call_c_sig(arg_abis, i, ret_abi, fixed_args);
   int32_t sig_override = (call_sig == base_sig) ? -1 : (int32_t)call_sig;
@@ -2739,14 +2784,14 @@ static E *gen_call_c(Node *node, Obj *fn) {
       unsupported(node->tok, "a tail call with arguments its callee does not declare");
     OP(nj_op_return_callc(out, ef_idx, args, (size_t)i));
     result = NULL;
-  } else if (rb) {
+  } else if (ret_abi.kind == ABI_STRUCT) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc(out, ef_idx, sig_override, args, (size_t)i, dst, -1));
     e_free(dst);
-    result = frame_addr(rb->offset);
+    result = result_in_buffer(ret_ty, rb);
   } else if (ret_abi.kind == ABI_VOID) {
     OP(nj_op_callc(out, ef_idx, sig_override, args, (size_t)i, NULL, -1));
-    result = e_i32(0);
+    result = returns_on_x87_stack(ret_ty) ? take_x87_result(ret_ty, rb) : e_i32(0);
   } else {
     const char *rty = abi_type_ir_name(ret_abi);
     int t = new_temp(rty);
@@ -2770,8 +2815,9 @@ static E *gen_call_c_indirect(Node *node) {
   if (!fnty || fnty->kind != TY_FUNC)
     fnty = node->func_ty;
 
-  Obj *rb = is_aggregate(node->ty) ? node->ret_buffer : NULL;
-  if (is_aggregate(node->ty) && !rb)
+  Type *ret_ty = fnty ? fnty->return_ty : node->ty;
+  Obj *rb = node->ret_buffer;
+  if ((is_aggregate(ret_ty) || is_wide_long_double(ret_ty)) && !rb)
     unsupported(node->tok, "a struct or union returned by this call");
 
   int nargs = 0;
@@ -2794,7 +2840,7 @@ static E *gen_call_c_indirect(Node *node) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
       if (ab.kind == ABI_STRUCT)
-        args[i] = as_type(val, PTR_TY);
+        args[i] = by_value_argument(node, i, declared, val);
       else
         args[i] = as_type(val, abi_type_ir_name(ab));
       declared = declared->next;
@@ -2807,14 +2853,14 @@ static E *gen_call_c_indirect(Node *node) {
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
-      args[i] = as_type(val, PTR_TY);
+      args[i] = by_value_argument(node, i, pty, val);
     else
       args[i] = as_type(val, abi_type_ir_name(ab));
     i++;
   }
 
   E *callee_e = to_temp(as_type(gen_expr(callee), PTR_TY));
-  AbiTypeVal ret_abi = c_type_to_abi(fnty ? fnty->return_ty : node->ty);
+  AbiTypeVal ret_abi = c_result_abi(ret_ty);
   int32_t fixed_args = variadic ? (int32_t)nfixed : -1;
   uint32_t call_sig = intern_call_c_sig(arg_abis, i, ret_abi, fixed_args);
 
@@ -2822,14 +2868,14 @@ static E *gen_call_c_indirect(Node *node) {
   if (node->is_tail_call) {
     OP(nj_op_return_callc_indirect(out, call_sig, callee_e, args, (size_t)i));
     result = NULL;
-  } else if (rb) {
+  } else if (ret_abi.kind == ABI_STRUCT) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, dst, -1));
     e_free(dst);
-    result = frame_addr(rb->offset);
+    result = result_in_buffer(ret_ty, rb);
   } else if (ret_abi.kind == ABI_VOID) {
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, NULL, -1));
-    result = e_i32(0);
+    result = returns_on_x87_stack(ret_ty) ? take_x87_result(ret_ty, rb) : e_i32(0);
   } else {
     const char *rty = abi_type_ir_name(ret_abi);
     int t = new_temp(rty);
@@ -2856,10 +2902,10 @@ static E *gen_call_c_indirect(Node *node) {
 static bool fn_needs_c_abi_sig(Type *fnty) {
   if (!native_link || !fnty || fnty->kind != TY_FUNC || takes_varargs(fnty))
     return false;
-  if (is_aggregate(fnty->return_ty))
+  if (is_aggregate(fnty->return_ty) || is_wide_long_double(fnty->return_ty))
     return true;
   for (Type *p = fnty->params; p; p = p->next)
-    if (is_aggregate(p))
+    if (is_aggregate(p) || is_wide_long_double(p))
       return true;
   return false;
 }
@@ -2876,6 +2922,43 @@ static bool packs_narrow_stack_arguments(Type *fnty) {
 static bool fn_declares_c_abi_sig(Type *fnty) {
   return fn_needs_c_abi_sig(fnty) ||
          (native_link && !takes_varargs(fnty) && packs_narrow_stack_arguments(fnty));
+}
+
+static bool takes_by_address(Type *fnty, Type *param) {
+  return is_aggregate(param) || (is_wide_long_double(param) && fn_declares_c_abi_sig(fnty));
+}
+
+static bool returns_through_address(Type *fnty) {
+  Type *ty = fnty->return_ty;
+  bool on_x87_stack = returns_on_x87_stack(ty) && fn_declares_c_abi_sig(fnty);
+  return takes_by_address(fnty, ty) && !on_x87_stack;
+}
+
+static void gen_return(E *value, Type *fnty) {
+  Type *ty = fnty->return_ty;
+  if (!takes_by_address(fnty, ty)) {
+    int t = new_temp(value->ty);
+    set_local((uint32_t)t, value);
+    e_free(value);
+    restore_frame();
+    OP(nj_op_return(out, e_local((uint32_t)t, local_ty[t])));
+    return;
+  }
+  if (returns_through_address(fnty)) {
+    if (is_aggregate(ty)) {
+      E *src = to_temp(value);
+      OP(nj_op_memorycopy(out, e_local(0, PTR_TY), src, e_i32(ty->size)));
+      e_free(src);
+    } else {
+      store_long_double(e_local(0, PTR_TY), value);
+    }
+  } else if (is_aggregate(ty)) {
+    call_runtime("__wcc_x87_push", ty_void, pointer_to(ty), &value, NULL, -1);
+  } else {
+    call_runtime("__wcc_x87_push_double", ty_void, copy_type(ty_double), &value, NULL, -1);
+  }
+  restore_frame();
+  OP(nj_op_return_void(out));
 }
 
 static E *gen_call(Node *node) {
@@ -2901,10 +2984,8 @@ static E *gen_call_holding_arguments(Node *node) {
     if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
       return gen_call_c_indirect(node);
   }
-  if (!direct && (native_link || target.kind == TGT_GPU64)) {
-    refuse_long_double_call(node, node->func_ty);
+  if (!direct && (native_link || target.kind == TGT_GPU64))
     return gen_call_c_indirect(node);
-  }
   uint32_t idx = 0;
   uint32_t type_idx = 0;
   if (direct) {
@@ -3512,6 +3593,10 @@ static E *gen_expr(Node *node) {
       e_free(addr);
       return extract_bits(e_local((uint32_t)t, local_ty[t]), node->lhs->ty, 0, mem->bit_width);
     }
+    if (is_wide_long_double(node->lhs->ty)) {
+      store_long_double(addr, as_type(e_local((uint32_t)t, local_ty[t]), "F64"));
+      return e_local((uint32_t)t, local_ty[t]);
+    }
     E *sval = store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty));
     if (node->lhs->ty->is_volatile)
       OP(nj_op_volatile_store(out, mem_ty(node->lhs->ty), addr, sval));
@@ -3911,28 +3996,12 @@ static void gen_stmt_inner(Node *node) {
       gen_expr(node->lhs);
       return;
     }
-    E *v = node->lhs ? gen_expr(node->lhs) : NULL;
-    // The value of an aggregate expression is its address, so returning one
-    // is a copy through the hidden buffer pointer — local 0 — and the copy
-    // has to happen before the frame goes away.
-    bool agg = v && is_aggregate(node->lhs->ty);
-    int t = -1;
-    if (agg) {
-      E *src = to_temp(v);
-      OP(nj_op_memorycopy(out, e_local(0, PTR_TY), src, e_i32(node->lhs->ty->size)));
-      e_free(src);
-    } else if (v) {
-      t = new_temp(v->ty);
-      set_local(t, v);
-      e_free(v);
+    if (node->lhs) {
+      gen_return(gen_expr(node->lhs), emitting_fn->ty);
+      return;
     }
     restore_frame();
-    if (agg)
-      OP(nj_op_return_void(out));
-    else if (t >= 0)
-      OP(nj_op_return(out, e_local(t, local_ty[t])));
-    else
-      OP(nj_op_return_void(out));
+    OP(nj_op_return_void(out));
     return;
   }
 
@@ -4400,10 +4469,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // prologue would be guarding and shaping an empty region.
   restore_needed = !native_link && (frame_size > 0 || fn->uses_alloca);
 
-  // A struct or union return cannot be a wasm value, so the caller passes the
-  // address of its buffer as a hidden first parameter, exactly as the C ABI
-  // does; param i is then wasm local i + 1.
-  bool sret = is_aggregate(fn->ty->return_ty);
+  bool sret = returns_through_address(fn->ty);
   int arg_base = 0;
   if (sret) {
     add_local(PTR_TY);
@@ -4417,7 +4483,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (sret && fn->ty->return_ty->size > 16 && first_param)
     first_param = first_param->next;
   for (Obj *p = first_param; p; p = p->next)
-    add_local(is_aggregate(p->ty) ? PTR_TY : ir_ty(p->ty));
+    add_local(takes_by_address(fn->ty, p->ty) ? PTR_TY : ir_ty(p->ty));
   // A variadic function's last wasm parameter is the address of the caller's
   // argument buffer; a wasm signature is fixed, so the "..." arguments cannot
   // be parameters of their own.
@@ -4436,7 +4502,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     int k = 0;
     for (Obj *p = first_param; p; p = p->next)
       pabis[k++] = c_type_to_abi(p->ty);
-    AbiTypeVal ret_abi = c_type_to_abi(fn->ty->return_ty);
+    AbiTypeVal ret_abi = c_result_abi(fn->ty->return_ty);
     uint32_t sig_idx = intern_call_c_sig(pabis, np, ret_abi, -1);
     free(pabis);
     push_func_c_abi_sig(func_index(fn), sig_idx);
@@ -4456,7 +4522,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     var->promoted = -1;
   int pi = arg_base;
   for (Obj *p = first_param; p; p = p->next, pi++)
-    if (!p->in_frame && !is_aggregate(p->ty))
+    if (!p->in_frame && !takes_by_address(fn->ty, p->ty))
       p->promoted = pi;
   for (Obj *var = fn->locals; var; var = var->next)
     if (!var->in_frame && var->promoted < 0)
@@ -4471,8 +4537,6 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
-  if (native_link && opt_c && !fn->is_static)
-    refuse_long_double_signature(fn->tok, fn->ty);
   if (native_link && frame_size) {
     int align = frame_align(fn);
     int reserved = frame_size + align - NATIVE_STACK_ALIGN;
@@ -4511,13 +4575,14 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   }
   int i = arg_base;
   for (Obj *p = first_param; p; p = p->next) {
-    if (is_aggregate(p->ty)) {
-      // The caller passed the address of its own object; C says the callee
-      // gets a copy, so the copy happens here. That is also why &param is a
-      // per-activation address and why the argument needs no caller-side
-      // temporary.
+    bool by_address = takes_by_address(fn->ty, p->ty);
+    if (by_address && p->promoted >= 0) {
+      set_local((uint32_t)p->promoted, load_long_double(e_local((uint32_t)i, PTR_TY)));
+    } else if (by_address) {
       OP(nj_op_memorycopy(out, frame_addr(p->offset), e_local((uint32_t)i, local_ty[i]),
                           e_i32(p->ty->size)));
+    } else if (p->promoted < 0 && is_wide_long_double(p->ty)) {
+      store_long_double(frame_addr(p->offset), e_local((uint32_t)i, "F64"));
     } else if (p->promoted < 0) {
       OP(nj_op_store(out, mem_ty(p->ty), frame_addr(p->offset),
                      store_value(e_local((uint32_t)i, local_ty[i]), mem_ty(p->ty)), 0, 0));
@@ -4584,22 +4649,21 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (fn->body)
     gen_stmt(fn->body);
 
-  // The body may run off its end, which C leaves undefined. chibicc emits nothing
-  // there, so the caller gets whatever the return register held; this emits a
-  // return of zero instead -- a value of the right type rather than a trap -- and
-  // it is dead code whenever the body really ends in a return. chibicc's own
-  // test suite has a char * function with no return statement at all.
   Type *rty = fn->ty->return_ty;
-  restore_frame();
-  if (rty->kind == TY_VOID || is_aggregate(rty))
-    OP(nj_op_return_void(out));
-  else
-    OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  if (is_wide_long_double(rty)) {
+    gen_return(f_const("F64", 0), fn->ty);
+  } else {
+    restore_frame();
+    if (rty->kind == TY_VOID || is_aggregate(rty))
+      OP(nj_op_return_void(out));
+    else
+      OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  }
   emit_scope_exits();
 
   uint32_t start_word = (uint32_t)func_bodies->len;
   emit_type_array(func_bodies, local_ty, nparams);
-  if (fn->ty->return_ty->kind == TY_VOID || sret) {
+  if (fn->ty->return_ty->kind == TY_VOID || takes_by_address(fn->ty, fn->ty->return_ty)) {
     nir_push(func_bodies, 0);
   } else {
     const char *rt = ir_ty(fn->ty->return_ty);

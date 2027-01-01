@@ -413,6 +413,7 @@ struct Node {
   // passes its address as one more argument. NULL when the call passes nothing
   // through "...". See parse.c:funcall and codegen.c:gen_call.
   Obj *va_buf;
+  Obj *ldouble_args;
 
   char *label;
   char *unique_label;
@@ -574,8 +575,12 @@ bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_wide_long_double(Type *ty);
+bool returns_on_x87_stack(Type *ty);
+bool is_integer_pair(Type *ty);
+bool holds_long_double(Type *ty);
 VaClass va_class(Type *ty);
 int va_register_layout(Type *ty);
+void write_long_double(char *buf, double value);
 bool is_compatible(Type *t1, Type *t2);
 void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
