@@ -3067,6 +3067,9 @@ static E *gen_expr(Node *node) {
     return r;
   }
 
+  case ND_FABS:
+    return e_unary("Abs", ir_ty(node->ty), gen_expr(node->lhs));
+
   // x != x is true only for a NaN, and the operand is read once.
   case ND_ISNAN: {
     const char *oty = ir_ty(node->lhs->ty);

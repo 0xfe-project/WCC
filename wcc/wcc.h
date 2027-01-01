@@ -326,6 +326,7 @@ typedef enum {
   ND_CTZ,       // __builtin_ctz, __builtin_ctzll
   ND_POPCOUNT,  // __builtin_popcount, __builtin_popcountll
   ND_ISNAN,     // __builtin_isnan
+  ND_FABS,
   ND_MEMCPY,    // __builtin_memcpy, __builtin_memmove
   ND_MEMSET,    // __builtin_memset
   ND_ATOMIC_CAS,      // __sync_val_compare_and_swap: yields the old value

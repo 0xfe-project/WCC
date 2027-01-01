@@ -17,6 +17,7 @@
 // parser.
 
 #include "wcc.h"
+#include <math.h>
 
 typedef struct {
   Obj *var;
@@ -2782,6 +2783,7 @@ static bool is_const_expr(Node *node) {
   case ND_NEG:
   case ND_NOT:
   case ND_BITNOT:
+  case ND_FABS:
   case ND_CAST:
     return is_const_expr(node->lhs);
   case ND_ADDR:
@@ -2813,6 +2815,8 @@ static double eval_double_operation(Node *node) {
     return eval_double(node->lhs) / eval_double(node->rhs);
   case ND_NEG:
     return -eval_double(node->lhs);
+  case ND_FABS:
+    return fabs(eval_double(node->lhs));
   case ND_COND:
     return eval_truth(node->cond) ? eval_double(node->then) : eval_double(node->els);
   case ND_COMMA:
@@ -4543,15 +4547,53 @@ static Node *builtin_call(Token **rest, Token *tok) {
     return new_num(0, start);
   }
 
-  // NAN, and the payload argument nobody here reads.
-  if (equal(tok, "__builtin_nanf") || equal(tok, "__builtin_nan")) {
-    bool is_float = equal(tok, "__builtin_nanf");
-    assign(&tok, skip(tok->next, "("));
-    *rest = skip(tok, ")");
-    Node *node = new_num(0, start);
-    node->ty = is_float ? ty_float : ty_double;
-    node->fval = strtod("nan", NULL);
-    return node;
+  {
+    struct {
+      char *name;
+      Type *ty;
+      bool takes_payload;
+      double val;
+    } constants[] = {
+      {"__builtin_nan", ty_double, true, NAN},
+      {"__builtin_nanf", ty_float, true, NAN},
+      {"__builtin_nanl", ty_ldouble, true, NAN},
+      {"__builtin_inf", ty_double, false, HUGE_VAL},
+      {"__builtin_inff", ty_float, false, HUGE_VAL},
+      {"__builtin_infl", ty_ldouble, false, HUGE_VAL},
+      {"__builtin_huge_val", ty_double, false, HUGE_VAL},
+      {"__builtin_huge_valf", ty_float, false, HUGE_VAL},
+      {"__builtin_huge_vall", ty_ldouble, false, HUGE_VAL},
+    };
+    for (int i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
+      if (!equal(tok, constants[i].name))
+        continue;
+      tok = skip(tok->next, "(");
+      if (constants[i].takes_payload)
+        assign(&tok, tok);
+      *rest = skip(tok, ")");
+      Node *node = new_num(0, start);
+      node->ty = constants[i].ty;
+      node->fval = constants[i].val;
+      return node;
+    }
+  }
+
+  {
+    struct {
+      char *name;
+      Type *ty;
+    } magnitudes[] = {
+      {"__builtin_fabs", ty_double},
+      {"__builtin_fabsf", ty_float},
+      {"__builtin_fabsl", ty_ldouble},
+    };
+    for (int i = 0; i < sizeof(magnitudes) / sizeof(*magnitudes); i++) {
+      if (!equal(tok, magnitudes[i].name))
+        continue;
+      Node *arg = assign(&tok, skip(tok->next, "("));
+      *rest = skip(tok, ")");
+      return new_unary(ND_FABS, new_cast(arg, magnitudes[i].ty), start);
+    }
   }
 
   // The TLS and stack intrinsics. This runtime has one main execution context,

@@ -487,6 +487,11 @@ void add_type(Node *node) {
       error_tok(node->tok, "an integer operand is required");
     node->ty = ty_int;
     return;
+  case ND_FABS:
+    if (!is_flonum(node->lhs->ty))
+      error_tok(node->tok, "a floating-point operand is required");
+    node->ty = node->lhs->ty;
+    return;
   case ND_ISNAN:
     if (!is_flonum(node->lhs->ty))
       error_tok(node->tok, "a floating-point operand is required");
