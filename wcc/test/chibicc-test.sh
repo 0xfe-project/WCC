@@ -56,7 +56,10 @@ run_wasm() {
 deliberate_refusal() {
   case "$1-$target" in
     asm-*) echo "this expression is not supported yet" ;;
-    function-native) echo "the address of a variadic function defined here is unsupported" ;;
+    function-native)
+      echo "the address of a variadic function defined here is unsupported"
+      echo "a long double passed between wcc and other C code is unsupported on this target"
+      ;;
     constexpr-wasm) echo "a constant shift past the width of its type" ;;
     *) return 1 ;;
   esac
@@ -105,7 +108,7 @@ for name in "$@"; do
   for level in $levels; do
     label="$name ($target -O$level)"
     if ! build_$target "$name" "$level" >"$work/log" 2>&1; then
-      if refusal=$(deliberate_refusal "$name") && grep -qF "$refusal" "$work/log"; then
+      if refusals=$(deliberate_refusal "$name") && refusal=$(grep -oF -m1 "$refusals" "$work/log"); then
         echo "[REFUSED] $label: $refusal"
         refused=$((refused + 1))
       else
