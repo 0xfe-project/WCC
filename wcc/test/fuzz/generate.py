@@ -21,6 +21,11 @@ typedef short i16; typedef unsigned short u16;
 typedef int i32; typedef unsigned int u32;
 typedef long long i64; typedef unsigned long long u64;
 typedef float f32; typedef double f64; typedef _Bool b1;
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 15
+#define MUSTTAIL
+#else
+#define MUSTTAIL __attribute__((musttail))
+#endif
 static u64 digest = 14695981039346656037ull;
 static void mix(u64 x) { digest = (digest ^ x) * 1099511628211ull; digest ^= digest >> 29; }
 static u64 bits(double x) { union { double d; u64 u; } v = {x}; return x == x ? v.u : 1; }
@@ -683,7 +688,7 @@ def tail_calls(p, name, scope):
         passed = ", ".join(["n - 1", f"h * 31 + {mixed}"] + [p.expr(inner, k, 1) for k in kinds])
         callee = r.choice([other, f"(n & 1 ? {other} : {own})"])
         return (f"static u64 {own}({parameters}) {{\n  if (n <= 0) return h;\n"
-                f"  __attribute__((musttail)) return {callee}({passed});\n}}\n")
+                f"  MUSTTAIL return {callee}({passed});\n}}\n")
     arguments = ", ".join([str(r.choice([5, 40, 100000])), "b"] + [p.expr(scope, k, 1) for k in kinds])
     return (f"static u64 {second}({types});\n{definition(first, second)}{definition(second, first)}"
             f"static u64 {name}({PARAMETERS}) {{ return {first}({arguments}); }}")

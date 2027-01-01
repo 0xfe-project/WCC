@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 first=${1:-1}
 last=${2:-50}
 wcc=${WCC:-./wcc}
-host_cc=${CC:-$(command -v clang || echo cc)}
+host_cc=${CC:-cc}
 work=${KEEP:-$(mktemp -d)}
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$work"' EXIT
 fail=0
