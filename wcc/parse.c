@@ -4850,6 +4850,23 @@ static void note_place(Node *node) {
   }
 }
 
+static bool designates_local(Node *node) {
+  switch (node->kind) {
+  case ND_VAR:
+    return node->var->is_local;
+  case ND_MEMBER:
+    return designates_local(node->lhs);
+  case ND_DEREF:
+    return false;
+  default:
+    return true;
+  }
+}
+
+static bool is_address_of_local(Node *node) {
+  return node && node->kind == ND_ADDR && designates_local(node->lhs);
+}
+
 static void note_escapes_list(Node *node) {
   for (; node; node = node->next)
     note_escapes(node);
@@ -4860,8 +4877,7 @@ static void note_escapes(Node *node) {
     return;
 
   if ((node->kind == ND_ADD || node->kind == ND_SUB) &&
-      ((node->lhs && node->lhs->kind == ND_ADDR) ||
-       (node->rhs && node->rhs->kind == ND_ADDR)))
+      (is_address_of_local(node->lhs) || is_address_of_local(node->rhs)))
     addr_in_arithmetic = true;
 
   if (node->kind == ND_ADDR || (node->kind == ND_ASSIGN && node->lhs &&
