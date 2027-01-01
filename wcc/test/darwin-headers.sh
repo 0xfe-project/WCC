@@ -3,8 +3,8 @@ set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."
 if [[ $(uname -s) != Darwin ]]; then
-  echo "darwin-headers: compares with the macOS SDK, so it runs on macOS only"
-  exit 0
+  echo "NOT RUN: macOS headers are compared with the macOS SDK, which $(uname -s) does not have"
+  exit 77
 fi
 wcc=$PWD/${WCC:-wcc}
 host_cc=${CC:-cc}
