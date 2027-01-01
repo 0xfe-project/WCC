@@ -11,7 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "codegen-core",
 ]
@@ -91,7 +91,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -429,20 +429,20 @@ dependencies = [
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "codegen-core",
  "njvm-gpu-lower",
  "njvm-io",
  "njvm-ir",
- "njvm-link",
  "njvm-metal",
+ "wasm-encoder",
 ]
 
 [[package]]
 name = "njvm-gpu-lower"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
 ]
@@ -450,40 +450,28 @@ dependencies = [
 [[package]]
 name = "njvm-gpu-rt"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 
 [[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
- "njvm-link",
 ]
 
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-tracked-alloc",
-]
-
-[[package]]
-name = "njvm-link"
-version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
-dependencies = [
- "njvm-ir",
- "njvm-tracked-alloc",
- "serde",
- "wasm-encoder",
 ]
 
 [[package]]
 name = "njvm-metal"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-gpu-lower",
  "njvm-ir",
@@ -492,7 +480,7 @@ dependencies = [
 [[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Faot-default-gpu-rt#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#b829003f34d70f9f56fccc61a18075b4381f54a4"
 
 [[package]]
 name = "pkg-config"
