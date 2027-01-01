@@ -1883,8 +1883,13 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
     return cur;
   }
 
-  if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
+  if (ty->kind == TY_DOUBLE) {
     *(double *)(buf + offset) = eval_double(init->expr);
+    return cur;
+  }
+
+  if (ty->kind == TY_LDOUBLE) {
+    write_long_double(buf + offset, eval_double(init->expr));
     return cur;
   }
 
@@ -4047,6 +4052,12 @@ static Type *type_from_arguments(Type *oldstyle, Node *args) {
   return ty;
 }
 
+static Obj *new_memory_slots(int count) {
+  Obj *slots = new_lvar("", array_of(ty_char, 16 * count));
+  slots->align = 16;
+  return slots;
+}
+
 // funcall = (assign ("," assign)*)? ")"
 static Node *funcall(Token **rest, Token *tok, Node *fn) {
   add_type(fn);
@@ -4108,17 +4119,18 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   if (fn->kind == ND_VAR && fn->var->is_alloca_builtin && current_fn)
     current_fn->uses_alloca = true;
 
-  // If a function returns a struct, it is caller's responsibility
-  // to allocate a space for the return value.
   if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION || node->ty->kind == TY_INT128)
     node->ret_buffer = new_lvar("", node->ty);
 
-  // The "..." arguments travel in memory: the caller lays them out in a buffer
-  // it owns and passes the address as one more trailing parameter. The buffer
-  // is a local of this function, so it lives in this frame, and codegen.c lays
-  // the arguments out in it. The size below is an upper bound (one slot of at
-  // most 16 bytes plus at most 8 bytes of alignment per argument) because the
-  // exact layout rule belongs next to the stores that use it.
+  if (is_wide_long_double(node->ty))
+    node->ret_buffer = new_memory_slots(1);
+  int nargs = 0;
+  bool passes_long_double = false;
+  for (Node *arg = node->args; arg; arg = arg->next, nargs++)
+    passes_long_double |= is_wide_long_double(arg->ty);
+  if (passes_long_double)
+    node->ldouble_args = new_memory_slots(nargs);
+
   if (ty->is_variadic) {
     int nextra = 0;
     int bytes = 16;
@@ -4129,12 +4141,11 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
         continue;
       }
       nextra++;
-      bytes += 16 + align_to(arg->ty->size, 8);
+      int slot = 16 + align_to(arg->ty->size, 8);
+      bytes += va_class(arg->ty) == VA_BY_REFERENCE ? 2 * slot : slot;
     }
     if (nextra) {
       node->va_buf = new_lvar("__va_args__", array_of(ty_char, bytes));
-      // Slots are read back at their natural alignment, and a long double wants
-      // 16. A char array is aligned to 1 on its own.
       node->va_buf->align = 16;
     }
   }
@@ -4494,11 +4505,7 @@ static Node *builtin_call(Token **rest, Token *tok) {
     Type *ty = typename(&tok, tok);
     *rest = skip(tok, ")");
 
-    if (is_integer(ty) || ty->kind == TY_PTR)
-      return new_num(0, start);
-    if (is_flonum(ty))
-      return new_num(1, start);
-    return new_num(2, start);
+    return new_num(va_class(ty) | va_register_layout(ty) << 3, start);
   }
 
   // Builtins that reduce to an operation this backend already has. The spellings
@@ -5447,16 +5454,10 @@ void mark_escapes(Obj *fn) {
     Type *ty = var->ty;
     if (addr_in_arithmetic)
       var->in_frame = true;
-    // A variable this compiler cannot hand to a wasm local: an aggregate or an
-    // array is a place by definition and never a value, a variable-length array's
-    // storage is chosen at run time, an atomic one is only touched through memory
-    // (that is what makes it atomic), and a narrow integer is stored through a
-    // store of its own width, which is where its truncation happens -- a wasm
-    // local of the word size would lose it.
     if ((ty->kind == TY_PTR && gc_scans_shadow_stack && strcmp(var->name, "__alloca_size__") != 0) ||
         ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
         ty->kind == TY_ARRAY || ty->kind == TY_VLA || ty->is_atomic || ty->is_volatile ||
-        (ty->size != 4 && ty->size != 8 && !(native_link && is_integer(ty) && ty->size < 4)))
+        (!is_flonum(ty) && ty->size != 4 && ty->size != 8 && !(native_link && is_integer(ty) && ty->size < 4)))
       var->in_frame = true;
     // The objects the compiler builds for itself are read and written through
     // addresses codegen constructs directly, never by naming them.

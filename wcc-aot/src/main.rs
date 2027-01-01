@@ -315,6 +315,54 @@ fn name_section_start(artifact: &mut CompiledArtifact, name: &str, section: Sect
     }
 }
 
+const X87_ROUTINES: [(&str, &[u8]); 6] = [
+    (
+        "__wcc_x87_load",
+        &[
+            0xdb, 0x2f, 0xdd, 0x5c, 0x24, 0xf8, 0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_store",
+        &[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xdd, 0x44, 0x24, 0xf8, 0xdb, 0x3f, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_push_double",
+        &[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xdd, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_pop_double",
+        &[
+            0xdd, 0x5c, 0x24, 0xf8, 0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    ("__wcc_x87_push", &[0xdb, 0x2f, 0xc3]),
+    ("__wcc_x87_pop", &[0xdb, 0x3f, 0xc3]),
+];
+
+fn attach_x87_routines(artifact: &mut CompiledArtifact) {
+    for (name, code) in X87_ROUTINES {
+        let is_called = artifact
+            .extern_symbols()
+            .iter()
+            .any(|symbol| symbol.name == name);
+        if is_called {
+            artifact.attach_section(
+                &format!(".text.{name}"),
+                SectionKind::Text,
+                16,
+                code.to_vec(),
+                0,
+                &[(name, 0)],
+            );
+        }
+    }
+}
+
 fn compile(
     input: &[u8],
     emit_obj_only: bool,
@@ -650,6 +698,8 @@ fn compile(
             }
         }
     }
+
+    attach_x87_routines(&mut artifact);
 
     for weak_name in &weak_exports {
         artifact.set_symbol_weak(weak_name);

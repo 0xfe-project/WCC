@@ -14,10 +14,11 @@ flags=(-w -g0 -I test/objects/include -DSCALE=3)
 
 compile() {
   local compiler=$1 level=$2 unit=$3
+  shift 3
   if [ "$compiler" = wcc ]; then
-    "$wcc" --target=native -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+    "$wcc" --target=native -c "-O$level" "${flags[@]}" "$@" "test/objects/$unit.c" -o "$work/$unit.o"
   else
-    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "$@" "test/objects/$unit.c" -o "$work/$unit.o"
   fi
 }
 
@@ -34,6 +35,21 @@ for level in 0 1 2; do
       fail=1
     fi
   done
+done
+
+list_program() {
+  compile "$1" 1 foreign_lists -DCALLER && mv "$work/foreign_lists.o" "$work/caller.o" &&
+    compile "$2" 1 foreign_lists && "$host_cc" "$work/caller.o" "$work/foreign_lists.o" -o "$work/lists" &&
+    "$work/lists"
+}
+list_program host host >"$work/expected_lists" || exit 2
+for pairing in "wcc wcc" "wcc host" "host wcc"; do
+  if list_program $pairing >"$work/out" && diff "$work/expected_lists" "$work/out"; then
+    echo "[PASS] a va_list made and read by $pairing"
+  else
+    echo "[FAIL] a va_list made and read by $pairing"
+    fail=1
+  fi
 done
 
 "$wcc" --target=native -c test/objects/unused.c -o "$work/unused.o"
