@@ -23,6 +23,7 @@ typedef long long i64; typedef unsigned long long u64;
 typedef float f32; typedef double f64; typedef _Bool b1;
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 15
 #define MUSTTAIL
+#pragma GCC optimize ("optimize-sibling-calls")
 #else
 #define MUSTTAIL __attribute__((musttail))
 #endif
