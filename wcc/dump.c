@@ -34,7 +34,7 @@ static const char *node_names[] = {
 static const char *type_names[] = {
   "void", "bool", "char", "short", "int", "long", "float", "double",
   "ldouble", "enum", "ptr", "func", "array", "vla", "struct", "union",
-  "long",
+  "long", "int128",
 };
 
 static FILE *out;
