@@ -16,6 +16,7 @@
 StringArray include_paths;
 StringArray deps;
 StringArray unit_deps;
+StringArray unit_missing;
 bool opt_fcommon = true;
 bool opt_fpic;
 char *base_file;
@@ -71,6 +72,14 @@ static void usage(int status) {
 bool file_exists(char *path) {
   struct stat st;
   return !stat(path, &st);
+}
+
+bool stream_failed(FILE *f) {
+#ifdef __wasi__
+  return fflush(f) != 0;
+#else
+  return fflush(f) != 0 || ferror(f);
+#endif
 }
 
 // The headers this compiler reads without being told: its own, then the libc it
@@ -147,11 +156,7 @@ static void print_tokens(Token *tok) {
     fclose(out);
 }
 
-// The macros given on the command line and the ones it undefines, in the order
-// they were written. Every translation unit starts from the same set, so both
-// are replayed before each one.
-static StringArray cmdline_defs;
-static StringArray cmdline_undefs;
+static StringArray cmdline_macros;
 
 static void apply_define(char *str) {
   char *eq = strchr(str, '=');
@@ -161,41 +166,39 @@ static void apply_define(char *str) {
     define_macro(str, "1");
 }
 
-static void define(char *str) {
-  strarray_push(&cmdline_defs, str);
+static void record_macro(char action, char *str) {
+  strarray_push(&cmdline_macros, format("%c%s", action, str));
 }
 
-// What every unit begins with: the predefined macros, then the command line.
-// config_only takes only the names that begin with an underscore: the libc is
-// compiled with those from the command line, because that is what a libc is
-// configured by (_REENTRANT, _GNU_SOURCE, _FILE_OFFSET_BITS). A program's own
-// -DFOO must not reach libc source, where FOO is an ordinary identifier.
+static bool is_config_macro(char *macro) {
+  return macro[1] == '_';
+}
+
 static void start_unit_filtered(bool config_only) {
   dep_begin_unit();
   init_macros();
-  for (int i = 0; i < cmdline_defs.len; i++)
-    if (!config_only || cmdline_defs.data[i][0] == '_')
-      apply_define(cmdline_defs.data[i]);
-  for (int i = 0; i < cmdline_undefs.len; i++)
-    if (!config_only || cmdline_undefs.data[i][0] == '_')
-      undef_macro(cmdline_undefs.data[i]);
+  for (int i = 0; i < cmdline_macros.len; i++) {
+    char *macro = cmdline_macros.data[i];
+    if (config_only && !is_config_macro(macro))
+      continue;
+    if (macro[0] == 'D')
+      apply_define(macro + 1);
+    else
+      undef_macro(macro + 1);
+  }
 }
 
 static void start_unit(void) {
   start_unit_filtered(false);
 }
 
-// The command line as the cache keys on it: every -D and -U in order, in the
-// form "D:name=val;U:name;". config_only keeps the names that begin with an
-// underscore, which is the set the libc units are compiled with.
 static char *serialize_cmdline_defines(bool config_only) {
   char *result = strdup("");
-  for (int i = 0; i < cmdline_defs.len; i++)
-    if (!config_only || cmdline_defs.data[i][0] == '_')
-      result = format("%sD:%s;", result, cmdline_defs.data[i]);
-  for (int i = 0; i < cmdline_undefs.len; i++)
-    if (!config_only || cmdline_undefs.data[i][0] == '_')
-      result = format("%sU:%s;", result, cmdline_undefs.data[i]);
+  for (int i = 0; i < cmdline_macros.len; i++) {
+    char *macro = cmdline_macros.data[i];
+    if (!config_only || is_config_macro(macro))
+      result = format("%s%d:%s", result, (int)strlen(macro), macro);
+  }
   return result;
 }
 
@@ -330,24 +333,24 @@ static void parse_args(int argc, char **argv) {
     if (!strcmp(argv[i], "-D")) {
       if (i + 1 >= argc)
         usage(1);
-      define(argv[++i]);
+      record_macro('D', argv[++i]);
       continue;
     }
 
     if (!strncmp(argv[i], "-D", 2)) {
-      define(argv[i] + 2);
+      record_macro('D', argv[i] + 2);
       continue;
     }
 
     if (!strcmp(argv[i], "-U")) {
       if (i + 1 >= argc)
         usage(1);
-      strarray_push(&cmdline_undefs, argv[++i]);
+      record_macro('U', argv[++i]);
       continue;
     }
 
     if (!strncmp(argv[i], "-U", 2)) {
-      strarray_push(&cmdline_undefs, argv[i] + 2);
+      record_macro('U', argv[i] + 2);
       continue;
     }
 

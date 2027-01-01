@@ -1,60 +1,55 @@
-// cache.c: per-unit caching of preprocessor output.
-//
-// What is cached is the token stream a unit becomes after preprocessing, as
-// text: one space between every pair of tokens, a newline wherever the source
-// had one. A space between every pair is not decoration -- "a" and "b" that
-// arrived from two macro expansions with no space between them in the source
-// would come back as the single identifier "ab" if they were written adjacently.
-//
-// An entry is only usable while the compiler, the flags and every file that was
-// read for it are still what they were: the entry carries a dep line per file,
-// with a content hash and the stat signature of that file. A file whose size,
-// mtime and ctime still match is trusted without being read again; reading every
-// header on every hit would cost about as much as preprocessing them.
-//
-// One thing this does not catch: a file that appears later in an earlier search
-// path, shadowing a header an entry already read. The entry records the paths it
-// read, not the names it asked for.
-//
-// A native compiler uses the usual user cache. A WASI compiler has no HOME by
-// default, so it uses .wcc-cache in the working directory: that directory is
-// already the preopen the source and the output use, and no host flags are needed.
-//
-// Off with WNJR_CACHE=0.
-
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
 #include "wcc.h"
 #include "cache.h"
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #ifdef _WIN32
 #include <direct.h>
 #define WCC_MKDIR(p) _mkdir(p)
 #define WCC_MTIME_SEC(st) ((long long)(st).st_mtime)
 #define WCC_MTIME_NSEC(st) (0LL)
+#define WCC_CTIME_SEC(st) ((long long)(st).st_ctime)
+#define WCC_CTIME_NSEC(st) (0LL)
 #elif defined(__APPLE__)
 #define WCC_MKDIR(p) mkdir((p), 0755)
 #define WCC_MTIME_SEC(st) ((long long)(st).st_mtimespec.tv_sec)
 #define WCC_MTIME_NSEC(st) ((long long)(st).st_mtimespec.tv_nsec)
+#define WCC_CTIME_SEC(st) ((long long)(st).st_ctimespec.tv_sec)
+#define WCC_CTIME_NSEC(st) ((long long)(st).st_ctimespec.tv_nsec)
 #else
 #define WCC_MKDIR(p) mkdir((p), 0755)
 #define WCC_MTIME_SEC(st) ((long long)(st).st_mtim.tv_sec)
 #define WCC_MTIME_NSEC(st) ((long long)(st).st_mtim.tv_nsec)
+#define WCC_CTIME_SEC(st) ((long long)(st).st_ctim.tv_sec)
+#define WCC_CTIME_NSEC(st) ((long long)(st).st_ctim.tv_nsec)
 #endif
 
-// Bumped whenever the entry format or the meaning of the key changes: an entry
-// from another version is never read.
-#define CACHE_VERSION "wcc-cache 4"
+#ifdef __wasi__
+#define WCC_PROCESS_ID() 0L
+#else
+#define WCC_PROCESS_ID() ((long)getpid())
+#endif
+
+#define CACHE_VERSION "wcc-cache 5"
 
 #define HASH_SEED 14695981039346656037ULL
 
 static char *cache_dir;
 static bool cache_checked;
 static const char *program_path;
+static struct timespec started;
 
 void cache_set_program_path(const char *path) {
   program_path = path;
+#ifdef _WIN32
+  started.tv_sec = time(NULL);
+#else
+  clock_gettime(CLOCK_REALTIME, &started);
+#endif
 }
 
 static void ensure_cache_dir(void) {
@@ -67,8 +62,6 @@ static void ensure_cache_dir(void) {
     return;
 
 #ifdef __wasi__
-  // On WASI, preopens are limited, so default to .wcc-cache in cwd.
-  // XDG_CACHE_HOME can override if the host mapped that path.
   char *xdg = getenv("XDG_CACHE_HOME");
   if (xdg && xdg[0] != '\0') {
     cache_dir = format("%s/wcc", xdg);
@@ -76,7 +69,6 @@ static void ensure_cache_dir(void) {
     cache_dir = ".wcc-cache";
   }
 #else
-  // Native: use XDG_CACHE_HOME or HOME/.cache/wcc.
   char *xdg = getenv("XDG_CACHE_HOME");
   if (xdg && xdg[0] == '/') {
     cache_dir = format("%s/wcc", xdg);
@@ -90,7 +82,6 @@ static void ensure_cache_dir(void) {
   }
 #endif
 
-  // Create directory recursively: split path and create each level
   char *path_copy = strdup(cache_dir);
   char *p = path_copy;
   if (*p == '/')
@@ -121,8 +112,11 @@ static uint64_t hash_bytes(const void *data, size_t len, uint64_t h) {
   return h;
 }
 
-// The content hash of a file, or 0 when it cannot be read. 0 is never a real
-// hash of a file that exists: every one of them hashes to something else.
+static uint64_t hash_string(const char *s, uint64_t h) {
+  size_t len = strlen(s);
+  return hash_bytes(s, len, hash_bytes(&len, sizeof(len), h));
+}
+
 static uint64_t hash_file(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f)
@@ -137,12 +131,16 @@ static uint64_t hash_file(const char *path) {
   return h ? h : 1;
 }
 
-// The compiler binary, as a file that changes when the compiler changes.
-// Everything the compiler carries in itself -- the embedded libc headers and
-// sources -- is covered by this. A native executable is identified by its size
-// and mtime. WASI has no /proc/self/exe, so hash the module named by argv[0]
-// once. If that module is outside the preopens, caching is disabled: a constant
-// signature would let a replacement compiler reuse the old compiler's entries.
+static bool stat_compiler(struct stat *st) {
+#ifdef __APPLE__
+  char path[4096];
+  uint32_t size = sizeof(path);
+  return _NSGetExecutablePath(path, &size) == 0 && stat(path, st) == 0;
+#else
+  return stat("/proc/self/exe", st) == 0;
+#endif
+}
+
 static uint64_t compiler_signature(void) {
   static uint64_t sig;
   static bool checked;
@@ -150,7 +148,7 @@ static uint64_t compiler_signature(void) {
   if (!checked) {
     checked = true;
     struct stat st;
-    if (stat("/proc/self/exe", &st) == 0) {
+    if (stat_compiler(&st)) {
       uint64_t h = HASH_SEED;
       h = hash_bytes(&st.st_size, sizeof(st.st_size), h);
       long long mt_sec = WCC_MTIME_SEC(st);
@@ -162,25 +160,19 @@ static uint64_t compiler_signature(void) {
 #ifdef __wasi__
     else if (program_path) {
       sig = hash_file(program_path);
-      // If the wasm module is outside preopens and can't be hashed, use a fixed
-      // non-zero signature: the cache works but won't track compiler changes.
       if (!sig)
-        sig = 0x7761736d63616368ULL; // "wasmcach"
+        sig = 0x7761736d63616368ULL;
     }
 #endif
   }
   return sig;
 }
 
-// Everything that decides what a unit becomes other than the files preprocessing
-// will read: the compiler, the macros, the search paths.
 static uint64_t hash_flags(uint64_t h, const char *cmdline_defines) {
-  if (target.ir_target_name)
-    h = hash_bytes(target.ir_target_name, strlen(target.ir_target_name), h);
-  if (cmdline_defines)
-    h = hash_bytes(cmdline_defines, strlen(cmdline_defines), h);
+  h = hash_string(target.ir_target_name, h);
+  h = hash_string(cmdline_defines, h);
   for (int i = 0; i < include_paths.len; i++)
-    h = hash_bytes(include_paths.data[i], strlen(include_paths.data[i]), h);
+    h = hash_string(include_paths.data[i], h);
   uint64_t exe = compiler_signature();
   return hash_bytes(&exe, sizeof(exe), h);
 }
@@ -188,11 +180,9 @@ static uint64_t hash_flags(uint64_t h, const char *cmdline_defines) {
 static char *key_path_from_hash(uint64_t h) {
   if (!h)
     h = 1;
-  return format("%s/%016lx.pp", cache_dir, h);
+  return format("%s/%016llx.pp", cache_dir, (unsigned long long)h);
 }
 
-// The source file is hashed, not dated: mtime has one-second resolution, and two
-// edits in the same second are the ordinary case while a test suite runs.
 static char *key_for_source(const char *path, const char *cmdline_defines) {
   if (!cache_ready() || !compiler_signature())
     return NULL;
@@ -206,44 +196,59 @@ static char *key_for_source(const char *path, const char *cmdline_defines) {
     return NULL;
 
   uint64_t h = HASH_SEED;
-  h = hash_bytes("source", 6, h);
+  h = hash_string("source", h);
+  h = hash_string(path, h);
   h = hash_bytes(&src, sizeof(src), h);
   return key_path_from_hash(hash_flags(h, cmdline_defines));
 }
 
-// A unit whose text the compiler carries rather than reads, so there is no file
-// to hash: its identity is its name in the table.
 static char *key_for_name(const char *name, const char *cmdline_defines) {
   if (!cache_ready() || !compiler_signature())
     return NULL;
 
   uint64_t h = HASH_SEED;
-  h = hash_bytes("embedded", 8, h);
-  h = hash_bytes(name, strlen(name), h);
+  h = hash_string("embedded", h);
+  h = hash_string(name, h);
   return key_path_from_hash(hash_flags(h, cmdline_defines));
 }
 
-// Whether a dependency still answers what it answered when the entry was
-// written. size < 0 means the path did not exist then; it is still the same
-// answer if it does not exist now.
-static bool dep_ok(const char *path, uint64_t hash, long long size,
-                   long long sec, long long nsec) {
+typedef struct {
+  uint64_t hash;
+  long long size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+  unsigned long long inode;
+} Signature;
+
+static Signature stat_signature(const struct stat *st) {
+  return (Signature){
+    .size = (long long)st->st_size,
+    .mtime_sec = WCC_MTIME_SEC(*st), .mtime_nsec = WCC_MTIME_NSEC(*st),
+    .ctime_sec = WCC_CTIME_SEC(*st), .ctime_nsec = WCC_CTIME_NSEC(*st),
+    .inode = (unsigned long long)st->st_ino,
+  };
+}
+
+static bool same_file_state(Signature a, Signature b) {
+  return a.size == b.size && a.inode == b.inode &&
+         a.mtime_sec == b.mtime_sec && a.mtime_nsec == b.mtime_nsec &&
+         a.ctime_sec == b.ctime_sec && a.ctime_nsec == b.ctime_nsec;
+}
+
+static bool changed_since_start(Signature s) {
+  return s.ctime_sec > started.tv_sec ||
+         (s.ctime_sec == started.tv_sec && s.ctime_nsec >= started.tv_nsec);
+}
+
+static bool dep_ok(const char *path, Signature recorded) {
   struct stat st;
 
   if (stat(path, &st) != 0)
-    return size < 0;
-  if (size < 0)
+    return recorded.size < 0;
+  if (recorded.size < 0)
     return false;
-
-  if ((long long)st.st_size == size && WCC_MTIME_SEC(st) == sec &&
-      WCC_MTIME_NSEC(st) == nsec)
-    return true;
-
-  return hash_file(path) == hash;
+  return same_file_state(stat_signature(&st), recorded) ||
+         hash_file(path) == recorded.hash;
 }
 
-// Read one line from *p into buf (which ends before \n). Returns false at end of
-// text.
 static bool read_line(char **p, char *buf, size_t cap) {
   char *s = *p;
   if (!*s)
@@ -287,13 +292,13 @@ static char *read_entry(char *key_path) {
 
   char *p = buf;
   char line[8192];
+  StringArray present = {};
 
   if (!read_line(&p, line, sizeof(line)) || strcmp(line, CACHE_VERSION)) {
     free(buf);
     return NULL;
   }
 
-  // dep <hash> <size> <mtime_sec> <mtime_nsec> <path>
   while (read_line(&p, line, sizeof(line)) && line[0]) {
     char *q = line;
     if (strncmp(q, "dep ", 4)) {
@@ -302,45 +307,78 @@ static char *read_entry(char *key_path) {
     }
     q += 4;
 
-    uint64_t hash = strtoull(q, &q, 16);
-    long long size = strtoll(q, &q, 10);
-    long long sec = strtoll(q, &q, 10);
-    long long nsec = strtoll(q, &q, 10);
-    while (*q == ' ')
-      q++;
+    Signature recorded;
+    recorded.hash = strtoull(q, &q, 16);
+    recorded.size = strtoll(q, &q, 10);
+    recorded.mtime_sec = strtoll(q, &q, 10);
+    recorded.mtime_nsec = strtoll(q, &q, 10);
+    recorded.ctime_sec = strtoll(q, &q, 10);
+    recorded.ctime_nsec = strtoll(q, &q, 10);
+    recorded.inode = strtoull(q, &q, 10);
+    q++;
 
-    if (!dep_ok(q, hash, size, sec, nsec)) {
+    if (!dep_ok(q, recorded)) {
       free(buf);
       return NULL;
     }
+    if (recorded.size >= 0)
+      strarray_push(&present, strdup(q));
   }
+  for (int i = 0; i < present.len; i++)
+    record_dep(present.data[i]);
 
-  // What is left is the token text: a suffix of buf, which the caller keeps.
   size_t rest = strlen(p);
   memmove(buf, p, rest + 1);
   return buf;
 }
 
-static bool write_entry(char *key_path, Token *tok) {
-  if (!key_path)
+static bool mentions_time(const char *text) {
+  return strstr(text, "__DATE__") || strstr(text, "__TIME__") ||
+         strstr(text, "__TIMESTAMP__");
+}
+
+static bool depends_on_time(const char *cmdline_defines) {
+  if (mentions_time(cmdline_defines))
+    return true;
+  static int scanned;
+  static bool found;
+  for (File **files = get_input_files(); !found && files[scanned]; scanned++)
+    found = mentions_time(files[scanned]->contents);
+  return found;
+}
+
+static bool write_deps(FILE *f) {
+  for (int i = 0; i < unit_deps.len; i++) {
+    char *dep = unit_deps.data[i];
+    struct stat st;
+    if (stat(dep, &st) != 0) {
+      fprintf(f, "dep 0 -1 0 0 0 0 0 %s\n", dep);
+      continue;
+    }
+    Signature s = stat_signature(&st);
+    if (changed_since_start(s))
+      return false;
+    fprintf(f, "dep %016llx %lld %lld %lld %lld %lld %llu %s\n",
+            (unsigned long long)hash_file(dep), s.size, s.mtime_sec, s.mtime_nsec, s.ctime_sec,
+            s.ctime_nsec, s.inode, dep);
+  }
+  for (int i = 0; i < unit_missing.len; i++)
+    fprintf(f, "dep 0 -1 0 0 0 0 0 %s\n", unit_missing.data[i]);
+  return true;
+}
+
+static bool write_entry(char *key_path, Token *tok, const char *cmdline_defines) {
+  if (!key_path || depends_on_time(cmdline_defines))
     return false;
 
-  char *tmp_path = format("%s.tmp", key_path);
+  char *tmp_path = format("%s.%ld.%ld.tmp", key_path, WCC_PROCESS_ID(),
+                          (long)started.tv_nsec);
   FILE *f = fopen(tmp_path, "wb");
   if (!f)
     return false;
 
   fprintf(f, "%s\n", CACHE_VERSION);
-  for (int i = 0; i < unit_deps.len; i++) {
-    char *dep = unit_deps.data[i];
-    struct stat st;
-    if (stat(dep, &st) == 0)
-      fprintf(f, "dep %016lx %lld %lld %lld %s\n", hash_file(dep),
-              (long long)st.st_size, WCC_MTIME_SEC(st),
-              WCC_MTIME_NSEC(st), dep);
-    else
-      fprintf(f, "dep %016lx -1 -1 -1 %s\n", (uint64_t)0, dep);
-  }
+  bool written = write_deps(f);
   fprintf(f, "\n");
 
   for (Token *t = tok; t->kind != TK_EOF; t = t->next) {
@@ -348,9 +386,10 @@ static bool write_entry(char *key_path, Token *tok) {
     fwrite(t->loc, 1, (size_t)t->len, f);
   }
   fputc('\n', f);
-  fclose(f);
+  written = written && !stream_failed(f);
+  written = fclose(f) == 0 && written;
 
-  if (rename(tmp_path, key_path) != 0) {
+  if (!written || rename(tmp_path, key_path) != 0) {
     unlink(tmp_path);
     return false;
   }
@@ -362,7 +401,7 @@ char *cache_read_pp(const char *path, const char *cmdline_defines) {
 }
 
 bool cache_write_pp(const char *path, Token *tok, const char *cmdline_defines) {
-  return write_entry(key_for_source(path, cmdline_defines), tok);
+  return write_entry(key_for_source(path, cmdline_defines), tok, cmdline_defines);
 }
 
 char *cache_read_pp_named(const char *name, const char *cmdline_defines) {
@@ -371,20 +410,9 @@ char *cache_read_pp_named(const char *name, const char *cmdline_defines) {
 
 bool cache_write_pp_named(const char *name, Token *tok,
                           const char *cmdline_defines) {
-  return write_entry(key_for_name(name, cmdline_defines), tok);
+  return write_entry(key_for_name(name, cmdline_defines), tok, cmdline_defines);
 }
 
-// WNJR_CACHE_VERIFY=1: every hit is checked against a fresh preprocessing of the
-// same text, and the first token that differs is reported. Two token streams that
-// agree here say the entry is what preprocessing would have produced; they do not
-// say the module built from it is byte-identical, because the tokens a hit hands
-// back carry no line numbers.
-//
-// A string literal is compared by the bytes it decodes to, not by its spelling:
-// two spellings that print the same are not the same literal. That check is what
-// caught adjacent literals being written out joined -- the joined token spells only
-// the first one, so the text of the rest was lost on the way to the entry, and the
-// spelling of what came back still agreed token for token.
 void cache_verify(const char *name, Token *cached, char *path, char *text) {
   Token *fresh = preprocess(text ? tokenize_text(path, text) : tokenize_file(path));
   Token *a = fresh;
