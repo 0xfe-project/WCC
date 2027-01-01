@@ -1369,6 +1369,7 @@ static E *gen_addr(Node *node) {
   case ND_FUNCALL:
   case ND_ASSIGN:
   case ND_COND:
+  case ND_CAST:
   case ND_STMT_EXPR:
     if (is_aggregate(node->ty))
       return to_temp(gen_expr(node));
@@ -1614,6 +1615,7 @@ static E *guarded(const char *ty, E *cond, E *then_val, E *else_val) {
 #define I128_SCRATCH_SLOTS 32
 static int i128_scratch_base;
 static int i128_scratch_cursor;
+static uint32_t i128_held_slots;
 
 static bool node_uses_i128(Node *n) {
   if (!n)
@@ -1645,10 +1647,18 @@ static bool fn_uses_i128(Obj *fn) {
   return node_uses_i128(fn->body);
 }
 
-static E *i128_alloc_slot(void) {
+static int i128_take_slot(void) {
+  if (i128_held_slots == UINT32_MAX)
+    unsupported(cur_tok, "a call with this many 128-bit arguments");
+  while (i128_held_slots >> i128_scratch_cursor & 1)
+    i128_scratch_cursor = (i128_scratch_cursor + 1) % I128_SCRATCH_SLOTS;
   int slot = i128_scratch_cursor;
   i128_scratch_cursor = (i128_scratch_cursor + 1) % I128_SCRATCH_SLOTS;
-  return frame_addr(i128_scratch_base + slot * 16);
+  return slot;
+}
+
+static E *i128_alloc_slot(void) {
+  return frame_addr(i128_scratch_base + i128_take_slot() * 16);
 }
 
 static E *i128_store_pair(E *lo, E *hi) {
@@ -1669,6 +1679,23 @@ static void i128_load_pair(E *ptr_expr, int *lo_out, int *hi_out) {
   e_free(p);
   *lo_out = lo;
   *hi_out = hi;
+}
+
+static E *gen_argument(Node *arg, Node *callee) {
+  E *val = gen_expr(arg);
+  if (!is_int128(arg->ty))
+    return val;
+  bool scratch_is_reused = node_uses_i128(callee);
+  for (Node *later = arg->next; later && !scratch_is_reused; later = later->next)
+    scratch_is_reused = node_uses_i128(later);
+  if (!scratch_is_reused)
+    return val;
+  int lo, hi;
+  i128_load_pair(val, &lo, &hi);
+  int slot = i128_scratch_cursor = i128_take_slot();
+  E *held = i128_store_pair(e_local((uint32_t)lo, "U64"), e_local((uint32_t)hi, "U64"));
+  i128_held_slots |= 1u << slot;
+  return held;
 }
 
 static E *i128_is_nonzero(E *ptr_expr) {
@@ -2415,7 +2442,17 @@ static Type *vararg_promoted(Type *ty) {
     return ty_double;
   if (is_integer(ty) && ty->size < 4)
     return ty_int;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    return pointer_to(ty->base);
+  if (ty->kind == TY_FUNC)
+    return pointer_to(ty);
   return ty;
+}
+
+static E *promote_vararg(E *val, Type *ty) {
+  if (ty->kind == TY_FLOAT)
+    return e_convert("F32", "F64", val);
+  return is_integer(ty) && ty->size < 4 ? to_narrow(val, ty) : val;
 }
 
 // One "..." argument, stored into the caller's buffer at `off`. The callee reads
@@ -2423,6 +2460,10 @@ static Type *vararg_promoted(Type *ty) {
 // rounded to eight bytes, and a wider alignment pads before it.
 static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
   E *addr = e_addr(frame_addr(vb->offset), off);
+  if (is_aggregate(ty)) {
+    OP(nj_op_memorycopy(out, addr, val, e_i32(ty->size)));
+    return;
+  }
   // An address — a pointer, or an array that decayed to one — is 32 bits wide in
   // a 64-bit slot, and va_arg reads the whole slot as a pointer, so the upper
   // half has to be a defined zero.
@@ -2458,6 +2499,125 @@ static E *gen_alloca(Node *node) {
   return as_type(e_local((uint32_t)t, sty), PTR_TY);
 }
 
+static E *gen_call_holding_arguments(Node *node);
+
+typedef struct VlaScope VlaScope;
+struct VlaScope {
+  VlaScope *outer;
+  uint32_t sp_before;
+};
+static VlaScope *vla_scope;
+
+typedef struct ScopedLabel ScopedLabel;
+struct ScopedLabel {
+  ScopedLabel *next;
+  uint32_t id;
+  VlaScope *scope;
+};
+static ScopedLabel *scoped_labels;
+
+typedef struct ScopeExit ScopeExit;
+struct ScopeExit {
+  ScopeExit *next;
+  uint32_t entry;
+  uint32_t target;
+  VlaScope *from;
+};
+static ScopeExit *scope_exits;
+
+static void *vla_record(size_t size) {
+  void *record = calloc(1, size);
+  if (!record)
+    error("out of memory");
+  return record;
+}
+
+static void enter_vla_scope(void) {
+  VlaScope *scope = vla_record(sizeof *scope);
+  scope->outer = vla_scope;
+  scope->sp_before = (uint32_t)add_local(native_link ? PTR_TY : sp_ir_ty());
+  if (native_link)
+    OP(nj_op_stack_save(out, scope->sp_before));
+  else
+    set_local(scope->sp_before, e_global((uint32_t)sp_global, sp_ir_ty()));
+  vla_scope = scope;
+}
+
+static void release_vlas(VlaScope *from, VlaScope *to) {
+  if (from == to)
+    return;
+  while (from->outer != to)
+    from = from->outer;
+  E *sp = e_local(from->sp_before, local_ty[from->sp_before]);
+  if (native_link)
+    OP(nj_op_stack_restore(out, sp));
+  else
+    OP(nj_op_globalset(out, (uint32_t)sp_global, sp));
+}
+
+static void leave_vla_scopes(VlaScope *to) {
+  release_vlas(vla_scope, to);
+  vla_scope = to;
+}
+
+static void place_label(uint32_t id) {
+  OP(nj_op_label(out, id));
+  if (!emitting_fn->uses_alloca)
+    return;
+  ScopedLabel *label = vla_record(sizeof *label);
+  label->next = scoped_labels;
+  label->id = id;
+  label->scope = vla_scope;
+  scoped_labels = label;
+}
+
+static void gen_goto(uint32_t target) {
+  if (!vla_scope) {
+    OP(nj_op_jmp(out, target));
+    return;
+  }
+  ScopeExit *leaving = vla_record(sizeof *leaving);
+  leaving->next = scope_exits;
+  leaving->entry = fresh_label();
+  leaving->target = target;
+  leaving->from = vla_scope;
+  scope_exits = leaving;
+  OP(nj_op_jmp(out, leaving->entry));
+}
+
+static VlaScope *innermost_common_scope(VlaScope *a, VlaScope *b) {
+  for (; a; a = a->outer)
+    for (VlaScope *around = b; around; around = around->outer)
+      if (a == around)
+        return a;
+  return NULL;
+}
+
+static void emit_scope_exits(void) {
+  for (ScopeExit *leaving = scope_exits; leaving; leaving = leaving->next) {
+    ScopedLabel *label = scoped_labels;
+    while (label && label->id != leaving->target)
+      label = label->next;
+    if (!label)
+      error("internal error: a jump leaves a variable-length array for an unplaced label");
+    OP(nj_op_label(out, leaving->entry));
+    release_vlas(leaving->from,
+                 innermost_common_scope(leaving->from, label->scope));
+    OP(nj_op_jmp(out, leaving->target));
+  }
+}
+
+static bool is_vla_allocation(Node *node) {
+  return node->kind == ND_ASSIGN && node->lhs->kind == ND_VLA_PTR;
+}
+
+static bool declares_vla(Node *block) {
+  for (Node *n = block->body; n; n = n->next)
+    if (n->kind == ND_EXPR_STMT && n->lhs && is_vla_allocation(n->lhs))
+      return true;
+  return false;
+}
+
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
@@ -2483,7 +2643,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
   for (Node *arg = node->args; arg; arg = arg->next) {
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
@@ -2498,10 +2658,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
     }
     // Variadic or unprototyped argument: apply C default argument promotions.
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
+    val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
@@ -2572,7 +2729,7 @@ static E *gen_call_c_indirect(Node *node) {
   for (Node *arg = node->args; arg; arg = arg->next) {
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
@@ -2586,10 +2743,7 @@ static E *gen_call_c_indirect(Node *node) {
       continue;
     }
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
+    val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
@@ -2650,7 +2804,28 @@ static bool fn_needs_c_abi_sig(Type *fnty) {
   return false;
 }
 
+static bool packs_narrow_stack_arguments(Type *fnty) {
+  enum { ARGUMENT_REGISTERS = 8 };
+  int count = 0;
+  bool has_narrow = false;
+  for (Type *p = fnty->params; p; p = p->next, count++)
+    has_narrow |= is_integer(p) && p->size < 4;
+  return has_narrow && count > ARGUMENT_REGISTERS;
+}
+
+static bool fn_declares_c_abi_sig(Type *fnty) {
+  return fn_needs_c_abi_sig(fnty) ||
+         (native_link && !takes_varargs(fnty) && packs_narrow_stack_arguments(fnty));
+}
+
 static E *gen_call(Node *node) {
+  uint32_t held_by_callers = i128_held_slots;
+  E *result = gen_call_holding_arguments(node);
+  i128_held_slots = held_by_callers;
+  return result;
+}
+
+static E *gen_call_holding_arguments(Node *node) {
   Node *callee = node->lhs;
   // A call to alloca is a stack-pointer move, not a call: the name has no body,
   // no import and no definition anywhere in the program.
@@ -2710,7 +2885,7 @@ static E *gen_call(Node *node) {
     // value of the expression is already that address.
     if (!is_scalar(arg->ty) && !is_aggregate(arg->ty))
       unsupported(arg->tok, "a variable-length array argument");
-    E *val = gen_expr(arg);
+    E *val = gen_argument(arg, node->lhs);
     if (declared) {
       // The argument was converted to the type of the declaration in scope; the
       // parameter this call really lands on may be another one (call_type_of).
@@ -2724,15 +2899,8 @@ static E *gen_call(Node *node) {
     if (!vb)
       unsupported(arg->tok, "an argument with no parameter to travel in");
     Type *pty = vararg_promoted(arg->ty);
-    if (pty != arg->ty) {
-      // Widen the value itself, not only the slot it lands in: to_narrow
-      // normalizes to the argument's own width and signedness in the i32 this
-      // frontend carries every integer in, and the float-to-double conversion
-      // goes through the IR.
-      val = is_integer(arg->ty) ? to_narrow(val, arg->ty)
-                                : e_convert("F32", "F64", val);
-    }
-    int align = pty->align < 8 ? 8 : pty->align;
+    val = promote_vararg(val, arg->ty);
+    int align = pty->align > 8 ? 16 : 8;
     slot = align_to(slot, align);
     store_va_arg(vb, slot, pty, val);
     slot += align_to(pty->size, 8);
@@ -2960,7 +3128,6 @@ static E *gen_expr(Node *node) {
     // Constants are made per use, like any other node: the tree is freed by
     // ownership, so one node in two places is one node freed twice.
 #define ZERO (f32 ? e_f32(0) : e_f64(0))
-#define ONE (f32 ? e_f32(0x3f800000u) : e_f64(0x3ff0000000000000ull))
 #define INF (f32 ? e_f32(0x7f800000u) : e_f64(0x7ff0000000000000ull))
 #define NINF (f32 ? e_f32(0xff800000u) : e_f64(0xfff0000000000000ull))
 #define FMIN (f32 ? e_f32(0x00800000u) : e_f64(0x0010000000000000ull))
@@ -2978,19 +3145,14 @@ static E *gen_expr(Node *node) {
       return and_(or_(cmp_("Ge", oty, V, FMIN), cmp_("Le", oty, V, NFMIN)),
                   cmp_("Eq", oty, e_binary("Sub", oty, V, V), ZERO));
     case FC_SIGNBIT:
-      // The sign bit is not readable from the value, but only a negative number
-      // satisfies either x < 0 or (x is a zero and one over it is negative). The
-      // first clause is what makes -inf work and the second what makes -0 work.
-      return or_(cmp_("Lt", oty, V, ZERO),
-                 and_(cmp_("Eq", oty, V, ZERO),
-                      cmp_("Lt", oty, e_binary("Div", oty, ONE, V), ZERO)));
+      return f32 ? cmp_("Lt", "I32", e_bitcast("F32", "I32", V), e_i32(0))
+                 : cmp_("Lt", "I64", e_bitcast("F64", "I64", V), e_i64(0));
     default:
       error("internal error: unknown floating-point test %d", node->fclass);
       return e_i32(0);
     }
 #undef V
 #undef ZERO
-#undef ONE
 #undef INF
 #undef NINF
 #undef FMIN
@@ -3202,6 +3364,8 @@ static E *gen_expr(Node *node) {
     return gen_addr(node->lhs);
 
   case ND_ASSIGN: {
+    if (is_vla_allocation(node))
+      enter_vla_scope();
     if (node->lhs->ty->is_atomic) {
       E *object = to_temp(gen_addr(node->lhs));
       E *val = gen_expr(node->rhs);
@@ -3357,6 +3521,7 @@ static E *gen_expr(Node *node) {
     return gen_call(node);
 
   case ND_STMT_EXPR: {
+    VlaScope *around = vla_scope;
     for (Node *n = node->body; n && n->next; n = n->next)
       gen_stmt(n);
     Node *last = node->body;
@@ -3365,7 +3530,13 @@ static E *gen_expr(Node *node) {
     if (!last)
       return e_i32(0);
     E *value = gen_expr(last->lhs);
-    return native_link && is_scalar(last->lhs->ty) ? to_temp(value) : value;
+    bool keeps_value = is_scalar(last->lhs->ty);
+    if (keeps_value && (native_link || vla_scope != around))
+      value = to_temp(value);
+    if (keeps_value)
+      leave_vla_scopes(around);
+    vla_scope = around;
+    return value;
   }
 
   case ND_LABEL_VAL:
@@ -3503,6 +3674,17 @@ static void gen_stmt(Node *node) {
   temp_release(mark);
 }
 
+static E *gen_i128_selector(E *value, uint32_t l_no_case) {
+  int lo, hi;
+  i128_load_pair(value, &lo, &hi);
+  int selector = new_temp("I64");
+  set_local((uint32_t)selector, as_type(e_local((uint32_t)lo, "U64"), "I64"));
+  E *label_range_hi = e_binary("Shr", "I64", e_local((uint32_t)selector, "I64"), e_i64(63));
+  OP(nj_op_jmpif(out, cmp_("Ne", "I64", as_type(e_local((uint32_t)hi, "U64"), "I64"), label_range_hi),
+                 l_no_case));
+  return e_local((uint32_t)selector, "I64");
+}
+
 static void gen_stmt_inner(Node *node) {
   if (!node)
     return;
@@ -3529,10 +3711,14 @@ static void gen_stmt_inner(Node *node) {
     return;
   }
 
-  case ND_BLOCK:
+  case ND_BLOCK: {
+    VlaScope *around = vla_scope;
     for (Node *n = node->body; n; n = n->next)
       gen_stmt(n);
+    if (!declares_vla(node))
+      leave_vla_scopes(around);
     return;
+  }
 
   case ND_RETURN: {
     if (node->lhs && node->lhs->is_tail_call) {
@@ -3583,16 +3769,18 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_begin = fresh_label();
     uint32_t l_cont = label_id(node->cont_label);
     uint32_t l_end = label_id(node->brk_label);
+    VlaScope *around = vla_scope;
     gen_stmt(node->init);
     OP(nj_op_label(out, l_begin));
     if (node->cond) {
       OP(nj_op_jmpif(out, gen_falsy_node(node->cond), l_end));
     }
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_cont));
+    place_label(l_cont);
     gen_stmt(node->inc);
     OP(nj_op_jmp(out, l_begin));
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
+    leave_vla_scopes(around);
     return;
   }
 
@@ -3602,12 +3790,12 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_end = label_id(node->brk_label);
     OP(nj_op_label(out, l_begin));
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_cont));
+    place_label(l_cont);
     {
       E *c = gen_expr(node->cond);
       OP(nj_op_jmpif(out, truthy(c), l_begin));
     }
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
     return;
   }
 
@@ -3615,25 +3803,21 @@ static void gen_stmt_inner(Node *node) {
     uint32_t l_end = label_id(node->brk_label);
     if (!is_integer(node->cond->ty))
       unsupported(node->tok, "a switch on a non-integer");
-    E *sv = to_temp(gen_expr(node->cond));
-    int s_local = (int)sv->idx;
-    // The comparisons are made in the discriminant's own type. A switch on a
-    // 64-bit value would otherwise read the temp as an i32 and compare a
-    // truncated case label.
-    const char *sty = sv->ty;
-    e_free(sv);
-
-    // Each case arm gets a label; dispatch is a comparison chain, so arms stay
-    // flat and may fall through into the next one.
     for (Node *n = node->case_next; n; n = n->case_next)
       add_case(n, fresh_label());
     if (node->default_case)
       add_case(node->default_case, fresh_label());
+    uint32_t l_no_case = node->default_case ? case_id(node->default_case) : l_end;
 
-    uint32_t no_match = node->default_case ? case_id(node->default_case) : l_end;
-    if (native_link && emit_sorted_dispatch(node, s_local, sty, no_match)) {
+    E *sv = gen_expr(node->cond);
+    sv = is_int128(node->cond->ty) ? gen_i128_selector(sv, l_no_case) : to_temp(sv);
+    int s_local = (int)sv->idx;
+    const char *sty = sv->ty;
+    e_free(sv);
+
+    if (native_link && emit_sorted_dispatch(node, s_local, sty, l_no_case)) {
       gen_stmt(node->then);
-      OP(nj_op_label(out, l_end));
+      place_label(l_end);
       return;
     }
 
@@ -3649,10 +3833,10 @@ static void gen_stmt_inner(Node *node) {
         OP(nj_op_jmpif(out, e_binary("And", "I32", ge, le), id));
       }
     }
-    OP(nj_op_jmp(out, no_match));
+    OP(nj_op_jmp(out, l_no_case));
 
     gen_stmt(node->then);
-    OP(nj_op_label(out, l_end));
+    place_label(l_end);
     return;
   }
 
@@ -3662,10 +3846,10 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_GOTO:
-      if (!node->unique_label)
+    if (!node->unique_label)
       unsupported(node->tok, "a jump to a label the function does not name");
-    OP(nj_op_jmp(out, label_id(node->unique_label)));
-      return;
+    gen_goto(label_id(node->unique_label));
+    return;
 
   case ND_GOTO_EXPR:
     // The selector is a label number in an i32, whichever pointer type the C
@@ -3675,7 +3859,7 @@ static void gen_stmt_inner(Node *node) {
     return;
 
   case ND_LABEL:
-    OP(nj_op_label(out, label_id(node->unique_label)));
+    place_label(label_id(node->unique_label));
     gen_stmt(node->lhs);
     return;
 
@@ -4010,6 +4194,10 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   frame_size = fn->stack_size;
   i128_scratch_base = frame_size >= I128_SCRATCH_SLOTS * 16 ? frame_size - I128_SCRATCH_SLOTS * 16 : 0;
   i128_scratch_cursor = 0;
+  i128_held_slots = 0;
+  vla_scope = NULL;
+  scoped_labels = NULL;
+  scope_exits = NULL;
   // A frame is worth taking only when something lives on the stack: a variable
   // that could not be promoted to a wasm local, or alloca, which moves the stack
   // pointer itself. Otherwise every local made it into a wasm local, and the
@@ -4042,7 +4230,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     va_param = add_local(PTR_TY);
   nparams = nlocals;
 
-  if (fn_needs_c_abi_sig(fn->ty)) {
+  if (fn_declares_c_abi_sig(fn->ty)) {
     int np = 0;
     for (Obj *p = first_param; p; p = p->next)
       np++;
@@ -4202,6 +4390,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     OP(nj_op_return_void(out));
   else
     OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  emit_scope_exits();
 
   uint32_t start_word = (uint32_t)func_bodies->len;
   emit_type_array(func_bodies, local_ty, nparams);

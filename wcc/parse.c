@@ -2812,6 +2812,62 @@ static double eval_double(Node *node) {
   return node->ty->kind == TY_FLOAT ? (float)val : val;
 }
 
+static Node *atomic_update(Node *binary, bool yields_old) {
+  add_type(binary->lhs);
+  add_type(binary->rhs);
+  Token *tok = binary->tok;
+  Node head = {};
+  Node *cur = &head;
+
+  Obj *addr = new_lvar("", pointer_to(binary->lhs->ty));
+  Obj *val = new_lvar("", binary->rhs->ty);
+  Obj *old = new_lvar("", binary->lhs->ty);
+  Obj *new = new_lvar("", binary->lhs->ty);
+
+  cur = cur->next =
+    new_unary(ND_EXPR_STMT,
+              new_binary(ND_ASSIGN, new_var_node(addr, tok),
+                         new_unary(ND_ADDR, binary->lhs, tok), tok),
+              tok);
+
+  cur = cur->next =
+    new_unary(ND_EXPR_STMT,
+              new_binary(ND_ASSIGN, new_var_node(val, tok), binary->rhs, tok),
+              tok);
+
+  cur = cur->next =
+    new_unary(ND_EXPR_STMT,
+              new_binary(ND_ASSIGN, new_var_node(old, tok),
+                         new_unary(ND_DEREF, new_var_node(addr, tok), tok), tok),
+              tok);
+
+  Node *loop = new_node(ND_DO, tok);
+  loop->brk_label = new_unique_name();
+  loop->cont_label = new_unique_name();
+
+  Node *body = new_binary(ND_ASSIGN,
+                          new_var_node(new, tok),
+                          new_binary(binary->kind, new_var_node(old, tok),
+                                     new_var_node(val, tok), tok),
+                          tok);
+
+  loop->then = new_node(ND_BLOCK, tok);
+  loop->then->body = new_unary(ND_EXPR_STMT, body, tok);
+
+  Node *cas = new_node(ND_CAS, tok);
+  cas->cas_addr = new_var_node(addr, tok);
+  cas->cas_old = new_unary(ND_ADDR, new_var_node(old, tok), tok);
+  cas->cas_new = new_var_node(new, tok);
+  loop->cond = new_unary(ND_NOT, cas, tok);
+
+  cur = cur->next = loop;
+  cur = cur->next = new_unary(ND_EXPR_STMT, new_var_node(yields_old ? old : new, tok), tok);
+
+  Node *node = new_node(ND_STMT_EXPR, tok);
+  node->body = head.next;
+  return node;
+}
+
 // Convert op= operators to expressions containing an assignment.
 //
 // In general, `A op= C` is converted to ``tmp = &A, *tmp = *tmp op B`.
@@ -2823,6 +2879,9 @@ static Node *to_assign(Node *binary) {
   add_type(binary->rhs);
   Token *tok = binary->tok;
 
+  if (binary->lhs->ty->is_atomic)
+    return atomic_update(binary, false);
+
   // A plain local variable needs no pointer to be assigned twice: naming it again
   // costs nothing and has no side effect, so "A op= B" is directly "A = A op B".
   // The general form takes A's address into a temporary, which is what makes the
@@ -2831,7 +2890,7 @@ static Node *to_assign(Node *binary) {
   Type *lt = binary->lhs->ty;
   if (binary->lhs->kind == ND_VAR && binary->lhs->var->is_local &&
       lt->kind != TY_STRUCT && lt->kind != TY_UNION && lt->kind != TY_ARRAY &&
-      lt->kind != TY_VLA && !lt->is_atomic) {
+      lt->kind != TY_VLA) {
     Node *again = new_var_node(binary->lhs->var, tok);
     again->ty = binary->lhs->ty;
     return new_binary(ND_ASSIGN, binary->lhs,
@@ -2860,68 +2919,6 @@ static Node *to_assign(Node *binary) {
                              tok);
 
     return new_binary(ND_COMMA, expr1, expr4, tok);
-  }
-
-  // If A is an atomic type, Convert `A op= B` to
-  //
-  // ({
-  //   T1 *addr = &A; T2 val = (B); T1 old = *addr; T1 new;
-  //   do {
-  //    new = old op val;
-  //   } while (!atomic_compare_exchange_strong(addr, &old, new));
-  //   new;
-  // })
-  if (binary->lhs->ty->is_atomic) {
-    Node head = {};
-    Node *cur = &head;
-
-    Obj *addr = new_lvar("", pointer_to(binary->lhs->ty));
-    Obj *val = new_lvar("", binary->rhs->ty);
-    Obj *old = new_lvar("", binary->lhs->ty);
-    Obj *new = new_lvar("", binary->lhs->ty);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(addr, tok),
-                           new_unary(ND_ADDR, binary->lhs, tok), tok),
-                tok);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(val, tok), binary->rhs, tok),
-                tok);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(old, tok),
-                           new_unary(ND_DEREF, new_var_node(addr, tok), tok), tok),
-                tok);
-
-    Node *loop = new_node(ND_DO, tok);
-    loop->brk_label = new_unique_name();
-    loop->cont_label = new_unique_name();
-
-    Node *body = new_binary(ND_ASSIGN,
-                            new_var_node(new, tok),
-                            new_binary(binary->kind, new_var_node(old, tok),
-                                       new_var_node(val, tok), tok),
-                            tok);
-
-    loop->then = new_node(ND_BLOCK, tok);
-    loop->then->body = new_unary(ND_EXPR_STMT, body, tok);
-
-    Node *cas = new_node(ND_CAS, tok);
-    cas->cas_addr = new_var_node(addr, tok);
-    cas->cas_old = new_unary(ND_ADDR, new_var_node(old, tok), tok);
-    cas->cas_new = new_var_node(new, tok);
-    loop->cond = new_unary(ND_NOT, cas, tok);
-
-    cur = cur->next = loop;
-    cur = cur->next = new_unary(ND_EXPR_STMT, new_var_node(new, tok), tok);
-
-    Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = head.next;
-    return node;
   }
 
   // Convert `A op= B` to ``tmp = &A, *tmp = *tmp op B`.
@@ -3898,7 +3895,10 @@ static bool recovers_old_value(Node *place) {
 
 static Node *new_inc_dec(Node *node, Token *tok, int addend) {
   add_type(node);
-  if (recovers_old_value(node) || node->ty->is_atomic) {
+  if (node->ty->is_atomic)
+    return new_cast(atomic_update(new_add(node, new_num(addend, tok), tok), true), node->ty);
+
+  if (recovers_old_value(node)) {
     Node *step = to_assign(new_add(node, new_num(addend, tok), tok));
     Node *value_before = new_cast(new_add(step, new_num(-addend, tok), tok), node->ty);
     if (step->kind == ND_ASSIGN)
@@ -4108,11 +4108,6 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
         p = p->next;
         continue;
       }
-      // An array decays to its address here, as it does everywhere else; a
-      // struct or union through "..." has no convention yet.
-      if (arg->ty->kind == TY_STRUCT || arg->ty->kind == TY_UNION ||
-          arg->ty->kind == TY_VLA)
-        error_tok(arg->tok, "a struct, union or variable-length array passed through \"...\"");
       nextra++;
       bytes += 16 + align_to(arg->ty->size, 8);
     }

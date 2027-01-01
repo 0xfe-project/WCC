@@ -321,7 +321,9 @@ fn compile(
     function_sections: bool,
     level: njvm::OptimizationLevel,
 ) -> Result<(TargetKind, Vec<u8>)> {
-    let mut m = njvm_io::read_module(input)?;
+    let decoded = njvm_io::decode_module(input)?;
+    let mut m = njvm_ir::computed_goto::lower_module(&decoded).map_err(|e| format!("{e:?}"))?;
+    njvm_ir::verify_module(&m).map_err(|e| e.to_string())?;
     let (data, bss_size) = prepare(&mut m, emit_obj_only)?;
     let data_relocs = std::mem::take(&mut m.data_relocs);
     let data_symbols = std::mem::take(&mut m.data_symbols);
