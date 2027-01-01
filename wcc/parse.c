@@ -1085,12 +1085,12 @@ static Node *new_alloca(Node *sz) {
   return node;
 }
 
-static Node *new_vla_storage(Type *ty, Token *tok) {
+static Node *new_vla_storage(Type *ty, int align, Token *tok) {
   Type *element = ty;
   while (element->kind == TY_VLA)
     element = element->base;
   Node *storage = new_alloca(new_var_node(ty->vla_size, tok));
-  storage->alloca_align = element->align;
+  storage->alloca_align = MAX(align, element->align);
   return storage;
 }
 
@@ -1152,7 +1152,7 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *shared
       Obj *var = new_lvar(get_ident(ty->name), ty);
       Token *tok = ty->name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, tok),
-                              new_vla_storage(ty, tok),
+                              new_vla_storage(ty, attr.align, tok),
                               tok);
 
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, tok);
@@ -3215,6 +3215,13 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
 }
 
 // Like `+`, `-` is overloaded for the pointer type.
+static Node *pointee_size(Type *lhs, Type *rhs, Type *difference, Token *tok) {
+  Type *pointee = rhs->base->kind == TY_VLA ? rhs->base : lhs->base;
+  if (pointee->kind == TY_VLA)
+    return new_cast(new_var_node(pointee->vla_size, tok), difference);
+  return new_ptr_scale(pointee->size, tok);
+}
+
 static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
@@ -3245,7 +3252,7 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = target.ptr_size == 8 ? (target.long_size == 8 ? ty_long : ty_llong) : ty_long;
-    return new_binary(ND_DIV, node, new_ptr_scale(lhs->ty->base->size, tok), tok);
+    return new_binary(ND_DIV, node, pointee_size(lhs->ty, rhs->ty, node->ty, tok), tok);
   }
 
   error_tok(tok, "invalid operands");
