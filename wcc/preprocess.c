@@ -33,7 +33,7 @@
 // symbolic links would take readlink, which this program links against its own
 // libc to get and does not have; two spellings that differ only by a link cost
 // one extra line in the list, not a wrong answer.
-static const char *collapse_path(const char *path) {
+const char *collapse_path(const char *path) {
   static char out[4096];
   size_t n = 0;
   bool absolute = path[0] == '/';
@@ -938,6 +938,7 @@ void dep_begin_unit(void) {
   dep_unit++;
   unit_deps.len = 0;
   unit_missing.len = 0;
+  pragma_once = (HashMap){};
 }
 
 static bool first_in_unit(HashMap *seen, char *key) {
