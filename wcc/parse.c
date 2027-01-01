@@ -181,7 +181,7 @@ static Node *postfix(Token **rest, Token *tok);
 static Node *funcall(Token **rest, Token *tok, Node *node);
 static Node *unary(Token **rest, Token *tok);
 static Node *primary(Token **rest, Token *tok);
-static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr);
+static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr, Node **cur);
 static bool is_function(Token *tok, Type *basety);
 static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body);
 static Token *external_declarators(Token *tok, Type *basety, VarAttr *attr);
@@ -1005,13 +1005,20 @@ static Type *typeof_specifier(Token **rest, Token *tok) {
   return ty;
 }
 
+static bool mentions_vla(Type *ty) {
+  for (; ty; ty = ty->base)
+    if (ty->kind == TY_VLA)
+      return true;
+  return false;
+}
+
 // Generate code for computing a VLA size.
 static Node *compute_vla_size(Type *ty, Token *tok) {
   Node *node = new_node(ND_NULL_EXPR, tok);
   if (ty->base)
     node = new_binary(ND_COMMA, node, compute_vla_size(ty->base, tok), tok);
 
-  if (ty->kind != TY_VLA)
+  if (ty->kind != TY_VLA || ty->vla_size)
     return node;
 
   Node *base_sz;
@@ -2386,7 +2393,7 @@ static Node *compound_stmt(Token **rest, Token *tok) {
       Type *basety = declspec(&tok, tok, &attr);
 
       if (attr.is_typedef) {
-        tok = parse_typedef(tok, basety, &attr);
+        tok = parse_typedef(tok, basety, &attr, &cur);
         continue;
       }
 
@@ -2765,7 +2772,7 @@ static Node *to_assign(Node *binary) {
   }
 
   // Convert `A.x op= C` to `tmp = &A, (*tmp).x = (*tmp).x op C`.
-  if (binary->lhs->kind == ND_MEMBER) {
+  if (binary->lhs->kind == ND_MEMBER && !lt->is_atomic) {
     Obj *var = new_lvar("", pointer_to(binary->lhs->lhs->ty));
 
     Node *expr1 = new_binary(ND_ASSIGN, new_var_node(var, tok),
@@ -3762,12 +3769,42 @@ static Node *struct_ref(Node *node, Token *tok) {
   return node;
 }
 
-// Convert A++ to `(typeof A)((A += 1) - 1)`
+static Node *bind_place(Node *place, Node **binding) {
+  Token *tok = place->tok;
+  bool is_member = place->kind == ND_MEMBER;
+  Node *object = is_member ? place->lhs : place;
+  Obj *address = new_lvar("", pointer_to(object->ty));
+  *binding = new_binary(ND_ASSIGN, new_var_node(address, tok), new_unary(ND_ADDR, object, tok), tok);
+
+  Node *bound = new_unary(ND_DEREF, new_var_node(address, tok), tok);
+  if (!is_member)
+    return bound;
+  bound = new_unary(ND_MEMBER, bound, tok);
+  bound->member = place->member;
+  return bound;
+}
+
+static bool recovers_old_value(Node *place) {
+  bool is_bitfield = place->kind == ND_MEMBER && place->member->is_bitfield;
+  return !is_bitfield && !is_flonum(place->ty) && place->ty->kind != TY_BOOL;
+}
+
 static Node *new_inc_dec(Node *node, Token *tok, int addend) {
   add_type(node);
-  return new_cast(new_add(to_assign(new_add(node, new_num(addend, tok), tok)),
-                          new_num(-addend, tok), tok),
-                  node->ty);
+  if (recovers_old_value(node) || node->ty->is_atomic)
+    return new_cast(new_add(to_assign(new_add(node, new_num(addend, tok), tok)),
+                            new_num(-addend, tok), tok),
+                    node->ty);
+
+  Node *binding;
+  Node *place = bind_place(node, &binding);
+  Obj *old = new_lvar("", node->ty);
+  Node *save = new_binary(ND_ASSIGN, new_var_node(old, tok), place, tok);
+  Node *update = new_binary(ND_ASSIGN, place,
+                            new_add(new_var_node(old, tok), new_num(addend, tok), tok), tok);
+  return new_binary(ND_COMMA, binding,
+                    new_binary(ND_COMMA, save,
+                               new_binary(ND_COMMA, update, new_var_node(old, tok), tok), tok), tok);
 }
 
 // postfix = "(" type-name ")" "{" initializer-list "}"
@@ -4626,6 +4663,34 @@ static Node *builtin_call(Token **rest, Token *tok) {
   return NULL;
 }
 
+static Node *ending_in_expression(Node *body, Token *tok) {
+  Node head = {.next = body};
+  Node *last = &head;
+  while (last->next)
+    last = last->next;
+  if (last->kind != ND_EXPR_STMT || last == &head) {
+    Node *nothing = new_unary(ND_EXPR_STMT, new_cast(new_num(0, tok), ty_void), tok);
+    add_type(nothing);
+    last->next = nothing;
+  }
+  return head.next;
+}
+
+static bool names_parenthesized_type(Token *tok) {
+  if (!equal(tok, "(") || !is_typename(tok->next))
+    return false;
+  typename(&tok, tok->next);
+  return !equal(skip(tok, ")"), "{");
+}
+
+static int complete_size(Type *ty, Token *tok) {
+  while (ty->is_flexible && ty->origin)
+    ty = ty->origin;
+  if (ty->size < 0)
+    error_tok(tok, "sizeof an incomplete type");
+  return ty->size;
+}
+
 // primary = "(" "{" stmt+ "}" ")"
 //         | "(" expr ")"
 //         | "sizeof" "(" type-name ")"
@@ -4644,7 +4709,7 @@ static Node *primary(Token **rest, Token *tok) {
   if (equal(tok, "(") && equal(tok->next, "{")) {
     Node *node = new_node(ND_STMT_EXPR, tok);
     enter_region();
-    node->body = compound_stmt(&tok, tok->next->next)->body;
+    node->body = ending_in_expression(compound_stmt(&tok, tok->next->next)->body, tok);
     leave_region(value_is_a_place(node->body));
     *rest = skip(tok, ")");
     return node;
@@ -4656,7 +4721,7 @@ static Node *primary(Token **rest, Token *tok) {
     return node;
   }
 
-  if (equal(tok, "sizeof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+  if (equal(tok, "sizeof") && names_parenthesized_type(tok->next)) {
     Type *ty = typename(&tok, tok->next->next);
     *rest = skip(tok, ")");
 
@@ -4669,7 +4734,7 @@ static Node *primary(Token **rest, Token *tok) {
       return new_binary(ND_COMMA, lhs, rhs, tok);
     }
 
-    return new_ulong(ty->size, start);
+    return new_ulong(complete_size(ty, start), start);
   }
 
   if (equal(tok, "sizeof")) {
@@ -4677,10 +4742,10 @@ static Node *primary(Token **rest, Token *tok) {
     add_type(node);
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla_size, tok);
-    return new_ulong(node->ty->size, tok);
+    return new_ulong(complete_size(node->ty, tok), tok);
   }
 
-  if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
+  if (equal(tok, "_Alignof") && names_parenthesized_type(tok->next)) {
     Type *ty = typename(&tok, tok->next->next);
     *rest = skip(tok, ")");
     return new_ulong(ty->align, tok);
@@ -4740,7 +4805,7 @@ static Node *primary(Token **rest, Token *tok) {
   error_tok(tok, "expected an expression");
 }
 
-static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr) {
+static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr, Node **cur) {
   bool first = true;
 
   while (!consume(&tok, tok, ";")) {
@@ -4759,6 +4824,10 @@ static Token *parse_typedef(Token *tok, Type *basety, VarAttr *shared_attr) {
     if (attr.align)
       ty->align = attr.align;
     push_scope(name)->type_def = ty;
+    if (cur && mentions_vla(ty)) {
+      *cur = (*cur)->next = new_unary(ND_EXPR_STMT, compute_vla_size(ty, tok), tok);
+      add_type(*cur);
+    }
   }
   return tok;
 }
@@ -4806,13 +4875,6 @@ static Token *oldstyle_declarations(Token *tok, Type *params) {
 
 static Node *in_sequence(Node *before, Node *after) {
   return before ? new_binary(ND_COMMA, before, after, after->tok) : after;
-}
-
-static bool mentions_vla(Type *ty) {
-  for (; ty; ty = ty->base)
-    if (ty->kind == TY_VLA)
-      return true;
-  return false;
 }
 
 static Node *parameter_prologue(Type *fn_ty, Token *tok) {
@@ -5390,7 +5452,7 @@ Obj *parse(Token *tok, int tu) {
     Type *basety = declspec(&tok, tok, &attr);
 
     if (attr.is_typedef) {
-      tok = parse_typedef(tok, basety, &attr);
+      tok = parse_typedef(tok, basety, &attr, NULL);
       continue;
     }
 

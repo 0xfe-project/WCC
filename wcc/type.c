@@ -309,6 +309,13 @@ static Node *atomic_operand(Node *value, Node *object) {
   return ty->kind == TY_STRUCT || ty->kind == TY_UNION ? value : new_cast(value, ty);
 }
 
+static Node *last_statement(Node *stmt_expr) {
+  Node *stmt = stmt_expr->body;
+  while (stmt->next)
+    stmt = stmt->next;
+  return stmt;
+}
+
 void add_type(Node *node) {
   if (!node || node->ty)
     return;
@@ -409,16 +416,7 @@ void add_type(Node *node) {
     node->ty = node->lhs->ty->base;
     return;
   case ND_STMT_EXPR:
-    if (node->body) {
-      Node *stmt = node->body;
-      while (stmt->next)
-        stmt = stmt->next;
-      if (stmt->kind == ND_EXPR_STMT) {
-        node->ty = stmt->lhs->ty;
-        return;
-      }
-    }
-    error_tok(node->tok, "statement expression returning void is not supported");
+    node->ty = last_statement(node)->lhs->ty;
     return;
   case ND_LABEL_VAL:
     node->ty = pointer_to(ty_void);
