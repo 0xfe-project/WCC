@@ -1,31 +1,9 @@
 #!/bin/bash
-# What a translation unit depends on: test/deps-test.sh
-#
-#   test/deps-test.sh
-#
-# A unit's dependency list is what a cache key has to contain and what the link
-# step has to wait for, so it has to be exactly right: every file the
-# preprocessor read or decided not to read, once each, and nothing that only
-# looked reachable.
-#
-# The properties asserted below, one per case:
-#   - the unit itself comes first, and a unit with no includes depends on
-#     nothing else
-#   - a header reached through a musl wrapper is listed under its resolved path:
-#     src/include/stdio.h and include/stdio.h are two different files, each once
-#   - a header behind "#if 0" or an undefined ifdef is not a dependency
-#   - a header skipped because its own include guard was already defined still
-#     is a dependency, because the guard is what decided the skip
-#   - a user header beside the unit is a dependency too
-#   - every line is an absolute path that exists, and no line repeats
 
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-cc="$root/njvm-cc/wcc"
-
-make -C "$root/njvm-cc" >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -36,15 +14,9 @@ fail=0
 ok()  { pass=$((pass + 1)); echo "[PASS] $1"; }
 bad() { fail=$((fail + 1)); echo "[FAIL] $1"; [ -n "${2:-}" ] && echo "       $2"; return 0; }
 
-# Run --deps on a unit; the list lands in $work/out.
-deps() { "$cc" --deps "$1" > "$work/out" 2> "$work/err" || { cat "$work/err" >&2; return 1; }; }
+deps() { "$wcc" --deps "$1" > "$work/out" 2> "$work/err" || { cat "$work/err" >&2; return 1; }; }
 
-# The path the list should carry for a file: the way it was given, with "." and
-# ".." collapsed. Symbolic links are not followed -- that would take readlink,
-# which this compiler does not link against -- so "pwd" here and not "pwd -P".
 real_of() { ( cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd)" "$(basename "$1")" ); }
-
-# --- 1. a bare unit depends on nothing but itself -----------------------------
 
 cat > "$work/bare.c" <<'EOF'
 int main(void) { return 0; }
@@ -61,8 +33,6 @@ else
   bad "bare unit: --deps failed"
 fi
 
-# --- 2. stdio.h, and only what stdio.h reaches --------------------------------
-
 cat > "$work/stdio.c" <<'EOF'
 #include <stdio.h>
 int main(void) { printf("hi\n"); return 0; }
@@ -72,10 +42,6 @@ if deps "$work/stdio.c"; then
   head -1 "$work/out" | grep -qx "$(real_of "$work/stdio.c")" \
     && ok "unit first" || bad "unit first" "$(head -1 "$work/out")"
 
-  # Two different files carry the name stdio.h: the public one in include/, and
-  # the wrapper in include/musl-src whose whole body is "#include_next
-  # <stdio.h>". Both are real dependencies; each must appear once, under one
-  # resolved path.
   n=$(grep -c '/include/stdio\.h$' "$work/out")
   [ "$n" = 1 ] && ok "stdio.h once, not once per spelling" || bad "stdio.h once" "$n entries"
   n=$(grep -c '/include/musl-src/stdio\.h$' "$work/out")
@@ -89,8 +55,6 @@ if deps "$work/stdio.c"; then
 else
   bad "stdio unit: --deps failed"
 fi
-
-# --- 3. a header that no taken branch reaches is not a dependency -------------
 
 cat > "$work/dead.c" <<'EOF'
 #if 0
@@ -111,8 +75,6 @@ if deps "$work/dead.c"; then
 else
   bad "dead branch unit: --deps failed"
 fi
-
-# --- 4. a guarded header reached twice is still a dependency ------------------
 
 mkdir -p "$work/diamond"
 cat > "$work/diamond/b.h" <<'EOF'
@@ -144,13 +106,6 @@ if deps "$work/diamond/diamond.c"; then
 else
   bad "diamond unit: --deps failed"
 fi
-
-# --- 5. every line is a path that resolves, and no line repeats ---------------
-#
-# The list carries the paths the search spelled, collapsed but not made absolute:
-# an absolute path would take getcwd, and the compiler built by itself runs
-# against a libc whose getcwd has never worked. A relative entry is resolved from
-# the directory this script runs in, which is where a build runs.
 
 for unit in "$work/bare.c" "$work/stdio.c" "$work/dead.c" "$work/diamond/diamond.c"; do
   [ -f "$unit" ] || continue

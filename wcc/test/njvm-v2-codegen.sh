@@ -1,19 +1,13 @@
 #!/bin/bash
-# NJVM v2 codegen & host libc decoupling tests for wcc.
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-cc="$root/wcc/wcc"
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
 dump="${NJVM_DUMP:-$root/target/debug/njvm-dump}"
-cli="$root/target/debug/njvm-cli"
-work=${TMPDIR:-/tmp}/njvm-cc-v2-codegen
-rm -rf "$work"
-mkdir -p "$work" || exit 1
-
-make -C "$root/wcc" wcc >/dev/null || { echo "FAIL: cannot build wcc"; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 if [ ! -x "$dump" ]; then
-  cargo build --offline --manifest-path "$root/Cargo.toml" -p njvm-io --bin njvm-dump >/dev/null || { echo "FAIL: cannot build njvm-dump"; exit 1; }
+  cargo build --locked --manifest-path "$root/Cargo.toml" -p njvm-io --bin njvm-dump >/dev/null || { echo "FAIL: cannot build njvm-dump"; exit 1; }
 fi
 
 pass=0
@@ -21,7 +15,6 @@ fail=0
 ok()  { echo "[PASS] $1"; pass=$((pass + 1)); }
 bad() { echo "[FAIL] $1"; fail=$((fail + 1)); }
 
-# 1. Native Linux hello.c (using minimal Linux headers): no musl bodies, NJVM v2 TargetLayout, CallC + ExternGlobal pass verifier.
 cat > "$work/hello.c" <<'EOF'
 #include <stdio.h>
 #include <errno.h>
@@ -44,7 +37,7 @@ fi
 for tgt in $linux_tgts; do
   mp="$work/hello_$tgt.nir"
   txt="$work/hello_$tgt.txt"
-  if ! "$cc" --target="$tgt" "$work/hello.c" -o "$mp" 2>"$work/err.log"; then
+  if ! "$wcc" --target="$tgt" "$work/hello.c" -o "$mp" 2>"$work/err.log"; then
     bad "hello.c compile --target=$tgt"
     head -5 "$work/err.log" | sed 's/^/  /'
     continue
@@ -74,7 +67,6 @@ for tgt in $linux_tgts; do
   ok "hello.c --target=$tgt (v2 verified, only main exported, CallC + ExternGlobal, no musl)"
 done
 
-# 2. Cross-target Darwin/iOS native64 (no system headers required): verify TargetLayout, CallC, ExternGlobal.
 cat > "$work/hello_apple.c" <<'EOF'
 extern int printf(const char *fmt, ...);
 extern void *__stdoutp;
@@ -87,7 +79,7 @@ EOF
 for tgt in $apple_tgts; do
   mp="$work/hello_$tgt.nir"
   txt="$work/hello_$tgt.txt"
-  if ! "$cc" --target="$tgt" "$work/hello_apple.c" -o "$mp" 2>"$work/err.log"; then
+  if ! "$wcc" --target="$tgt" "$work/hello_apple.c" -o "$mp" 2>"$work/err.log"; then
     bad "hello_apple.c compile --target=$tgt"
     head -5 "$work/err.log" | sed 's/^/  /'
     continue
@@ -109,13 +101,11 @@ for tgt in $apple_tgts; do
   ok "hello_apple.c --target=$tgt (v2 verified, 1 func, CallC + ExternGlobal)"
 done
 
-# Verify exact TargetLayout header lines for all cross targets.
 grep -q '^target: LinuxX86_64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_linux-x86_64.txt"   && ok "TargetLayout LinuxX86_64" || bad "TargetLayout LinuxX86_64"
 grep -q '^target: LinuxArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_linux-arm64.txt"   && ok "TargetLayout LinuxArm64" || bad "TargetLayout LinuxArm64"
 grep -q '^target: DarwinArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_darwin-arm64.txt"   && ok "TargetLayout DarwinArm64" || bad "TargetLayout DarwinArm64"
 grep -q '^target: IosArm64 ptr=8 align=8 long=8 endian=Little$' "$work/hello_ios-arm64.txt"   && ok "TargetLayout IosArm64" || bad "TargetLayout IosArm64"
 
-# 3. Comprehensive CallC (struct by-value param/return, nested struct, array field, union, variadic, ExternGlobal r/w, ptr arithmetic, alloca, memcpy/memset).
 cat > "$work/callc_abi.c" <<'EOF'
 #include <stddef.h>
 #include <string.h>
@@ -156,7 +146,7 @@ int test_all(int x) {
 }
 EOF
 
-if "$cc" --target=linux-x86_64 "$work/callc_abi.c" -o "$work/callc_abi.nir" 2>"$work/err.log"    && "$dump" "$work/callc_abi.nir" > "$work/callc_abi.txt" 2>"$work/ver.log"; then
+if "$wcc" --target=linux-x86_64 "$work/callc_abi.c" -o "$work/callc_abi.nir" 2>"$work/err.log"    && "$dump" "$work/callc_abi.nir" > "$work/callc_abi.txt" 2>"$work/ver.log"; then
   if grep -q 'abi_structs:' "$work/callc_abi.txt"      && grep -q 'sig 0: (struct(1), struct(2), i8) -> struct(1)' "$work/callc_abi.txt"      && grep -q 'call_c extern 0' "$work/callc_abi.txt"      && grep -q 'call_c extern 1 sig=2' "$work/callc_abi.txt"      && grep -q 'fixed=1' "$work/callc_abi.txt"      && grep -q 'extern_global .* "ext_counter"' "$work/callc_abi.txt"      && grep -q 'extern_global .* "ext_global_struct"' "$work/callc_abi.txt"; then
     ok "callc_abi.c (struct sret/param, nested/array/union, variadic sig_override, ExternGlobal, alloca/memcpy)"
   else
@@ -168,7 +158,6 @@ else
   cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
 fi
 
-# 4. --target=wasm preserves embedded musl linking, Wasm32 TargetLayout, and runtime execution.
 cat > "$work/wasm_hello.c" <<'EOF'
 #include <stdio.h>
 int main(void) {
@@ -177,7 +166,7 @@ int main(void) {
 }
 EOF
 
-if "$cc" --target=wasm "$work/wasm_hello.c" -o "$work/wasm_hello.nir" 2>"$work/err.log"    && "$dump" "$work/wasm_hello.nir" > "$work/wasm_hello.txt" 2>"$work/ver.log"; then
+if "$wcc" --target=wasm "$work/wasm_hello.c" -o "$work/wasm_hello.nir" 2>"$work/err.log"    && "$dump" "$work/wasm_hello.nir" > "$work/wasm_hello.txt" 2>"$work/ver.log"; then
   if grep -q '^njvm-ir version 65536$' "$work/wasm_hello.txt"      && grep -q '^target: Wasm32 ptr=4 align=4 long=4 endian=Little$' "$work/wasm_hello.txt"      && grep -q 'export "__stdio_exit"' "$work/wasm_hello.txt"; then
     ok "--target=wasm emits v2 Wasm32 with embedded musl"
   else
@@ -188,16 +177,18 @@ else
   cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
 fi
 
-if [ -x "$cli" ]; then
-  out=$("$cli" run "$work/wasm_hello.nir" 2>"$work/err.log")
+if have_njvm_runner; then
+  out=$(njvm_run "$work/wasm_hello.nir" main 2>"$work/err.log")
   if echo "$out" | grep -q 'wasm-v2-ok'; then
-    ok "--target=wasm hello.c runs via njvm-cli"
+    ok "--target=wasm hello.c runs"
   else
-    bad "--target=wasm hello.c njvm-cli output mismatch: $out"
+    bad "--target=wasm hello.c output mismatch: $out"
+    head -5 "$work/err.log" | sed 's/^/  /'
   fi
+else
+  echo "[NOT RUN] --target=wasm hello.c: needs node and NJVM=<njvm binary>"
 fi
 
-# 5. _Noreturn and __attribute__((noreturn)) emit ExternFunc noreturn flag and Op::Unreachable.
 cat > "$work/noreturn_ir.c" <<'EOF'
 __attribute__((noreturn)) extern void ext_die_attr(int code);
 _Noreturn extern void ext_die_c11(int code);
@@ -217,7 +208,7 @@ int test_nr(int x) {
 }
 EOF
 
-if "$cc" --target=linux-x86_64 "$work/noreturn_ir.c" -o "$work/noreturn_ir.nir" 2>"$work/err.log" && "$dump" "$work/noreturn_ir.nir" > "$work/noreturn_ir.txt" 2>"$work/ver.log"; then
+if "$wcc" --target=linux-x86_64 "$work/noreturn_ir.c" -o "$work/noreturn_ir.nir" 2>"$work/err.log" && "$dump" "$work/noreturn_ir.nir" > "$work/noreturn_ir.txt" 2>"$work/ver.log"; then
   if grep -q 'extern_func .* "ext_die_attr": sig .* noreturn' "$work/noreturn_ir.txt" && grep -q 'extern_func .* "ext_die_c11": sig .* noreturn' "$work/noreturn_ir.txt" && grep -q 'extern_func .* "ext_normal": sig [0-9]*$' "$work/noreturn_ir.txt" && [ "$(grep -c '^  unreachable$' "$work/noreturn_ir.txt")" -ge 2 ]; then
     ok "noreturn_ir.c (_Noreturn + __attribute__((noreturn)) emit extern_func noreturn and unreachable)"
   else
@@ -229,7 +220,6 @@ else
   cat "$work/err.log" "$work/ver.log" | sed 's/^/  /'
 fi
 
-# 6. volatile qualifier emits Op::VolatileLoad and Op::VolatileStore for volatile T*, T *volatile, and volatile locals.
 cat > "$work/volatile_ir.c" <<'EOF'
 int vol_ptr_rw(volatile int *p) {
   *p = 1;
@@ -254,7 +244,7 @@ int vol_local_rw(int n) {
 }
 EOF
 
-if "$cc" --target=linux-x86_64 "$work/volatile_ir.c" -o "$work/volatile_ir.nir" 2>"$work/err.log" && "$dump" "$work/volatile_ir.nir" > "$work/volatile_ir.txt" 2>"$work/ver.log"; then
+if "$wcc" --target=linux-x86_64 "$work/volatile_ir.c" -o "$work/volatile_ir.nir" 2>"$work/err.log" && "$dump" "$work/volatile_ir.nir" > "$work/volatile_ir.txt" 2>"$work/ver.log"; then
   vloads=$(grep -c 'volatile.load ' "$work/volatile_ir.txt")
   vstores=$(grep -c 'volatile.store ' "$work/volatile_ir.txt")
   if [ "$vloads" -ge 6 ] && [ "$vstores" -ge 7 ] && grep -q 'volatile.load ptr' "$work/volatile_ir.txt" && grep -q 'volatile.store ptr' "$work/volatile_ir.txt"; then

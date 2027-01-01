@@ -1,14 +1,4 @@
 #!/bin/bash
-# The escape analysis: which local variables may live in a wasm local (a
-# register) and which have to keep a frame slot. --dump-escapes prints the answer
-# for every local of every function, so this compares that list against what the
-# C says it should be.
-#
-# The cases are the whole point. A variable is only a register when nothing can
-# reach its storage: no "&", a whole-machine-word type, and not an atomic. Every
-# entry below is a way that fails, next to the ones that must not.
-#
-# Usage: test/escape.sh        Exit status is the number of failed expectations.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -59,11 +49,8 @@ fi
 PASS=0
 FAIL=0
 
-# expect <variable> <frame|register> <why>
 expect() {
   local name=$1 want=$2 why=$3 got
-  # A name may be declared in more than one function of the unit; every
-  # declaration of it has to agree, so the set of answers must be one word.
   got=$(awk -v n="$name" '$1 == n { print $2 }' "$OUT" | sort -u)
   if [ "$got" = "$want" ]; then
     echo "[PASS] $name is $want -- $why"
@@ -80,20 +67,14 @@ expect deref     frame    "&x appears, even though it is dereferenced at once"
 expect array_like frame   "an array is a place, not a value"
 expect b         frame    "a struct is a place, not a value"
 expect narrow    frame    "a char is stored through a byte store, which truncates"
-# This one is the reverse of the others: chibicc keeps it for the x86 backend,
-# where alloca records its stack adjustment in a variable. Nothing here reads it --
-# the stack comes back from the frame pointer -- so it must NOT hold a frame slot,
-# or every function would keep a frame for an object no one looks at.
 expect __alloca_size__ register "nothing here reads it; the x86 backend used it"
 expect plain     register "nothing takes its address"
 expect incdec    register "++ does not take the address of a plain variable"
 expect opassign  register "+= does not take the address of a plain variable"
 
-# The benchmarks are the reason this analysis exists: their loop counters and
-# accumulators are exactly the variables that must end up in registers.
 for b in pi matmul mergesort nqueens; do
   BOUT="$TMP/$b.txt"
-  if ! "$CC" --dump-escapes "$ROOT/njvm-cc/bench/$b.c" > "$BOUT" 2> "$TMP/err"; then
+  if ! "$CC" --dump-escapes "$ROOT/wcc/bench/$b.c" > "$BOUT" 2> "$TMP/err"; then
     echo "[FAIL] --dump-escapes failed on $b.c"
     head -3 "$TMP/err"
     FAIL=$((FAIL + 1))

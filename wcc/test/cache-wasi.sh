@@ -1,22 +1,16 @@
 #!/bin/bash
-# The WASI compiler caches in the directory already granted for its input and
-# output. No HOME, XDG_CACHE_HOME, extra preopen or command-line flag is needed.
-#
-#   WCC_WASM=/path/to/wcc.wasm WASMTIME=wasmtime test/cache-wasi.sh
-#
-# A replacement module must not inherit the old module's entries. The test adds
-# a valid empty custom section, which changes the module without changing code.
 
 set -u
 
+. "$(dirname "$0")/prerequisites.sh"
+
 wasm=${WCC_WASM:-}
 wasmtime=${WASMTIME:-wasmtime}
-work=${TMPDIR:-/tmp}/njvm-cc-cache-wasi-test
 
-if [ -z "$wasm" ] || [ ! -f "$wasm" ]; then
-  echo "FAIL: set WCC_WASM to the wcc.wasm to test"
-  exit 1
-fi
+[ -f "$wasm" ] || not_run "WCC_WASM does not name a wcc.wasm"
+command -v "$wasmtime" >/dev/null || not_run "$wasmtime is not installed"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "[pass] $1"; }
@@ -26,7 +20,7 @@ keys() {
   (cd "$1" && find .wcc-cache -type f -printf '%f %T@\n' 2>/dev/null | sort)
 }
 
-rm -rf "$work"; mkdir -p "$work/main" || exit 1
+mkdir -p "$work/main" || exit 1
 cp "$wasm" "$work/main/wcc.wasm"
 cp "$wasm" "$work/outside.wasm"
 cat > "$work/main/main.c" <<'EOF'
@@ -60,7 +54,6 @@ else
   bad "a warm run rewrote or added entries"
 fi
 
-# id=0, payload size=2, one-byte name "x": a valid custom section.
 cp "$work/main/wcc.wasm" "$work/main/changed.wasm"
 printf '\000\002\001x' >> "$work/main/changed.wasm"
 (
@@ -78,8 +71,6 @@ else
   bad "a changed compiler reused old entries or changed its output"
 fi
 
-# The host can load a module outside the guest preopen. argv[0] then cannot be
-# read by the guest, so caching must turn off rather than use a constant key.
 mkdir "$work/no-self"
 cp "$work/main/main.c" "$work/no-self/main.c"
 (
@@ -95,8 +86,6 @@ else
   bad "an unreadable compiler image used the cache or changed the output"
 fi
 
-# A cache that cannot be created is an optimization that is unavailable, not a
-# reason to reject the source.
 mkdir "$work/bad-cache"
 cp "$wasm" "$work/bad-cache/wcc.wasm"
 cp "$work/main/main.c" "$work/bad-cache/main.c"

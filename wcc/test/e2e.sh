@@ -1,42 +1,22 @@
 #!/bin/bash
-# End-to-end: C source -> NJVM Binary IR (.nir) (njvm-cc) -> reader -> lowering ->
-# WNJR, compared call by call against the host C compiler.
-#
-# Each case is compiled twice, once by njvm-cc for WNJR and once by $CC for the
-# host, and the two runs must agree. A case the host cannot build — one that
-# calls an imported function, so the source is not portable C — carries a file
-# of expected results instead.
-#
-#   test/e2e/<name>.c        the translation unit (no libc)
-#   test/e2e/<name>.calls    one call per line: "<function> [int arg...]"
-#   test/e2e/<name>.expect   optional: the output njvm-cli run must produce, in its
-#                            own format ("<function> <args> -> <value>")
-
-# The driver that gives the expected answers declares every call as
-# int(int, ...), because the call table carries nothing but integers. That
-# means a function with a struct parameter or a struct return cannot be
-# driven directly: call it from an int wrapper in the same file instead.
-#
-# Usage: test/e2e.sh [case...]
 
 set -u
 
-here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
+. "$(dirname "$0")/prerequisites.sh"
+build_wcc
+require_njvm_runner
 CC=${CC:-cc}
-work=${TMPDIR:-/tmp}/njvm-cc-e2e
-mkdir -p "$work" || exit 1
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 if [ $# -gt 0 ]; then
   cases=""
-  for c in "$@"; do cases="$cases $here/e2e/$c.c"; done
+  for c in "$@"; do cases="$cases $test_dir/e2e/$c.c"; done
 else
-  # A file listed in a <case>.units file is part of that case, not a case of its
-  # own.
   extra_units=""
-  for u in $(cat "$here"/e2e/*.units 2>/dev/null); do extra_units="$extra_units $u"; done
+  for u in $(cat "$test_dir"/e2e/*.units 2>/dev/null); do extra_units="$extra_units $u"; done
   cases=""
-  for src in "$here"/e2e/*.c; do
+  for src in "$test_dir"/e2e/*.c; do
     base=$(basename "$src")
     skip=0
     for u in $extra_units; do
@@ -46,19 +26,13 @@ else
   done
 fi
 
-make -C "$root/njvm-cc" >/dev/null || { echo "FAIL: cannot build njvm-cc"; exit 1; }
-cargo build --offline -q --manifest-path "$root/Cargo.toml" -p njvm-cli --bin njvm-cli \
-  || { echo "FAIL: cannot build njvm-cli"; exit 1; }
-runner="$root/target/debug/njvm-cli"
-[ -x "$runner" ] || { echo "FAIL: $runner missing"; exit 1; }
-
 pass=0
 fail=0
 failed_cases=""
 
 for src in $cases; do
   name=$(basename "$src" .c)
-  calls="$here/e2e/$name.calls"
+  calls="$test_dir/e2e/$name.calls"
   if [ ! -f "$calls" ]; then
     echo "[FAIL] $name: no $name.calls"
     fail=$((fail + 1))
@@ -66,26 +40,24 @@ for src in $cases; do
     continue
   fi
 
-  # A case may be several translation units, listed one per line in
-  # <name>.units: they are compiled together into one module, in that order.
   srcs="$src"
-  if [ -f "$here/e2e/$name.units" ]; then
-    for u in $(cat "$here/e2e/$name.units"); do srcs="$srcs $here/e2e/$u"; done
+  if [ -f "$test_dir/e2e/$name.units" ]; then
+    for u in $(cat "$test_dir/e2e/$name.units"); do srcs="$srcs $test_dir/e2e/$u"; done
   fi
 
   msgpack="$work/$name.nir"
-  if ! "$root/njvm-cc/wcc" -o "$msgpack" $srcs; then
-    echo "[FAIL] $name: njvm-cc rejected the source"
+    flags=""
+  [ -f "$test_dir/e2e/$name.flags" ] && flags=$(cat "$test_dir/e2e/$name.flags")
+  if ! "$wcc" $flags -o "$msgpack" $srcs; then
+    echo "[FAIL] $name: wcc rejected the source"
     fail=$((fail + 1))
     failed_cases="$failed_cases $name"
     continue
   fi
 
-  expect="$here/e2e/$name.expect"
+  expect="$test_dir/e2e/$name.expect"
   native_out="$work/$name-native.out"
 
-  # The host oracle: a driver generated from the same call table. A case with an
-  # .expect file is not portable C and is not built for the host at all.
   if [ -f "$expect" ]; then
     native_out="$expect"
   else
@@ -135,8 +107,6 @@ for src in $cases; do
     continue
   fi
   if ! "$work/$name-native" > "$work/$name-native.out"; then
-    # The host build is the oracle; a crash there means the case itself is
-    # wrong, and comparing against a truncated file would hide that.
     echo "[FAIL] $name: the host-compiled driver crashed"
     fail=$((fail + 1))
     failed_cases="$failed_cases $name"
@@ -144,19 +114,17 @@ for src in $cases; do
   fi
   fi
 
-  # One instance runs every call in file order, exactly as the C driver does,
-  # so a call sees what an earlier call wrote.
-  wnjr_out="$work/$name-wnjr.out"
-  "$runner" run "$msgpack" --batch "$calls" > "$wnjr_out" 2> "$work/$name-run.err"
+  module_out="$work/$name-module.out"
+  njvm_run "$msgpack" --batch "$calls" > "$module_out" 2> "$work/$name-run.err"
   code=$?
-  if [ $code -ne 0 ] && [ $code -ne 3 ]; then
-    echo "[FAIL] $name: njvm-cli run failed"
+  if [ $code -ne 0 ]; then
+    echo "[FAIL] $name: the module did not run"
     head -3 "$work/$name-run.err" | sed 's/^/        /'
     fail=$((fail + 1))
     failed_cases="$failed_cases $name"
     continue
   fi
-  if diff -u "$native_out" "$wnjr_out" > "$work/$name.diff"; then
+  if diff -u "$native_out" "$module_out" > "$work/$name.diff"; then
     if [ -f "$expect" ]; then
       n=$(wc -l < "$expect" | tr -d ' ')
       echo "[PASS] $name: $n/$n results match $name.expect"
