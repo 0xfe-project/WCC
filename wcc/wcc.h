@@ -542,6 +542,7 @@ extern Type *ty_int;
 extern Type *ty_long;
 extern Type *ty_llong;
 extern Type *ty_int128;
+extern bool program_names_int128;
 
 extern Type *ty_uchar;
 extern Type *ty_ushort;

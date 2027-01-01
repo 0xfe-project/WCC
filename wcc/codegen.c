@@ -1635,6 +1635,8 @@ static bool node_uses_i128(Node *n) {
 }
 
 static bool fn_uses_i128(Obj *fn) {
+  if (!program_names_int128)
+    return false;
   if (fn->ty && fn->ty->return_ty && fn->ty->return_ty->kind == TY_INT128)
     return true;
   for (Obj *v = fn->locals; v; v = v->next)

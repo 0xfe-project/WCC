@@ -675,9 +675,11 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     case INT128:
     case SIGNED + INT128:
       ty = ty_int128;
+      program_names_int128 = true;
       break;
     case UNSIGNED + INT128:
       ty = ty_uint128;
+      program_names_int128 = true;
       break;
     case FLOAT:
       ty = ty_float;
@@ -4032,6 +4034,7 @@ static Node *widened_overflow(int operation, Node *lhs, Node *rhs, Node *result,
   NodeKind kind = operation == OVF_ADD ? ND_ADD : operation == OVF_SUB ? ND_SUB : ND_MUL;
   Type *narrow = result->ty->base;
   Obj *where = new_lvar("", result->ty);
+  program_names_int128 = true;
   Obj *exact = new_lvar("", ty_int128);
   Node *point = new_binary(ND_ASSIGN, new_var_node(where, tok), result, tok);
   Node *compute = new_binary(ND_ASSIGN, new_var_node(exact, tok),
