@@ -6,7 +6,7 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [dependencies]
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target", default-features = false, features = ["gpu"] }
 njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
 njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
 codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-first-party-wasm-target" }
