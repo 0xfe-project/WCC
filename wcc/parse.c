@@ -911,6 +911,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
 
   int i = 0;
   int val = 0;
+  bool has_negative = false;
   while (!consume_end(rest, tok)) {
     if (i++ > 0)
       tok = skip(tok, ",");
@@ -924,7 +925,9 @@ static Type *enum_specifier(Token **rest, Token *tok) {
     VarScope *sc = push_scope(name);
     sc->enum_ty = ty;
     sc->enum_val = val++;
+    has_negative |= sc->enum_val < 0;
   }
+  ty->is_unsigned = !has_negative;
 
   if (tag)
     push_tag_scope(tag, ty);

@@ -53,6 +53,16 @@ bool is_numeric(Type *ty) {
   return is_integer(ty) || is_flonum(ty);
 }
 
+static bool same_qualifiers(Type *t1, Type *t2) {
+  return t1->is_const == t2->is_const && t1->is_volatile == t2->is_volatile &&
+         t1->is_atomic == t2->is_atomic;
+}
+
+static bool is_enum_with_int(Type *t1, Type *t2) {
+  return (t1->kind == TY_ENUM && t2->kind == TY_INT) ||
+         (t1->kind == TY_INT && t2->kind == TY_ENUM);
+}
+
 bool is_compatible(Type *t1, Type *t2) {
   if (t1 == t2)
     return true;
@@ -62,6 +72,9 @@ bool is_compatible(Type *t1, Type *t2) {
 
   if (t2->origin)
     return is_compatible(t1, t2->origin);
+
+  if (is_enum_with_int(t1, t2))
+    return t1->is_unsigned == t2->is_unsigned;
 
   if (t1->kind != t2->kind)
     return false;
