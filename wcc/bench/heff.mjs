@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, constants, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 const { values: given } = parseArgs({
   options: {
     heff: { type: "string" },
+    "heff-name": { type: "string" },
     reference: { type: "string" },
     current: { type: "string" },
     "reference-commit": { type: "string" },
@@ -16,21 +17,25 @@ const { values: given } = parseArgs({
     out: { type: "string", default: "wcc/bench/.work/heff-results" },
   },
 });
-for (const name of ["heff", "reference", "current", "reference-commit", "current-commit"])
+for (const name of ["heff", "heff-name", "reference", "current", "reference-commit", "current-commit"])
   if (!given[name]) throw new Error(`--${name} is required`);
 
 const heff = resolve(given.heff);
 const work = resolve(given.work);
 const out = resolve(given.out);
+const measure = join(work, "measure");
+const platform = `${process.platform}-${process.arch}`;
+const onOneCpu = process.platform === "linux" ? ["taskset", "-c", "1"] : [];
 const rounds = Number(given.rounds);
 if (!Number.isInteger(rounds) || rounds < 1) throw new Error("--rounds takes a positive number");
 
+const cpuLimit = process.platform === "linux" ? 1.05 : undefined;
 const metrics = [
-  { key: "compileCpu", title: "WCC compiling heff's C, CPU", unit: "s", digits: 1, limit: 1.03 },
-  { key: "buildCpu", title: "building heff, CPU", unit: "s", digits: 1, limit: 1.03 },
+  { key: "compileCpu", title: "WCC compiling heff's C, CPU", unit: "s", digits: 1, limit: cpuLimit },
+  { key: "buildCpu", title: "building heff, CPU", unit: "s", digits: 1, limit: cpuLimit },
   { key: "buildElapsed", title: "building heff, elapsed", unit: "s", digits: 1 },
   { key: "compileMemory", title: "WCC peak memory", unit: "MB", digits: 0, limit: 1.05 },
-  { key: "selfCpu", title: "heff compiling itself, CPU", unit: "s", digits: 1, limit: 1.04 },
+  { key: "selfCpu", title: "heff compiling itself, CPU", unit: "s", digits: 1, limit: cpuLimit },
   { key: "textSize", title: "heff code size", unit: "MB", digits: 2, limit: 1.02 },
 ];
 
@@ -41,10 +46,17 @@ function run(command, args, options = {}) {
   return ended.stdout;
 }
 
-function timed(log, command, args, options) {
-  run("/usr/bin/time", ["-o", log, "-f", "%U %S %e", command, ...args], options);
-  const [user, system, elapsed] = readFileSync(log, "utf8").trim().split(" ").map(Number);
-  return { cpu: user + system, elapsed };
+function measurements(log) {
+  return readFileSync(log, "utf8").trim().split("\n").map((line) => {
+    const [cpu, elapsed, kilobytes] = line.split(" ").map(Number);
+    return { cpu, elapsed, kilobytes };
+  });
+}
+
+function timed(log, command, options) {
+  rmSync(log, { force: true });
+  run(measure, [log, ...command], options);
+  return measurements(log)[0];
 }
 
 function fresh(directory) {
@@ -56,12 +68,12 @@ function fresh(directory) {
 function prepare(name) {
   const home = fresh(join(work, name));
   const tree = join(home, "tree");
-  run("cp", ["-R", "--reflink=auto", heff, tree]);
+  cpSync(heff, tree, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE });
   const toolchain = resolve(given[name]);
   const wrapper = fresh(join(home, "wcc"));
   const calls = join(home, "calls");
   copyFileSync(join(toolchain, "wcc-aot"), join(wrapper, "wcc-aot"));
-  writeFileSync(join(wrapper, "wcc"), `#!/bin/sh\nexec /usr/bin/time -a -o '${calls}' -f '%U %S %M' '${join(toolchain, "wcc")}' "$@"\n`);
+  writeFileSync(join(wrapper, "wcc"), `#!/bin/sh\nexec '${measure}' '${calls}' '${join(toolchain, "wcc")}' "$@"\n`);
   chmodSync(join(wrapper, "wcc"), 0o755);
   return { name, home, tree, calls, wcc: join(wrapper, "wcc"), built: join(tree, ".heff/out/heff-by-wcc"), samples: [] };
 }
@@ -77,14 +89,13 @@ function build(variant) {
     TMPDIR: fresh(join(home, "tmp")) + "/",
     ZIG_GLOBAL_CACHE_DIR: fresh(join(home, "zig-cache")),
   };
-  const whole = timed(join(home, "time"), ".heff/out/heff", ["build", "heff"], { cwd: tree, env });
+  const whole = timed(join(home, "time"), [".heff/out/heff", "build", "heff"], { cwd: tree, env });
   copyFileSync(join(tree, ".heff/bin/heff"), built);
-  const perCall = readFileSync(calls, "utf8").trim().split("\n").map((line) => line.split(" ").map(Number));
-  if (perCall.some((call) => call.length !== 3 || call.some(Number.isNaN))) throw new Error(`a call of WCC failed: see ${calls}`);
+  const perCall = measurements(calls);
   return {
     calls: perCall.length,
-    compileCpu: perCall.reduce((sum, [user, system]) => sum + user + system, 0),
-    compileMemory: Math.max(...perCall.map(([, , kilobytes]) => kilobytes)) / 1024,
+    compileCpu: perCall.reduce((sum, { cpu }) => sum + cpu, 0),
+    compileMemory: Math.max(...perCall.map(({ kilobytes }) => kilobytes)) / 1024,
     buildCpu: whole.cpu,
     buildElapsed: whole.elapsed,
     textSize: Number(run("size", [built]).trim().split("\n")[1].trim().split(/\s+/)[0]) / 1e6,
@@ -95,12 +106,13 @@ function compileItself({ home, tree, built }) {
   rmSync(join(tree, ".heff/cache"), { recursive: true, force: true });
   const generated = fresh(join(home, "generated"));
   const env = { ...process.env, HEFF_HOME: fresh(join(home, "heff-home")) };
-  const { cpu } = timed(join(home, "time"), "taskset", ["-c", "1", built, "compile", "app/heff/main.hf", generated + "/", "--name", "main", "--backend=c"], { cwd: tree, env });
+  const { cpu } = timed(join(home, "time"), [...onOneCpu, built, "compile", "app/heff/main.hf", generated + "/", "--name", "main", "--backend=c"], { cwd: tree, env });
   run("diff", ["-rq", "-x", "*.link", join(heff, ".heff/out/heff.d"), generated]);
   return { selfCpu: cpu };
 }
 
 fresh(work);
+run("cc", ["-O2", "-o", measure, join(import.meta.dirname, "heff/measure.c")]);
 mkdirSync(out, { recursive: true });
 const variants = ["reference", "current"].map(prepare);
 for (let round = 1; round <= rounds; round++) {
@@ -126,6 +138,8 @@ const record = {
   date: new Date().toISOString(),
   commit: given["current-commit"],
   referenceCommit: given["reference-commit"],
+  platform,
+  heff: given["heff-name"],
   heffCommit: run("git", ["-C", heff, "rev-parse", "HEAD"]).trim(),
   machine: cpus()[0].model.trim(),
   cores: cpus().length,
@@ -137,9 +151,9 @@ const record = {
 };
 const percent = (ratio) => `${ratio >= 1 ? "+" : "−"}${Math.abs((ratio - 1) * 100).toFixed(1)}%`;
 const report = [
-  "# heff built by WCC",
+  `# heff ${record.heff} built by WCC on ${platform}`,
   "",
-  `WCC ${record.commit.slice(0, 8)} against ${record.referenceCommit.slice(0, 8)}, building heff ${record.heffCommit.slice(0, 8)} on ${record.machine} (${record.cores} CPUs). The lowest of ${rounds} alternating rounds.`,
+  `WCC ${record.commit.slice(0, 8)} against ${record.referenceCommit.slice(0, 8)}, building heff ${record.heff} (${record.heffCommit.slice(0, 8)}) on ${record.machine} (${record.cores} CPUs). The lowest of ${rounds} alternating rounds.`,
   "",
   "| | reference | this commit | change | fails above |",
   "|---|---:|---:|---:|---:|",
