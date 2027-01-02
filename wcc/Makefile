@@ -21,6 +21,7 @@ test: wcc
 	cd $(CURDIR) && ./test/libc-parse.sh
 	cd $(CURDIR) && ./test/e2e.sh || [ $$? -eq 77 ]
 	cd $(CURDIR) && ./test/init-large.sh || [ $$? -eq 77 ]
+	cd $(CURDIR) && ./test/gpu-wasm-wgsl-e2e.sh || [ $$? -eq 77 ]
 	cd $(CURDIR) && ./test/test.sh || [ $$? -eq 77 ]
 	cd $(CURDIR) && ./test/dump-test.sh || [ $$? -eq 77 ]
 	cd $(CURDIR) && ./test/target-layout.sh

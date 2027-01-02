@@ -1024,6 +1024,15 @@ static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noretur
   return (uint32_t)nextern_funcs++;
 }
 
+static bool is_njvm_gpu_extern_global(const char *name) {
+  return name &&
+         (!strncmp(name, "__njvm_gpu_desc_", 16) || !strncmp(name, "__njvm_gpu_blob_", 16));
+}
+
+static bool is_njvm_gpu_extern_func(const char *name) {
+  return name && !strncmp(name, "njvm_gpu_", 9);
+}
+
 static uint32_t intern_extern_global(Obj *var) {
   for (int i = 0; i < nextern_globals; i++)
     if (!strcmp(extern_globals[i].name, var->name)) {
@@ -1330,7 +1339,8 @@ static E *gen_addr(Node *node) {
       return frame_addr(node->var->offset);
     if (node->var->is_function) {
       Obj *fn = definition_of(node->var);
-      if (native_link || target.kind == TGT_GPU64) {
+      if (native_link || target.kind == TGT_GPU64 ||
+          (emitting_fn && emitting_fn->is_gpu_func)) {
         refuse_variadic_address(fn, node->tok);
         if (fn->is_definition || fn->is_alias)
           return e_func_addr((uint32_t)(fn->offset - nimports));
@@ -1352,7 +1362,7 @@ static E *gen_addr(Node *node) {
     if (def->is_gpu_shared && def->gpu_shared_idx >= 0)
       return e_gpu_shared_addr((uint32_t)def->gpu_shared_idx);
     if (!def->is_definition) {
-      if (!target.link_embedded_libc)
+      if (!target.link_embedded_libc || is_njvm_gpu_extern_global(def->name))
         return e_extern_global_addr(intern_extern_global(def));
       note_missing(node->tok, def->name);
       return e_ptr(0);
@@ -3142,14 +3152,16 @@ static E *gen_call_holding_arguments(Node *node) {
   // A direct call names a function of this translation unit; anything else is
   // an indirect call through a function pointer, whose value is a table index.
   bool direct = callee->kind == ND_VAR && callee->var->is_function;
-  if (direct && !target.link_embedded_libc) {
+  if (direct) {
     Obj *def = definition_of(callee->var);
-    if (!def->is_definition && !def->import_module && !def->is_alias)
+    if (!def->is_definition && !def->import_module && !def->is_alias &&
+        (!target.link_embedded_libc || is_njvm_gpu_extern_func(def->name)))
       return gen_call_c(node, def);
     if (native_link && def->is_definition && fn_needs_c_abi_sig(def->ty))
       return gen_call_c_indirect(node);
   }
-  if (!direct && (native_link || target.kind == TGT_GPU64))
+  if (!direct && (native_link || target.kind == TGT_GPU64 ||
+                  (emitting_fn && emitting_fn->is_gpu_func)))
     return gen_call_c_indirect(node);
   uint32_t idx = 0;
   uint32_t type_idx = 0;
@@ -3186,7 +3198,7 @@ static E *gen_call_holding_arguments(Node *node) {
 
   int i = 0;
   if (rb)
-    args[i++] = (native_link || target.ptr_size == 8) ? frame_addr(rb->offset) : as_type(e_i32(rb->offset), PTR_TY);
+    args[i++] = frame_addr(rb->offset);
   for (Node *arg = node->args; arg; arg = arg->next) {
     // A struct argument is passed as the address of the argument object; the
     // callee copies it into its own frame, so by-value semantics hold without a
@@ -3246,7 +3258,7 @@ static E *gen_call_holding_arguments(Node *node) {
       OP(nj_op_call(out, idx, args, narg));
     else
       OP(nj_op_callindirect(out, type_idx, 0, callee_e, args, narg));
-    result = (native_link || target.ptr_size == 8) ? frame_addr(rb->offset) : as_type(e_i32(rb->offset), PTR_TY);
+    result = frame_addr(rb->offset);
   } else if ((fnty ? fnty->return_ty : node->ty)->kind == TY_VOID) {
     if (direct)
       OP(nj_op_call(out, idx, args, narg));
@@ -4503,6 +4515,13 @@ static void resolve_relocations(Obj *prog) {
         continue;
       }
       if (!sym) {
+        if (is_njvm_gpu_extern_global(*rel->label)) {
+          uint64_t patch_off = (uint64_t)var->offset + (uint64_t)rel->offset;
+          uint64_t zero = 0;
+          memcpy(var->init_data + rel->offset, &zero, (size_t)target.ptr_size);
+          push_data_reloc(patch_off, DREL_EXTERN_SYMBOL, 0, *rel->label, rel->addend);
+          continue;
+        }
         note_missing(var->tok, *rel->label);
         continue;
       }
@@ -4841,6 +4860,16 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   ncall_c_sigs = 0;
   nextern_funcs = 0;
   nextern_globals = 0;
+  // Drop unreferenced static inline function definitions on non-native targets
+  // as well so unused header helpers (e.g. <njvm_gpu.h>) do not pull in
+  // spurious extern symbols or CallC imports.
+  if (!native_link) {
+    for (Obj *fn = prog; fn; fn = fn->next) {
+      if (fn->is_function && fn->is_definition && fn->is_static && fn->is_inline &&
+          !fn->is_live && !fn->export_name && !fn->is_gpu_kernel && !fn->is_used)
+        fn->is_definition = false;
+    }
+  }
   // One object per name, the symbols the linker would provide, then the table
   // that resolves a name to one of them.
   prog = collapse_definitions(prog);

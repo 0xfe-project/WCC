@@ -5192,12 +5192,18 @@ static bool is_live_root(Obj *var) {
   return var->is_root || (!var->is_function && (!native_link || !var->is_static));
 }
 
+static void mark_gpu_reachable(HashMap *by_name, char *name);
+
 static void drop_dead_globals(void) {
   HashMap by_name = {};
   for (Obj *var = globals; var; var = var->next) {
     var->same_name = hashmap_get(&by_name, var->name);
     hashmap_put(&by_name, var->name, var);
   }
+  for (Obj *var = globals; var; var = var->next)
+    if (var->is_function && var->is_definition && var->is_gpu_func)
+      for (int i = 0; i < var->refs.len; i++)
+        mark_gpu_reachable(&by_name, var->refs.data[i]);
   for (Obj *var = globals; var; var = var->next)
     if (is_live_root(var))
       mark_live(&by_name, var->name);
@@ -5376,6 +5382,7 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr, bool *has_body) 
   }
   leave_scope();
   resolve_goto_labels();
+  fn->locals = locals;
   mark_escapes(fn);
   current_fn = NULL;
   return tok;
@@ -5409,6 +5416,7 @@ static void note_escapes(Node *node);
 // nothing else, since code that never does pointer arithmetic on a local's
 // address is the code that matters.
 static bool addr_in_arithmetic;
+static bool fn_uses_gpu_ops;
 
 // The other way a variable's address leaves: not "&x" but an assignment whose
 // left side is not a name. "(a, b) = 5" stores through b, and code generation
@@ -5499,6 +5507,9 @@ static void reserve_atomic_storage(Node *node) {
 static void note_escapes(Node *node) {
   if (!node)
     return;
+  if (node->kind == ND_GPU_BUILTIN || node->kind == ND_GPU_BARRIER ||
+      (node->kind == ND_VAR && node->var && node->var->is_gpu_shared))
+    fn_uses_gpu_ops = true;
 
   reserve_atomic_storage(node);
 
@@ -5527,14 +5538,21 @@ static void note_escapes(Node *node) {
   note_escapes_list(node->args);
 }
 
-void mark_escapes(Obj *fn) {
+static void mark_escapes_inner(Obj *fn, bool is_gpu) {
   if (!fn->body)
     return;
 
+  for (Obj *var = fn->locals; var; var = var->next)
+    var->in_frame = false;
   addr_in_arithmetic = false;
+  fn_uses_gpu_ops = false;
+  locals = fn->locals;
   note_escapes(fn->body);
   fn->locals = locals;
-  bool gc_scans_shadow_stack = target.kind != TGT_GPU64 && !native_link;
+  if (fn->is_gpu_kernel || fn_uses_gpu_ops)
+    fn->is_gpu_func = true;
+  bool gc_scans_shadow_stack =
+      target.kind != TGT_GPU64 && !native_link && !is_gpu && !fn->is_gpu_func;
 
   for (Obj *var = fn->locals; var; var = var->next) {
     Type *ty = var->ty;
@@ -5553,6 +5571,24 @@ void mark_escapes(Obj *fn) {
     // from the frame pointer instead, so nothing here ever reads or writes it.
     if (var == fn->va_area || var == fn->va_buf)
       var->in_frame = true;
+  }
+}
+
+void mark_escapes(Obj *fn) {
+  mark_escapes_inner(fn, fn->is_gpu_func);
+}
+
+static void mark_gpu_reachable(HashMap *by_name, char *name) {
+  Obj *first = hashmap_get(by_name, name);
+  if (!first)
+    return;
+  for (Obj *var = first; var; var = var->same_name) {
+    if (!var->is_function || !var->is_definition || var->is_gpu_func)
+      continue;
+    var->is_gpu_func = true;
+    mark_escapes_inner(var, true);
+    for (int i = 0; i < var->refs.len; i++)
+      mark_gpu_reachable(by_name, var->refs.data[i]);
   }
 }
 
