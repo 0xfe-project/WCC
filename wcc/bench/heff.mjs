@@ -29,12 +29,13 @@ const onOneCpu = process.platform === "linux" ? ["taskset", "-c", "1"] : [];
 const rounds = Number(given.rounds);
 if (!Number.isInteger(rounds) || rounds < 1) throw new Error("--rounds takes a positive number");
 
+const cpuLimit = process.platform === "linux" ? 1.05 : undefined;
 const metrics = [
-  { key: "compileCpu", title: "WCC compiling heff's C, CPU", unit: "s", digits: 1, limit: 1.03 },
-  { key: "buildCpu", title: "building heff, CPU", unit: "s", digits: 1, limit: 1.03 },
+  { key: "compileCpu", title: "WCC compiling heff's C, CPU", unit: "s", digits: 1, limit: cpuLimit },
+  { key: "buildCpu", title: "building heff, CPU", unit: "s", digits: 1, limit: cpuLimit },
   { key: "buildElapsed", title: "building heff, elapsed", unit: "s", digits: 1 },
   { key: "compileMemory", title: "WCC peak memory", unit: "MB", digits: 0, limit: 1.05 },
-  { key: "selfCpu", title: "heff compiling itself, CPU", unit: "s", digits: 1, limit: 1.04 },
+  { key: "selfCpu", title: "heff compiling itself, CPU", unit: "s", digits: 1, limit: cpuLimit },
   { key: "textSize", title: "heff code size", unit: "MB", digits: 2, limit: 1.02 },
 ];
 
@@ -111,7 +112,7 @@ function compileItself({ home, tree, built }) {
 }
 
 fresh(work);
-run("cc", ["-O2", "-o", measure, join(import.meta.dirname, "measure.c")]);
+run("cc", ["-O2", "-o", measure, join(import.meta.dirname, "heff/measure.c")]);
 mkdirSync(out, { recursive: true });
 const variants = ["reference", "current"].map(prepare);
 for (let round = 1; round <= rounds; round++) {

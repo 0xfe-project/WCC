@@ -12,7 +12,7 @@ on:
       - 'wcc/*.h'
       - 'wcc/include/**'
       - 'wcc/bench/heff.mjs'
-      - 'wcc/bench/measure.c'
+      - 'wcc/bench/heff/**'
       - 'wcc-aot/**'
       - 'aot_rt/**'
       - 'Cargo.lock'

@@ -37,7 +37,8 @@ int main(int argc, char **argv) {
   }
   int status;
   struct rusage used;
-  if (child < 0 || wait4(child, &status, 0, &used) < 0) {
+  if (child < 0 || waitpid(child, &status, 0) < 0 ||
+      getrusage(RUSAGE_CHILDREN, &used) < 0) {
     perror("measure");
     return 2;
   }
