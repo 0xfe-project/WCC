@@ -11,7 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "codegen-core",
 ]
@@ -118,7 +118,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "codegen-core",
  "njvm-gpu-lower",
@@ -572,7 +572,7 @@ dependencies = [
 [[package]]
 name = "njvm-gpu-lower"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "njvm-ir",
 ]
@@ -580,12 +580,12 @@ dependencies = [
 [[package]]
 name = "njvm-gpu-rt"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 
 [[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "njvm-ir",
 ]
@@ -593,7 +593,7 @@ dependencies = [
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "njvm-tracked-alloc",
 ]
@@ -601,7 +601,7 @@ dependencies = [
 [[package]]
 name = "njvm-metal"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 dependencies = [
  "njvm-gpu-lower",
  "njvm-ir",
@@ -610,7 +610,7 @@ dependencies = [
 [[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?branch=feat%2Fnjvm-wasm-wgsl-embed#1cb91fb3d17f79b8efec79d037472d1aa915fea3"
+source = "git+https://github.com/0xfe-project/NJVM.git?branch=master#297dd19ebad09f249cc7492bda2b3f4fbc7a1638"
 
 [[package]]
 name = "num-traits"
