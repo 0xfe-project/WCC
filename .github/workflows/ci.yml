@@ -167,6 +167,7 @@ jobs:
           bash wcc/test/target-layout.sh
           bash wcc/test/e2e.sh
           bash wcc/test/init-large.sh
+          NJVM_REQUIRE_GPU_RT=1 bash wcc/test/gpu-wasm-wgsl-e2e.sh
       - name: Compare the preprocessor with chibicc
         run: bash wcc/test/test.sh
       - name: Run native programs against the host compiler
@@ -224,6 +225,7 @@ jobs:
           bash wcc/test/target-layout.sh
           bash wcc/test/e2e.sh
           bash wcc/test/init-large.sh
+          bash wcc/test/gpu-wasm-wgsl-e2e.sh
       - name: Compare the preprocessor with chibicc
         run: bash wcc/test/test.sh
       - name: Run native programs against the host compiler

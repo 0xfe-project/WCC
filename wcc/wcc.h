@@ -225,6 +225,7 @@ struct Obj {
   bool is_gpu_shared;
   int gpu_shared_idx;
   bool is_gpu_kernel;
+  bool is_gpu_func;
   uint32_t gpu_wg_size[3];
   char *init_data;
   Relocation *rel;

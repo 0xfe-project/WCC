@@ -1550,4 +1550,21 @@ mod tests {
         drop(object);
         assert!(!path.exists());
     }
+
+    #[test]
+    fn wasm_and_wgsl_validators_smoke() {
+        let empty_wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        wasmparser::Validator::new()
+            .validate_all(&empty_wasm)
+            .expect("empty wasm module must validate");
+        let wgsl = "@compute @workgroup_size(1) fn main() {}";
+        let module = naga::front::wgsl::parse_str(wgsl).expect("minimal wgsl must parse");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("minimal wgsl must validate");
+    }
 }

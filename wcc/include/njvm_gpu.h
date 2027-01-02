@@ -31,6 +31,7 @@ typedef unsigned long __njvm_gpu_u64_t;
 #define NJVM_GPU_DESC_MAGIC   0x4E4A4750u /* "NJGP" */
 #define NJVM_GPU_FORMAT_SPIRV 1u          /* Vulkan 1.2+ SPIR-V 1.5 */
 #define NJVM_GPU_FORMAT_MSL   2u          /* Apple Metal Shading Language 3.x */
+#define NJVM_GPU_FORMAT_WGSL  3u          /* WebGPU Shading Language, UTF-8, NUL-terminated (njvm::wasm embed) */
 
 /* Runtime status codes */
 #define NJVM_GPU_OK                  0
@@ -42,11 +43,11 @@ typedef unsigned long __njvm_gpu_u64_t;
 #define NJVM_GPU_ERR_DISPATCH       -6
 #define NJVM_GPU_ERR_UNSUPPORTED    -7
 
-/* Embedded in .rodata.__njvm_gpu_<sym> as __njvm_gpu_desc_<sym> (40 bytes). */
+/* Embedded in .rodata.__njvm_gpu_<sym> or Wasm linear memory as __njvm_gpu_desc_<sym> (40 bytes). */
 typedef struct njvm_gpu_desc {
   __njvm_gpu_u32_t magic;       /* NJVM_GPU_DESC_MAGIC */
-  __njvm_gpu_u32_t format;      /* NJVM_GPU_FORMAT_SPIRV or NJVM_GPU_FORMAT_MSL */
-  __njvm_gpu_u64_t blob_len;    /* Shader byte length (excluding NUL for MSL) */
+  __njvm_gpu_u32_t format;      /* NJVM_GPU_FORMAT_SPIRV, NJVM_GPU_FORMAT_MSL, or NJVM_GPU_FORMAT_WGSL */
+  __njvm_gpu_u64_t blob_len;    /* Shader byte length (excluding NUL for MSL; including NUL for WGSL) */
   __njvm_gpu_i64_t blob_offset; /* Byte offset from &desc to shader blob (40 when inline) */
   __njvm_gpu_u32_t wg_x;        /* Workgroup X dimension */
   __njvm_gpu_u32_t wg_y;        /* Workgroup Y dimension */
@@ -54,13 +55,42 @@ typedef struct njvm_gpu_desc {
   __njvm_gpu_u32_t param_size;  /* Byte size of NjvmParams / PushConstant block */
 } njvm_gpu_desc_t;
 
-/* Host-visible GPU buffer with 64-bit device virtual address. */
+/* Host-visible GPU buffer with 64-bit device virtual address (32 bytes, 8-byte aligned).
+ * Identical field offsets across LP64/LLP64 and Wasm32 ILP32:
+ *   offset  0: host_ptr    (4B + 4B pad on ILP32; 8B on 64-bit)
+ *   offset  8: device_addr (8B)
+ *   offset 16: size        (8B)
+ *   offset 24: handle      (4B + 4B tail pad on ILP32; 8B on 64-bit) */
 typedef struct njvm_gpu_buf {
-  void            *host_ptr;    /* Host-mapped pointer */
-  __njvm_gpu_u64_t device_addr; /* 64-bit GPU virtual address (VkDeviceAddress / MTLBuffer.gpuAddress) */
+  void            *host_ptr;    /* Host-mapped pointer (0 for Wasm32 shared WebGPU heap) */
+  __njvm_gpu_u64_t device_addr; /* 64-bit GPU virtual address (VkDeviceAddress / MTLBuffer.gpuAddress / WebGPU heap offset) */
   __njvm_gpu_u64_t size;        /* Buffer size in bytes */
   void            *handle;      /* Opaque backend handle */
 } njvm_gpu_buf_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#if defined(__GNUC__) || defined(__clang__)
+#define __njvm_gpu_offsetof(type, member) __builtin_offsetof(type, member)
+#else
+#define __njvm_gpu_offsetof(type, member) ((unsigned long)&(((type *)0)->member))
+#endif
+_Static_assert(sizeof(njvm_gpu_desc_t) == 40u, "njvm_gpu_desc_t must be 40 bytes");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, magic) == 0u, "njvm_gpu_desc_t.magic offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, format) == 4u, "njvm_gpu_desc_t.format offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, blob_len) == 8u, "njvm_gpu_desc_t.blob_len offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, blob_offset) == 16u, "njvm_gpu_desc_t.blob_offset offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, wg_x) == 24u, "njvm_gpu_desc_t.wg_x offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, wg_y) == 28u, "njvm_gpu_desc_t.wg_y offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, wg_z) == 32u, "njvm_gpu_desc_t.wg_z offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_desc_t, param_size) == 36u, "njvm_gpu_desc_t.param_size offset");
+
+_Static_assert(sizeof(njvm_gpu_buf_t) == 32u, "njvm_gpu_buf_t must be 32 bytes");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_buf_t, host_ptr) == 0u, "njvm_gpu_buf_t.host_ptr offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_buf_t, device_addr) == 8u, "njvm_gpu_buf_t.device_addr offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_buf_t, size) == 16u, "njvm_gpu_buf_t.size offset");
+_Static_assert(__njvm_gpu_offsetof(njvm_gpu_buf_t, handle) == 24u, "njvm_gpu_buf_t.handle offset");
+#undef __njvm_gpu_offsetof
+#endif
 
 #ifndef __njvm_gpu__
 
