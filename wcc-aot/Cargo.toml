@@ -6,11 +6,11 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [dependencies]
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-wasm-wgsl-embed" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-wasm-wgsl-embed" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-wasm-wgsl-embed" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-wasm-wgsl-embed" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "feat/njvm-wasm-wgsl-embed" }
 
 
 [target.'cfg(unix)'.dependencies]
@@ -27,3 +27,7 @@ mold-coff-x86_64 = "3.1.0"
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 mold-macho = "3.1.0"
 mold-macho-arm64 = "3.1.0"
+
+[dev-dependencies]
+wasmparser = "0.246.2"
+naga = { version = "26", features = ["wgsl-in", "spv-out"] }
