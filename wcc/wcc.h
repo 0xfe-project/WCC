@@ -234,6 +234,8 @@ struct Obj {
 
   bool is_inline;
   bool is_noinline;
+  bool is_always_inline;
+  bool is_cold;
   bool is_noreturn;
   bool is_externally_defined;
   bool has_internal_linkage;
@@ -414,6 +416,7 @@ struct Node {
   // passes its address as one more argument. NULL when the call passes nothing
   // through "...". See parse.c:funcall and codegen.c:gen_call.
   Obj *va_buf;
+  Obj *ldouble_args;
 
   char *label;
   char *unique_label;
@@ -439,6 +442,7 @@ struct Node {
 
   Obj *atomic_addr;
   Node *atomic_expr;
+  Obj *atomic_storage;
 
   Obj *var;
 
@@ -484,14 +488,24 @@ typedef enum {
   TY_INT128,
 } TypeKind;
 
+typedef enum {
+  ATOMIC_UNSUPPORTED,
+  ATOMIC_WORD,
+  ATOMIC_PAIR,
+  ATOMIC_LIBRARY,
+} AtomicAccess;
+
 struct Type {
   TypeKind kind;
   int size;           // sizeof() value
   int align;
   bool is_unsigned;
+  bool is_plain_char;
   bool is_atomic;
   bool is_volatile;
   bool is_const;
+  int member_align;
+  int struct_align;
   Type *origin;       // for type compatibility check
   Type *incomplete_copies;
   Type *next_copy;
@@ -549,6 +563,7 @@ extern Type *ty_void;
 extern Type *ty_bool;
 
 extern Type *ty_char;
+extern Type *ty_schar;
 extern Type *ty_short;
 extern Type *ty_int;
 extern Type *ty_long;
@@ -569,12 +584,24 @@ extern Type *ty_ldouble;
 
 void init_types(void);
 
+typedef enum { VA_GENERAL, VA_FLOATING, VA_IN_MEMORY, VA_BY_REFERENCE, VA_GATHERED } VaClass;
+
 bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
+bool is_wide_long_double(Type *ty);
+bool returns_on_x87_stack(Type *ty);
+bool is_integer_pair(Type *ty);
+bool holds_long_double(Type *ty);
+VaClass va_class(Type *ty);
+int va_register_layout(Type *ty);
+void write_long_double(char *buf, double value);
 bool is_compatible(Type *t1, Type *t2);
 void require_assignable(Type *to, Node *from);
 Type *copy_type(Type *ty);
+Type *atomic_type(Type *ty);
+Type *without_atomic(Type *ty);
+AtomicAccess atomic_access(Type *object);
 void complete_copies(Type *ty);
 Type *qualify(Type *ty, bool is_const, bool is_volatile);
 Type *pointer_to(Type *base);
@@ -650,6 +677,8 @@ typedef enum {
   TGT_GPU64,
 } TargetKind;
 
+typedef enum { LDOUBLE_BINARY64, LDOUBLE_X87, LDOUBLE_BINARY128 } LongDoubleFormat;
+
 typedef struct {
   TargetKind kind;
   const char *ir_target_name;
@@ -659,6 +688,8 @@ typedef struct {
   int long_align;
   int ldouble_size;
   int ldouble_align;
+  LongDoubleFormat ldouble_format;
+  bool is_char_unsigned;
   bool link_embedded_libc;
   const char *sys_include_subdir;
   const char *user_label_prefix;

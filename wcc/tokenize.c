@@ -374,7 +374,10 @@ static Token *read_plain_char_literal(char *quote) {
   }
 
   Token *tok = new_token(TK_NUM, quote, end + 1);
-  tok->val = count == 1 ? (signed char)packed : (int32_t)packed;
+  if (count > 1)
+    tok->val = (int32_t)packed;
+  else
+    tok->val = target.is_char_unsigned ? (int)packed : (signed char)packed;
   tok->ty = ty_int;
   return tok;
 }

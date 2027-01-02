@@ -38,6 +38,7 @@ bool opt_c;
 bool opt_no_warnings;
 static bool opt_function_sections;
 static char *opt_level;
+static bool opt_for_size;
 bool opt_data_sections;
 int pragma_pack_align = 0;
 
@@ -216,6 +217,11 @@ static bool is_config_macro(char *macro) {
 static void start_unit_filtered(bool config_only) {
   dep_begin_unit();
   init_macros();
+  if (!config_only && opt_level && strcmp(opt_level, "-O0")) {
+    define_macro("__OPTIMIZE__", "1");
+    if (opt_for_size)
+      define_macro("__OPTIMIZE_SIZE__", "1");
+  }
   for (int i = 0; i < cmdline_macros.len; i++) {
     char *macro = cmdline_macros.data[i];
     if (config_only && !is_config_macro(macro))
@@ -441,6 +447,7 @@ static void parse_args(int argc, char **argv) {
 
     if (!strncmp(argv[i], "-O", 2)) {
       opt_level = backend_level(argv[i]);
+      opt_for_size = argv[i][2] == 's' || argv[i][2] == 'z';
       continue;
     }
 

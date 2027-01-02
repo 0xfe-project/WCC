@@ -180,6 +180,7 @@ typedef enum {
   ABI_F32,
   ABI_F64,
   ABI_PTR,
+  ABI_V128,
   ABI_STRUCT,
 } AbiKind;
 
@@ -211,6 +212,7 @@ typedef struct {
   const char *name;
   uint32_t sig;
   bool is_noreturn;
+  bool is_cold;
 } ExternFuncEnt;
 
 typedef struct {
@@ -742,6 +744,7 @@ static void emit_abi_type(NirBuf *b, AbiTypeVal t) {
   case ABI_F32: nir_push(b, 9); return;
   case ABI_F64: nir_push(b, 10); return;
   case ABI_PTR: nir_push(b, 11); return;
+  case ABI_V128: nir_push(b, 12); return;
   case ABI_STRUCT:
     nir_push(b, 13);
     nir_push(b, t.struct_id);
@@ -771,7 +774,18 @@ static void collect_abi_fields(Type *ty, uint32_t base_offset, AbiFieldEnt **fie
       collect_abi_fields(ty->base, base_offset + (uint32_t)(i * ty->base->size), fields, n, cap);
     return;
   }
-  push_abi_field(fields, n, cap, base_offset, c_type_to_abi(ty));
+  AbiTypeVal leaf = is_wide_long_double(ty) ? (AbiTypeVal){ABI_V128, 0} : c_type_to_abi(ty);
+  push_abi_field(fields, n, cap, base_offset, leaf);
+}
+
+static void collect_x87_fields(Type *ty, AbiFieldEnt **fields, int *n, int *cap) {
+  if (is_integer_pair(ty)) {
+    push_abi_field(fields, n, cap, 0, (AbiTypeVal){ABI_U64, 0});
+    push_abi_field(fields, n, cap, 8, (AbiTypeVal){ABI_U64, 0});
+    return;
+  }
+  AbiTypeVal misaligned_so_passed_in_memory = {ABI_U16, 0};
+  push_abi_field(fields, n, cap, 1, misaligned_so_passed_in_memory);
 }
 
 static void collect_bitfield_bytes(Member *m, AbiFieldEnt **fields, int *n, int *cap) {
@@ -791,24 +805,46 @@ static void sort_by_offset(AbiFieldEnt *fields, int n) {
   }
 }
 
+static bool is_homogeneous_float(Type *ty, AbiFieldEnt *fields, int n) {
+  if (!n || (fields[0].ty.kind != ABI_F32 && fields[0].ty.kind != ABI_F64))
+    return false;
+  int element = fields[0].ty.kind == ABI_F32 ? 4 : 8;
+  int count = 0;
+  for (int i = 0; i < n; i++) {
+    if (!abi_type_eq(fields[i].ty, fields[0].ty))
+      return false;
+    count += i == 0 || fields[i].offset != fields[i - 1].offset;
+  }
+  return count <= 4 && count * element == ty->size;
+}
+
+static int abi_alignment(Type *ty, AbiFieldEnt *fields, int n) {
+  bool is_arm = target.kind == TGT_LINUX_ARM64 || target.kind == TGT_DARWIN_ARM64 ||
+                target.kind == TGT_IOS_ARM64;
+  bool is_indirect = is_arm && ty->size > 16 && !is_homogeneous_float(ty, fields, n);
+  int align = is_indirect ? ty->align
+              : target.kind == TGT_LINUX_ARM64 ? ty->member_align : ty->struct_align;
+  int power = 1;
+  while (power < align)
+    power *= 2;
+  return power;
+}
+
 static uint32_t intern_abi_struct(Type *ty) {
   uint32_t size = ty->size > 0 ? (uint32_t)ty->size : 0;
-  uint32_t align = ty->align > 0 ? (uint32_t)ty->align : 1;
-  if ((align & (align - 1)) != 0) {
-    uint32_t p = 1;
-    while (p < align)
-      p <<= 1;
-    align = p;
-  }
   AbiFieldEnt *fields = NULL;
   int nfields = 0, cap = 0;
-  for (Member *m = ty->members; m; m = m->next) {
+  bool has_x87_part = target.ldouble_format == LDOUBLE_X87 && holds_long_double(ty);
+  if (has_x87_part)
+    collect_x87_fields(ty, &fields, &nfields, &cap);
+  for (Member *m = has_x87_part ? NULL : ty->members; m; m = m->next) {
     if (m->is_bitfield)
       collect_bitfield_bytes(m, &fields, &nfields, &cap);
     else if (m->ty->kind != TY_VOID && (uint32_t)m->offset < size)
       collect_abi_fields(m->ty, (uint32_t)m->offset, &fields, &nfields, &cap);
   }
   sort_by_offset(fields, nfields);
+  uint32_t align = (uint32_t)abi_alignment(ty, fields, nfields);
 
   for (int i = 0; i < nabi_structs; i++) {
     AbiStructEnt *s = &abi_structs[i];
@@ -842,6 +878,14 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
   AbiTypeVal v = {ABI_VOID, 0};
   if (!ty)
     return v;
+  if (is_wide_long_double(ty)) {
+    Member value = {.ty = ty};
+    Type wrapper = {.kind = TY_STRUCT, .size = 16, .align = 16, .member_align = 16,
+                    .struct_align = 16, .members = &value};
+    v.kind = ABI_STRUCT;
+    v.struct_id = intern_abi_struct(&wrapper);
+    return v;
+  }
   switch (ty->kind) {
   case TY_VOID:
     v.kind = ABI_VOID;
@@ -894,6 +938,8 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
       i128_abi_struct.kind = TY_STRUCT;
       i128_abi_struct.size = 16;
       i128_abi_struct.align = 16;
+      i128_abi_struct.member_align = 16;
+      i128_abi_struct.struct_align = 16;
       i128_abi_struct.members = &i128_m_lo;
     }
     v.kind = ABI_STRUCT;
@@ -907,6 +953,10 @@ static AbiTypeVal c_type_to_abi(Type *ty) {
     return v;
   }
   return v;
+}
+
+static AbiTypeVal c_result_abi(Type *ty) {
+  return c_type_to_abi(returns_on_x87_stack(ty) ? ty_void : ty);
 }
 
 static uint32_t intern_call_c_sig(const AbiTypeVal *params, int nparams, AbiTypeVal ret,
@@ -956,7 +1006,7 @@ static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noretur
   int idx = 0;
   for (Type *p = fnty ? fnty->params : NULL; p; p = p->next)
     params[idx++] = c_type_to_abi(p);
-  AbiTypeVal ret = c_type_to_abi(fnty ? fnty->return_ty : ty_void);
+  AbiTypeVal ret = c_result_abi(fnty ? fnty->return_ty : ty_void);
   int32_t fixed = takes_varargs(fnty) ? (int32_t)np : -1;
   uint32_t sig = intern_call_c_sig(params, np, ret, fixed);
   free(params);
@@ -970,6 +1020,7 @@ static uint32_t intern_extern_func(const char *name, Type *fnty, bool is_noretur
   extern_funcs[nextern_funcs].name = name;
   extern_funcs[nextern_funcs].sig = sig;
   extern_funcs[nextern_funcs].is_noreturn = is_noreturn;
+  extern_funcs[nextern_funcs].is_cold = false;
   return (uint32_t)nextern_funcs++;
 }
 
@@ -1388,9 +1439,50 @@ static E *gen_addr(Node *node) {
   }
 }
 
+static void call_runtime(const char *name, Type *result, Type *params, E **args, E *dst, int value) {
+  Type *fnty = func_type(result);
+  fnty->params = params;
+  size_t nargs = 0;
+  for (Type *param = params; param; param = param->next)
+    nargs++;
+  OP(nj_op_callc(out, intern_extern_func(name, fnty, false), -1, args, nargs, dst, value));
+}
+
+static E *load_long_double(E *addr) {
+  bool x87 = target.ldouble_format == LDOUBLE_X87;
+  int value = new_temp("F64");
+  call_runtime(x87 ? "__wcc_x87_load" : "__trunctfdf2", ty_double,
+               x87 ? pointer_to(ty_ldouble) : copy_type(ty_ldouble), &addr, NULL, value);
+  return e_local((uint32_t)value, "F64");
+}
+
+static void store_long_double(E *addr, E *value) {
+  Type *source = copy_type(ty_double);
+  if (target.ldouble_format == LDOUBLE_X87) {
+    Type *params = pointer_to(ty_ldouble);
+    params->next = source;
+    call_runtime("__wcc_x87_store", ty_void, params, (E *[]){addr, value}, NULL, -1);
+  } else {
+    call_runtime("__extenddftf2", ty_ldouble, source, &value, addr, -1);
+  }
+}
+
+static E *take_x87_result(Type *ty, Obj *buffer) {
+  if (ty->kind == TY_LDOUBLE) {
+    int value = new_temp("F64");
+    call_runtime("__wcc_x87_pop_double", ty_double, NULL, NULL, NULL, value);
+    return e_local((uint32_t)value, "F64");
+  }
+  E *addr = frame_addr(buffer->offset);
+  call_runtime("__wcc_x87_pop", ty_void, pointer_to(ty), &addr, NULL, -1);
+  return frame_addr(buffer->offset);
+}
+
 static E *gen_load(Node *node, Type *ty, E *addr) {
   if (!is_scalar(ty))
     unsupported(node->tok, "reading a struct, union or array by value");
+  if (is_wide_long_double(ty))
+    return load_long_double(as_type(addr, PTR_TY));
   const char *mt = mem_ty(ty);
   const char *want = ir_ty(ty);
   E *v;
@@ -2310,26 +2402,6 @@ static const char *atomic_word_ty(int width) {
   return width == 8 ? "I64" : "I32";
 }
 
-// The IR's narrow atomics read and compare zero-extended words, so an object of
-// any C type crosses an atomic as its bits, zero-extended, and is given its
-// signedness back afterwards.
-static E *atomic_word(E *v, Type *ty) {
-  const char *word = atomic_word_ty(ty->size);
-  if (is_flonum(ty))
-    return e_bitcast(v->ty, word, v);
-  v = as_type(v, word);
-  if (ty->size > 2)
-    return v;
-  const char *narrow = ty->size == 1 ? "U8" : "U16";
-  return e_convert(narrow, word, e_convert(word, narrow, v));
-}
-
-static E *atomic_value(E *word, Type *ty) {
-  if (is_flonum(ty))
-    return e_bitcast(word->ty, ir_ty(ty), word);
-  return to_narrow(word, ty);
-}
-
 static const char *atomic_word_mem(int width) {
   switch (width) {
   case 1: return "U8";
@@ -2345,35 +2417,194 @@ static E *load_atomic_word(E *addr, int width) {
   return as_type(e_load(mem, addr, 0, 0), word);
 }
 
-static int atomic_object_width(Token *tok, Type *ty) {
-  if (is_aggregate(ty) || (ty->size != 1 && ty->size != 2 && ty->size != 4 && ty->size != 8))
+static E *atomic_slot(Node *node, Type *object, int index) {
+  return to_temp(frame_addr(node->atomic_storage->offset + index * object->size));
+}
+
+static E *hold_atomic_operand(Node *node, Type *object, E *val, int index) {
+  Type *value = without_atomic(object);
+  E *slot = atomic_slot(node, object, index);
+  if (value->size < object->size)
+    OP(nj_op_memoryfill(out, slot, e_i32(0), e_i32(object->size)));
+  if (is_aggregate(object))
+    OP(nj_op_memorycopy(out, slot, as_type(val, PTR_TY), e_i32(value->size)));
+  else
+    OP(nj_op_store(out, mem_ty(object), slot, store_value(val, mem_ty(object)), 0, 0));
+  return slot;
+}
+
+static E *held_atomic_value(Node *node, Type *object, E *slot) {
+  return is_aggregate(object) ? slot : gen_load(node, without_atomic(object), slot);
+}
+
+static E *atomic_word(Node *node, E *v, Type *ty) {
+  const char *word = atomic_word_ty(ty->size);
+  if (is_aggregate(ty))
+    return load_atomic_word(hold_atomic_operand(node, ty, v, 0), ty->size);
+  if (is_flonum(ty))
+    return e_bitcast(v->ty, word, v);
+  v = as_type(v, word);
+  if (ty->size > 2)
+    return v;
+  const char *narrow = ty->size == 1 ? "U8" : "U16";
+  return e_convert(narrow, word, e_convert(word, narrow, v));
+}
+
+static E *atomic_value(Node *node, E *word, Type *ty) {
+  if (is_aggregate(ty)) {
+    const char *mem = atomic_word_mem(ty->size);
+    E *slot = atomic_slot(node, ty, 1);
+    OP(nj_op_store(out, mem, slot, store_value(word, mem), 0, 0));
+    return slot;
+  }
+  if (is_flonum(ty))
+    return e_bitcast(word->ty, ir_ty(ty), word);
+  return to_narrow(word, ty);
+}
+
+static AtomicAccess require_atomic_access(Token *tok, Type *object) {
+  AtomicAccess access = atomic_access(object);
+  if (access == ATOMIC_UNSUPPORTED)
     unsupported(tok, "an atomic object that is not a 1-, 2-, 4- or 8-byte scalar");
-  return ty->size;
+  return access;
 }
 
-static E *gen_atomic_load(Token *tok, Type *ty, E *addr) {
-  int width = atomic_object_width(tok, ty);
-  int word = new_temp(atomic_word_ty(width));
-  OP(nj_op_atomic(out, "Load", (uint32_t)width, 0, addr, NULL, NULL, word));
-  return atomic_value(e_local((uint32_t)word, atomic_word_ty(width)), ty);
+#define SEQ_CST 5
+
+static E *call_atomic_library(const char *name, Type *answer, Type *object, E **addresses,
+                              int naddresses, int norders) {
+  Type *fnty = func_type(answer);
+  Type **param = &fnty->params;
+  E *args[6] = {as_type(e_i64(object->size), abi_type_ir_name(c_type_to_abi(ty_ulong)))};
+  int nargs = 1;
+  *param = copy_type(ty_ulong);
+  for (int i = 0; i < naddresses; i++) {
+    param = &(*param)->next;
+    *param = pointer_to(ty_void);
+    args[nargs++] = addresses[i];
+  }
+  for (int i = 0; i < norders; i++) {
+    param = &(*param)->next;
+    *param = copy_type(ty_int);
+    args[nargs++] = e_i32(SEQ_CST);
+  }
+  uint32_t callee = intern_extern_func(name, fnty, false);
+  int result = answer->kind == TY_VOID ? -1 : new_temp(abi_type_ir_name(c_type_to_abi(answer)));
+  OP(nj_op_callc(out, callee, -1, args, (size_t)nargs, NULL, result));
+  return result < 0 ? NULL : to_narrow(e_local((uint32_t)result, local_ty[result]), answer);
 }
 
-static void gen_atomic_store(Token *tok, Type *ty, E *addr, E *val) {
-  int width = atomic_object_width(tok, ty);
-  OP(nj_op_atomic(out, "Store", (uint32_t)width, 0, addr, atomic_word(val, ty), NULL, -1));
+static void copy_from_atomic(AtomicAccess access, Type *object, E *addr, E *slot) {
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Load", 16, 0, addr, slot, NULL, -1));
+  else
+    call_atomic_library("__atomic_load", ty_void, object, (E *[]){addr, slot}, 2, 1);
 }
 
-static E *gen_atomic_rmw(Token *tok, const char *op, Type *ty, E *addr, E *val, bool yields_new) {
-  int width = atomic_object_width(tok, ty);
+static E *exchange_if_equal(AtomicAccess access, Type *object, E *addr, E *expected, E *desired) {
+  int exchanged = new_temp("I32");
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Cmpxchg", 16, 0, addr, expected, desired, exchanged));
+  else
+    set_local((uint32_t)exchanged,
+              as_type(call_atomic_library("__atomic_compare_exchange", ty_bool, object,
+                                          (E *[]){addr, expected, desired}, 3, 2), "I32"));
+  return e_local((uint32_t)exchanged, "I32");
+}
+
+static E *gen_atomic_load(Node *node, Type *ty, E *addr) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access != ATOMIC_WORD) {
+    E *slot = atomic_slot(node, ty, 0);
+    copy_from_atomic(access, ty, to_temp(addr), slot);
+    return held_atomic_value(node, ty, slot);
+  }
+  int word = new_temp(atomic_word_ty(ty->size));
+  OP(nj_op_atomic(out, "Load", (uint32_t)ty->size, 0, addr, NULL, NULL, word));
+  return atomic_value(node, e_local((uint32_t)word, atomic_word_ty(ty->size)), ty);
+}
+
+static void gen_atomic_store(Node *node, Type *ty, E *addr, E *val) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access == ATOMIC_WORD) {
+    OP(nj_op_atomic(out, "Store", (uint32_t)ty->size, 0, addr, atomic_word(node, val, ty), NULL, -1));
+    return;
+  }
+  E *slot = hold_atomic_operand(node, ty, val, 0);
+  if (access == ATOMIC_PAIR)
+    OP(nj_op_atomic(out, "Store", 16, 0, addr, slot, NULL, -1));
+  else
+    call_atomic_library("__atomic_store", ty_void, ty, (E *[]){addr, slot}, 2, 1);
+}
+
+static E *gen_atomic_exchange(Node *node, AtomicAccess access, Type *ty, E *addr, E *val) {
+  E *desired = hold_atomic_operand(node, ty, val, 0);
+  E *old = atomic_slot(node, ty, 1);
+  if (access == ATOMIC_PAIR) {
+    uint32_t retry = fresh_label(), done = fresh_label();
+    copy_from_atomic(access, ty, addr, old);
+    OP(nj_op_label(out, retry));
+    OP(nj_op_jmpif(out, exchange_if_equal(access, ty, addr, old, desired), done));
+    OP(nj_op_jmp(out, retry));
+    OP(nj_op_label(out, done));
+  } else {
+    call_atomic_library("__atomic_exchange", ty_void, ty, (E *[]){addr, desired, old}, 3, 1);
+  }
+  return held_atomic_value(node, ty, old);
+}
+
+static E *gen_atomic_rmw(Node *node, const char *op, Type *ty, E *addr, E *val, bool yields_new) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  if (access != ATOMIC_WORD) {
+    if (strcmp(op, "Xchg"))
+      unsupported(node->tok, "an atomic read-modify-write of an object aligned below its size");
+    return gen_atomic_exchange(node, access, ty, addr, val);
+  }
+  int width = ty->size;
   const char *word = atomic_word_ty(width);
   int operand = new_temp(word);
-  set_local((uint32_t)operand, atomic_word(val, ty));
+  set_local((uint32_t)operand, atomic_word(node, val, ty));
   int old = new_temp(word);
   OP(nj_op_atomic(out, op, (uint32_t)width, 0, addr, e_local((uint32_t)operand, word), NULL, old));
   E *result = e_local((uint32_t)old, word);
   if (yields_new)
     result = e_binary(op, word, result, e_local((uint32_t)operand, word));
-  return atomic_value(result, ty);
+  return atomic_value(node, result, ty);
+}
+
+static E *gen_compare_exchange(Node *node, Type *ty, E *object, E *expected_ptr, E *desired) {
+  AtomicAccess access = require_atomic_access(node->tok, ty);
+  Type *value = without_atomic(ty);
+  E *exchanged, *seen;
+  if (access == ATOMIC_WORD) {
+    const char *word = atomic_word_ty(ty->size);
+    int wanted = new_temp(word);
+    set_local((uint32_t)wanted, atomic_word(node, desired, ty));
+    E *contents = is_aggregate(ty) ? expected_ptr : gen_load(node, value, expected_ptr);
+    int expected = new_temp(word);
+    set_local((uint32_t)expected, atomic_word(node, contents, ty));
+    int old = new_temp(word);
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)ty->size, 0, object,
+                    e_local((uint32_t)expected, word), e_local((uint32_t)wanted, word), old));
+    exchanged = to_temp(cmp_("Eq", word, e_local((uint32_t)old, word),
+                             e_local((uint32_t)expected, word)));
+    seen = e_local((uint32_t)old, word);
+  } else {
+    E *replacement = hold_atomic_operand(node, ty, desired, 0);
+    E *contents = is_aggregate(ty) ? expected_ptr : gen_load(node, value, expected_ptr);
+    seen = hold_atomic_operand(node, ty, contents, 1);
+    exchanged = exchange_if_equal(access, ty, object, seen, replacement);
+  }
+  uint32_t done = fresh_label();
+  OP(nj_op_jmpif(out, exchanged, done));
+  E *observed = access == ATOMIC_WORD ? atomic_value(node, seen, ty)
+                                      : held_atomic_value(node, ty, seen);
+  if (is_aggregate(ty))
+    OP(nj_op_memorycopy(out, expected_ptr, observed, e_i32(value->size)));
+  else
+    OP(nj_op_store(out, mem_ty(value), expected_ptr, store_value(observed, mem_ty(value)), 0, 0));
+  OP(nj_op_label(out, done));
+  return exchanged;
 }
 
 static E *swap_adjacent_groups(int x, const char *ty, uint64_t mask, int width) {
@@ -2468,6 +2699,7 @@ static uint32_t func_index(Obj *fn) {
 // there before: this frontend printed its own --dump-ast data bytes as 5b904f
 // instead of 4f for exactly that reason.
 static Type *vararg_promoted(Type *ty) {
+  ty = without_atomic(ty);
   if (ty->kind == TY_FLOAT)
     return ty_double;
   if (is_integer(ty) && ty->size < 4)
@@ -2485,11 +2717,12 @@ static E *promote_vararg(E *val, Type *ty) {
   return is_integer(ty) && ty->size < 4 ? to_narrow(val, ty) : val;
 }
 
-// One "..." argument, stored into the caller's buffer at `off`. The callee reads
-// it back with va_arg, which walks the same slots in the same order: a slot is
-// rounded to eight bytes, and a wider alignment pads before it.
 static void store_va_arg(Obj *vb, int off, Type *ty, E *val) {
   E *addr = e_addr(frame_addr(vb->offset), off);
+  if (is_wide_long_double(ty)) {
+    store_long_double(addr, val);
+    return;
+  }
   if (is_aggregate(ty)) {
     OP(nj_op_memorycopy(out, addr, val, e_i32(ty->size)));
     return;
@@ -2649,53 +2882,31 @@ static bool declares_vla(Node *block) {
   return false;
 }
 
-static bool holds_long_double(Type *ty) {
-  if (ty->kind == TY_ARRAY)
-    return holds_long_double(ty->base);
-  if (is_aggregate(ty))
-    for (Member *mem = ty->members; mem; mem = mem->next)
-      if (holds_long_double(mem->ty))
-        return true;
-  return ty->kind == TY_LDOUBLE;
+static E *by_value_argument(Node *call, int position, Type *ty, E *val) {
+  if (!is_wide_long_double(ty))
+    return as_type(val, PTR_TY);
+  if (!call->ldouble_args)
+    unsupported(call->tok, "a long double parameter the declaration in scope does not mention");
+  int slot = call->ldouble_args->offset + 16 * position;
+  store_long_double(frame_addr(slot), as_type(val, "F64"));
+  return frame_addr(slot);
 }
 
-static bool exchanges_long_double(Type *ty) {
-  while (ty->kind == TY_PTR)
-    ty = ty->base;
-  return holds_long_double(ty);
-}
-
-static void refuse_long_double_in_c(Token *tok, Type *ty) {
-  if (target.ldouble_size > 8 && exchanges_long_double(ty))
-    error_tok(tok, "a long double passed between wcc and other C code is unsupported on this target: "
-                   "wcc computes with a double where the C ABI has a wider type");
-}
-
-static void refuse_long_double_signature(Token *tok, Type *fnty) {
-  refuse_long_double_in_c(tok, fnty->return_ty);
-  for (Type *param = fnty->params; param; param = param->next)
-    refuse_long_double_in_c(tok, param);
-}
-
-static void refuse_long_double_call(Node *node, Type *fnty) {
-  refuse_long_double_signature(node->tok, fnty);
-  Type *param = fnty->params;
-  for (Node *arg = node->args; arg; arg = arg->next) {
-    if (!param)
-      refuse_long_double_in_c(arg->tok, arg->ty);
-    param = param ? param->next : NULL;
-  }
+static E *result_in_buffer(Type *ty, Obj *buffer) {
+  E *addr = frame_addr(buffer->offset);
+  return is_wide_long_double(ty) ? load_long_double(addr) : addr;
 }
 
 static E *gen_call_c(Node *node, Obj *fn) {
   Type *fnty = fn->ty && fn->ty->kind == TY_FUNC ? fn->ty : node->func_ty;
-  refuse_long_double_call(node, fnty);
   bool is_noreturn = fn->is_noreturn || (node->lhs->kind == ND_VAR && node->lhs->var->is_noreturn);
   uint32_t ef_idx = intern_extern_func(fn->name, fnty, is_noreturn);
+  extern_funcs[ef_idx].is_cold |= fn->is_cold;
   uint32_t base_sig = extern_funcs[ef_idx].sig;
 
-  Obj *rb = is_aggregate(node->ty) ? node->ret_buffer : NULL;
-  if (is_aggregate(node->ty) && !rb)
+  Type *ret_ty = fnty ? fnty->return_ty : node->ty;
+  Obj *rb = node->ret_buffer;
+  if ((is_aggregate(ret_ty) || is_wide_long_double(ret_ty)) && !rb)
     unsupported(node->tok, "a struct or union returned by this call");
 
   int nargs = 0;
@@ -2718,7 +2929,7 @@ static E *gen_call_c(Node *node, Obj *fn) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
       if (ab.kind == ABI_STRUCT)
-        args[i] = as_type(val, PTR_TY);
+        args[i] = by_value_argument(node, i, declared, val);
       else
         args[i] = as_type(val, abi_type_ir_name(ab));
       declared = declared->next;
@@ -2726,19 +2937,18 @@ static E *gen_call_c(Node *node, Obj *fn) {
       i++;
       continue;
     }
-    // Variadic or unprototyped argument: apply C default argument promotions.
     Type *pty = vararg_promoted(arg->ty);
     val = promote_vararg(val, arg->ty);
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
-      args[i] = as_type(val, PTR_TY);
+      args[i] = by_value_argument(node, i, pty, val);
     else
       args[i] = as_type(val, abi_type_ir_name(ab));
     i++;
   }
 
-  AbiTypeVal ret_abi = c_type_to_abi(fnty ? fnty->return_ty : node->ty);
+  AbiTypeVal ret_abi = c_result_abi(ret_ty);
   int32_t fixed_args = variadic ? (int32_t)nfixed : -1;
   uint32_t call_sig = intern_call_c_sig(arg_abis, i, ret_abi, fixed_args);
   int32_t sig_override = (call_sig == base_sig) ? -1 : (int32_t)call_sig;
@@ -2749,14 +2959,14 @@ static E *gen_call_c(Node *node, Obj *fn) {
       unsupported(node->tok, "a tail call with arguments its callee does not declare");
     OP(nj_op_return_callc(out, ef_idx, args, (size_t)i));
     result = NULL;
-  } else if (rb) {
+  } else if (ret_abi.kind == ABI_STRUCT) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc(out, ef_idx, sig_override, args, (size_t)i, dst, -1));
     e_free(dst);
-    result = frame_addr(rb->offset);
+    result = result_in_buffer(ret_ty, rb);
   } else if (ret_abi.kind == ABI_VOID) {
     OP(nj_op_callc(out, ef_idx, sig_override, args, (size_t)i, NULL, -1));
-    result = e_i32(0);
+    result = returns_on_x87_stack(ret_ty) ? take_x87_result(ret_ty, rb) : e_i32(0);
   } else {
     const char *rty = abi_type_ir_name(ret_abi);
     int t = new_temp(rty);
@@ -2780,8 +2990,9 @@ static E *gen_call_c_indirect(Node *node) {
   if (!fnty || fnty->kind != TY_FUNC)
     fnty = node->func_ty;
 
-  Obj *rb = is_aggregate(node->ty) ? node->ret_buffer : NULL;
-  if (is_aggregate(node->ty) && !rb)
+  Type *ret_ty = fnty ? fnty->return_ty : node->ty;
+  Obj *rb = node->ret_buffer;
+  if ((is_aggregate(ret_ty) || is_wide_long_double(ret_ty)) && !rb)
     unsupported(node->tok, "a struct or union returned by this call");
 
   int nargs = 0;
@@ -2804,7 +3015,7 @@ static E *gen_call_c_indirect(Node *node) {
       AbiTypeVal ab = c_type_to_abi(declared);
       arg_abis[i] = ab;
       if (ab.kind == ABI_STRUCT)
-        args[i] = as_type(val, PTR_TY);
+        args[i] = by_value_argument(node, i, declared, val);
       else
         args[i] = as_type(val, abi_type_ir_name(ab));
       declared = declared->next;
@@ -2817,14 +3028,14 @@ static E *gen_call_c_indirect(Node *node) {
     AbiTypeVal ab = c_type_to_abi(pty);
     arg_abis[i] = ab;
     if (ab.kind == ABI_STRUCT)
-      args[i] = as_type(val, PTR_TY);
+      args[i] = by_value_argument(node, i, pty, val);
     else
       args[i] = as_type(val, abi_type_ir_name(ab));
     i++;
   }
 
   E *callee_e = to_temp(as_type(gen_expr(callee), PTR_TY));
-  AbiTypeVal ret_abi = c_type_to_abi(fnty ? fnty->return_ty : node->ty);
+  AbiTypeVal ret_abi = c_result_abi(ret_ty);
   int32_t fixed_args = variadic ? (int32_t)nfixed : -1;
   uint32_t call_sig = intern_call_c_sig(arg_abis, i, ret_abi, fixed_args);
 
@@ -2832,14 +3043,14 @@ static E *gen_call_c_indirect(Node *node) {
   if (node->is_tail_call) {
     OP(nj_op_return_callc_indirect(out, call_sig, callee_e, args, (size_t)i));
     result = NULL;
-  } else if (rb) {
+  } else if (ret_abi.kind == ABI_STRUCT) {
     E *dst = frame_addr(rb->offset);
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, dst, -1));
     e_free(dst);
-    result = frame_addr(rb->offset);
+    result = result_in_buffer(ret_ty, rb);
   } else if (ret_abi.kind == ABI_VOID) {
     OP(nj_op_callc_indirect(out, call_sig, callee_e, args, (size_t)i, NULL, -1));
-    result = e_i32(0);
+    result = returns_on_x87_stack(ret_ty) ? take_x87_result(ret_ty, rb) : e_i32(0);
   } else {
     const char *rty = abi_type_ir_name(ret_abi);
     int t = new_temp(rty);
@@ -2866,10 +3077,10 @@ static E *gen_call_c_indirect(Node *node) {
 static bool fn_needs_c_abi_sig(Type *fnty) {
   if (!native_link || !fnty || fnty->kind != TY_FUNC || takes_varargs(fnty))
     return false;
-  if (is_aggregate(fnty->return_ty))
+  if (is_aggregate(fnty->return_ty) || is_wide_long_double(fnty->return_ty))
     return true;
   for (Type *p = fnty->params; p; p = p->next)
-    if (is_aggregate(p))
+    if (is_aggregate(p) || is_wide_long_double(p))
       return true;
   return false;
 }
@@ -2886,6 +3097,43 @@ static bool packs_narrow_stack_arguments(Type *fnty) {
 static bool fn_declares_c_abi_sig(Type *fnty) {
   return fn_needs_c_abi_sig(fnty) ||
          (native_link && !takes_varargs(fnty) && packs_narrow_stack_arguments(fnty));
+}
+
+static bool takes_by_address(Type *fnty, Type *param) {
+  return is_aggregate(param) || (is_wide_long_double(param) && fn_declares_c_abi_sig(fnty));
+}
+
+static bool returns_through_address(Type *fnty) {
+  Type *ty = fnty->return_ty;
+  bool on_x87_stack = returns_on_x87_stack(ty) && fn_declares_c_abi_sig(fnty);
+  return takes_by_address(fnty, ty) && !on_x87_stack;
+}
+
+static void gen_return(E *value, Type *fnty) {
+  Type *ty = fnty->return_ty;
+  if (!takes_by_address(fnty, ty)) {
+    int t = new_temp(value->ty);
+    set_local((uint32_t)t, value);
+    e_free(value);
+    restore_frame();
+    OP(nj_op_return(out, e_local((uint32_t)t, local_ty[t])));
+    return;
+  }
+  if (returns_through_address(fnty)) {
+    if (is_aggregate(ty)) {
+      E *src = to_temp(value);
+      OP(nj_op_memorycopy(out, e_local(0, PTR_TY), src, e_i32(ty->size)));
+      e_free(src);
+    } else {
+      store_long_double(e_local(0, PTR_TY), value);
+    }
+  } else if (is_aggregate(ty)) {
+    call_runtime("__wcc_x87_push", ty_void, pointer_to(ty), &value, NULL, -1);
+  } else {
+    call_runtime("__wcc_x87_push_double", ty_void, copy_type(ty_double), &value, NULL, -1);
+  }
+  restore_frame();
+  OP(nj_op_return_void(out));
 }
 
 static E *gen_call(Node *node) {
@@ -2913,10 +3161,8 @@ static E *gen_call_holding_arguments(Node *node) {
       return gen_call_c_indirect(node);
   }
   if (!direct && (native_link || target.kind == TGT_GPU64 ||
-                  (emitting_fn && emitting_fn->is_gpu_func))) {
-    refuse_long_double_call(node, node->func_ty);
+                  (emitting_fn && emitting_fn->is_gpu_func)))
     return gen_call_c_indirect(node);
-  }
   uint32_t idx = 0;
   uint32_t type_idx = 0;
   if (direct) {
@@ -2948,6 +3194,7 @@ static E *gen_call_holding_arguments(Node *node) {
   Obj *vb = variadic ? node->va_buf : NULL;
   Type *declared = fnty ? fnty->params : NULL;
   int slot = 0;
+  int copies = vb ? vb->ty->size : 0;
 
   int i = 0;
   if (rb)
@@ -2975,6 +3222,13 @@ static E *gen_call_holding_arguments(Node *node) {
     Type *pty = vararg_promoted(arg->ty);
     val = promote_vararg(val, arg->ty);
     int align = pty->align > 8 ? 16 : 8;
+    if (va_class(pty) == VA_BY_REFERENCE) {
+      copies = (copies - pty->size) / 16 * 16;
+      OP(nj_op_memorycopy(out, frame_addr(vb->offset + copies), val, e_i32(pty->size)));
+      store_va_arg(vb, slot, pointer_to(pty), frame_addr(vb->offset + copies));
+      slot += 8;
+      continue;
+    }
     slot = align_to(slot, align);
     store_va_arg(vb, slot, pty, val);
     slot += align_to(pty->size, 8);
@@ -3315,58 +3569,44 @@ static E *gen_expr(Node *node) {
     return gen_bswap(gen_expr(node->lhs), node->lhs->ty->size);
 
   case ND_CAS: {
-    Type *ty = node->cas_addr->ty->base;
-    int w = atomic_object_width(node->tok, ty);
-    const char *word = atomic_word_ty(w);
-    const char *mem = atomic_word_mem(w);
-    int object = new_temp(PTR_TY);
-    set_local((uint32_t)object, as_type(gen_expr(node->cas_addr), PTR_TY));
-    int expected_ptr = new_temp(PTR_TY);
-    set_local((uint32_t)expected_ptr, as_type(gen_expr(node->cas_old), PTR_TY));
-    int desired = new_temp(word);
-    set_local((uint32_t)desired, atomic_word(gen_expr(node->cas_new), ty));
-    int expected = new_temp(word);
-    set_local((uint32_t)expected, load_atomic_word(e_local((uint32_t)expected_ptr, PTR_TY), w));
-    int old = new_temp(word);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
-                    e_local((uint32_t)expected, word), e_local((uint32_t)desired, word), old));
-    int ok = new_temp("I32");
-    set_local((uint32_t)ok, cmp_("Eq", word, e_local((uint32_t)old, word),
-                                 e_local((uint32_t)expected, word)));
-    uint32_t l_done = fresh_label();
-    OP(nj_op_jmpif(out, e_local((uint32_t)ok, "I32"), l_done));
-    OP(nj_op_store(out, mem, e_local((uint32_t)expected_ptr, PTR_TY),
-                   store_value(e_local((uint32_t)old, word), mem), 0, 0));
-    OP(nj_op_label(out, l_done));
-    return as_type(e_local((uint32_t)ok, "I32"), ir_ty(node->ty));
+    E *object = to_temp(as_type(gen_expr(node->cas_addr), PTR_TY));
+    E *expected = to_temp(as_type(gen_expr(node->cas_old), PTR_TY));
+    return as_type(gen_compare_exchange(node, node->cas_addr->ty->base, object, expected,
+                                        gen_expr(node->cas_new)), ir_ty(node->ty));
   }
 
   case ND_ATOMIC_CAS:
   case ND_ATOMIC_CAS_BOOL: {
     Type *ty = node->lhs->ty->base;
-    int w = atomic_object_width(node->tok, ty);
-    const char *word = atomic_word_ty(w);
-    int object = new_temp(PTR_TY);
-    set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
+    bool yields_old = node->kind == ND_ATOMIC_CAS;
+    AtomicAccess access = require_atomic_access(node->tok, ty);
+    E *object = to_temp(as_type(gen_expr(node->lhs), PTR_TY));
+    if (access != ATOMIC_WORD) {
+      E *seen = hold_atomic_operand(node, ty, gen_expr(node->rhs), 1);
+      E *desired = hold_atomic_operand(node, ty, gen_expr(node->cond), 0);
+      E *exchanged = exchange_if_equal(access, ty, object, seen, desired);
+      return yields_old ? held_atomic_value(node, ty, seen) : exchanged;
+    }
+    const char *word = atomic_word_ty(ty->size);
     int expected = new_temp(word);
-    set_local((uint32_t)expected, atomic_word(gen_expr(node->rhs), ty));
-    E *desired = atomic_word(gen_expr(node->cond), ty);
+    set_local((uint32_t)expected, atomic_word(node, gen_expr(node->rhs), ty));
+    E *desired = atomic_word(node, gen_expr(node->cond), ty);
     int old = new_temp(word);
-    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)w, 0, e_local((uint32_t)object, PTR_TY),
+    OP(nj_op_atomic(out, "Cmpxchg", (uint32_t)ty->size, 0, object,
                     e_local((uint32_t)expected, word), desired, old));
-    if (node->kind == ND_ATOMIC_CAS)
-      return atomic_value(e_local((uint32_t)old, word), ty);
+    if (yields_old)
+      return atomic_value(node, e_local((uint32_t)old, word), ty);
     return cmp_("Eq", word, e_local((uint32_t)old, word), e_local((uint32_t)expected, word));
   }
 
   case ND_ATOMIC_LOAD:
-    return gen_atomic_load(node->tok, node->ty, as_type(gen_expr(node->lhs), PTR_TY));
+    return gen_atomic_load(node, node->lhs->ty->base, as_type(gen_expr(node->lhs), PTR_TY));
 
   case ND_ATOMIC_STORE: {
     int object = new_temp(PTR_TY);
     set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
     E *val = gen_expr(node->rhs);
-    gen_atomic_store(node->tok, node->lhs->ty->base, e_local((uint32_t)object, PTR_TY), val);
+    gen_atomic_store(node, node->lhs->ty->base, e_local((uint32_t)object, PTR_TY), val);
     return e_i32(0);
   }
 
@@ -3376,7 +3616,7 @@ static E *gen_expr(Node *node) {
     set_local((uint32_t)object, as_type(gen_expr(node->lhs), PTR_TY));
     E *val = gen_expr(node->rhs);
     const char *op = node->kind == ND_EXCH ? "Xchg" : node->atomic_op;
-    return gen_atomic_rmw(node->tok, op, node->lhs->ty->base,
+    return gen_atomic_rmw(node, op, node->lhs->ty->base,
                           e_local((uint32_t)object, PTR_TY), val, node->yields_new);
   }
 
@@ -3452,7 +3692,7 @@ static E *gen_expr(Node *node) {
       return e_local((uint32_t)node->var->promoted, local_ty[node->var->promoted]);
     E *addr = gen_addr(node);
     if (node->ty->is_atomic)
-      return gen_atomic_load(node->tok, node->ty, addr);
+      return gen_atomic_load(node, node->ty, addr);
     if (is_addr_value(node->ty))
       return addr; // an array, struct or function is its address
     if (node->kind == ND_MEMBER && node->member->is_bitfield)
@@ -3471,7 +3711,7 @@ static E *gen_expr(Node *node) {
       E *val = gen_expr(node->rhs);
       int stored = new_temp(val->ty);
       set_local((uint32_t)stored, val);
-      gen_atomic_store(node->tok, node->lhs->ty, object, e_local((uint32_t)stored, local_ty[stored]));
+      gen_atomic_store(node, node->lhs->ty, object, e_local((uint32_t)stored, local_ty[stored]));
       return e_local((uint32_t)stored, local_ty[stored]);
     }
     if (is_aggregate(node->lhs->ty)) {
@@ -3515,6 +3755,10 @@ static E *gen_expr(Node *node) {
         store_bits(node->lhs, addr->idx, at, t);
       e_free(addr);
       return extract_bits(e_local((uint32_t)t, local_ty[t]), node->lhs->ty, 0, mem->bit_width);
+    }
+    if (is_wide_long_double(node->lhs->ty)) {
+      store_long_double(addr, as_type(e_local((uint32_t)t, local_ty[t]), "F64"));
+      return e_local((uint32_t)t, local_ty[t]);
     }
     E *sval = store_value(e_local((uint32_t)t, local_ty[t]), mem_ty(node->lhs->ty));
     if (node->lhs->ty->is_volatile)
@@ -3571,7 +3815,7 @@ static E *gen_expr(Node *node) {
       // is a no-op. Upstream chibicc wraps the right side of every union
       // assignment in one; keeping that shape keeps the AST dump identical to
       // chibicc's, which test/dump-test.sh compares.
-      if (node->lhs->ty->kind != node->ty->kind || node->lhs->ty->size != node->ty->size)
+      if (node->lhs->ty->kind != node->ty->kind || without_atomic(node->lhs->ty)->size != without_atomic(node->ty)->size)
         unsupported(node->tok, "a cast between two different struct or union types");
       return gen_expr(node->lhs);
     }
@@ -3915,28 +4159,12 @@ static void gen_stmt_inner(Node *node) {
       gen_expr(node->lhs);
       return;
     }
-    E *v = node->lhs ? gen_expr(node->lhs) : NULL;
-    // The value of an aggregate expression is its address, so returning one
-    // is a copy through the hidden buffer pointer — local 0 — and the copy
-    // has to happen before the frame goes away.
-    bool agg = v && is_aggregate(node->lhs->ty);
-    int t = -1;
-    if (agg) {
-      E *src = to_temp(v);
-      OP(nj_op_memorycopy(out, e_local(0, PTR_TY), src, e_i32(node->lhs->ty->size)));
-      e_free(src);
-    } else if (v) {
-      t = new_temp(v->ty);
-      set_local(t, v);
-      e_free(v);
+    if (node->lhs) {
+      gen_return(gen_expr(node->lhs), emitting_fn->ty);
+      return;
     }
     restore_frame();
-    if (agg)
-      OP(nj_op_return_void(out));
-    else if (t >= 0)
-      OP(nj_op_return(out, e_local(t, local_ty[t])));
-    else
-      OP(nj_op_return_void(out));
+    OP(nj_op_return_void(out));
     return;
   }
 
@@ -4412,10 +4640,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // prologue would be guarding and shaping an empty region.
   restore_needed = !native_link && (frame_size > 0 || fn->uses_alloca);
 
-  // A struct or union return cannot be a wasm value, so the caller passes the
-  // address of its buffer as a hidden first parameter, exactly as the C ABI
-  // does; param i is then wasm local i + 1.
-  bool sret = is_aggregate(fn->ty->return_ty);
+  bool sret = returns_through_address(fn->ty);
   int arg_base = 0;
   if (sret) {
     add_local(PTR_TY);
@@ -4429,7 +4654,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (sret && fn->ty->return_ty->size > 16 && first_param)
     first_param = first_param->next;
   for (Obj *p = first_param; p; p = p->next)
-    add_local(is_aggregate(p->ty) ? PTR_TY : ir_ty(p->ty));
+    add_local(takes_by_address(fn->ty, p->ty) ? PTR_TY : ir_ty(p->ty));
   // A variadic function's last wasm parameter is the address of the caller's
   // argument buffer; a wasm signature is fixed, so the "..." arguments cannot
   // be parameters of their own.
@@ -4448,7 +4673,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     int k = 0;
     for (Obj *p = first_param; p; p = p->next)
       pabis[k++] = c_type_to_abi(p->ty);
-    AbiTypeVal ret_abi = c_type_to_abi(fn->ty->return_ty);
+    AbiTypeVal ret_abi = c_result_abi(fn->ty->return_ty);
     uint32_t sig_idx = intern_call_c_sig(pabis, np, ret_abi, -1);
     free(pabis);
     push_func_c_abi_sig(func_index(fn), sig_idx);
@@ -4468,7 +4693,7 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
     var->promoted = -1;
   int pi = arg_base;
   for (Obj *p = first_param; p; p = p->next, pi++)
-    if (!p->in_frame && !is_aggregate(p->ty))
+    if (!p->in_frame && !takes_by_address(fn->ty, p->ty))
       p->promoted = pi;
   for (Obj *var = fn->locals; var; var = var->next)
     if (!var->in_frame && var->promoted < 0)
@@ -4483,17 +4708,16 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   // Native frames are reserved by the backend next to the local spill slots.
   if (native_link && opt_c && !fn->is_static && takes_varargs(fn->ty))
     error_tok(fn->tok, "a variadic function that other objects may call is unsupported");
-  if (native_link && opt_c && !fn->is_static)
-    refuse_long_double_signature(fn->tok, fn->ty);
   if (native_link && frame_size) {
     int align = frame_align(fn);
     int reserved = frame_size + align - NATIVE_STACK_ALIGN;
     Obj frame = {.name = format("__wcc_frame_%d", reserved), .align = NATIVE_STACK_ALIGN};
     uint32_t id = intern_extern_global(&frame);
     extern_globals[id].size = reserved;
-    set_local(fp_local, e_extern_global_addr(id));
+    uint32_t lowest_local = align > NATIVE_STACK_ALIGN ? (uint32_t)new_temp(PTR_TY) : (uint32_t)fp_local;
+    set_local(lowest_local, e_extern_global_addr(id));
     if (align > NATIVE_STACK_ALIGN) {
-      E *lowest = e_convert(PTR_TY, "I64", e_local((uint32_t)fp_local, PTR_TY));
+      E *lowest = e_convert(PTR_TY, "I64", e_local(lowest_local, PTR_TY));
       E *aligned = e_binary("And", "I64", e_binary("Add", "I64", lowest, e_i64(align - 1)), e_i64(-align));
       set_local(fp_local, e_convert("I64", PTR_TY, aligned));
     }
@@ -4523,13 +4747,14 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   }
   int i = arg_base;
   for (Obj *p = first_param; p; p = p->next) {
-    if (is_aggregate(p->ty)) {
-      // The caller passed the address of its own object; C says the callee
-      // gets a copy, so the copy happens here. That is also why &param is a
-      // per-activation address and why the argument needs no caller-side
-      // temporary.
+    bool by_address = takes_by_address(fn->ty, p->ty);
+    if (by_address && p->promoted >= 0) {
+      set_local((uint32_t)p->promoted, load_long_double(e_local((uint32_t)i, PTR_TY)));
+    } else if (by_address) {
       OP(nj_op_memorycopy(out, frame_addr(p->offset), e_local((uint32_t)i, local_ty[i]),
                           e_i32(p->ty->size)));
+    } else if (p->promoted < 0 && is_wide_long_double(p->ty)) {
+      store_long_double(frame_addr(p->offset), e_local((uint32_t)i, "F64"));
     } else if (p->promoted < 0) {
       OP(nj_op_store(out, mem_ty(p->ty), frame_addr(p->offset),
                      store_value(e_local((uint32_t)i, local_ty[i]), mem_ty(p->ty)), 0, 0));
@@ -4596,22 +4821,21 @@ static void emit_function(Obj *fn, NirBuf *func_bodies, NirBuf *fn_index_buf) {
   if (fn->body)
     gen_stmt(fn->body);
 
-  // The body may run off its end, which C leaves undefined. chibicc emits nothing
-  // there, so the caller gets whatever the return register held; this emits a
-  // return of zero instead -- a value of the right type rather than a trap -- and
-  // it is dead code whenever the body really ends in a return. chibicc's own
-  // test suite has a char * function with no return statement at all.
   Type *rty = fn->ty->return_ty;
-  restore_frame();
-  if (rty->kind == TY_VOID || is_aggregate(rty))
-    OP(nj_op_return_void(out));
-  else
-    OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  if (is_wide_long_double(rty)) {
+    gen_return(f_const("F64", 0), fn->ty);
+  } else {
+    restore_frame();
+    if (rty->kind == TY_VOID || is_aggregate(rty))
+      OP(nj_op_return_void(out));
+    else
+      OP(nj_op_return(out, zero_of(ir_ty(rty))));
+  }
   emit_scope_exits();
 
   uint32_t start_word = (uint32_t)func_bodies->len;
   emit_type_array(func_bodies, local_ty, nparams);
-  if (fn->ty->return_ty->kind == TY_VOID || sret) {
+  if (fn->ty->return_ty->kind == TY_VOID || takes_by_address(fn->ty, fn->ty->return_ty)) {
     nir_push(func_bodies, 0);
   } else {
     const char *rt = ir_ty(fn->ty->return_ty);
@@ -4982,6 +5206,25 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_meta, 0);
   }
 
+  size_t hint_count_pos = sec_meta.len;
+  nir_push(&sec_meta, 0);
+  for (Obj *fn = prog; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_definition || (!fn->is_noinline && !fn->is_always_inline))
+      continue;
+    nir_push(&sec_meta, func_index(fn));
+    nir_push(&sec_meta, fn->is_noinline ? NIR_INLINE_NEVER : NIR_INLINE_ALWAYS);
+    sec_meta.words[hint_count_pos]++;
+  }
+
+  size_t cold_count_pos = sec_meta.len;
+  nir_push(&sec_meta, 0);
+  for (Obj *fn = prog; fn; fn = fn->next) {
+    if (!fn->is_function || !fn->is_definition || !fn->is_cold)
+      continue;
+    nir_push(&sec_meta, func_index(fn));
+    sec_meta.words[cold_count_pos]++;
+  }
+
   // 4. ABI_INFO section.
   NirBuf sec_abi;
   nir_buf_init(&sec_abi);
@@ -5009,7 +5252,8 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
   for (int i = 0; i < nextern_funcs; i++) {
     nir_push(&sec_abi, nir_strtab_intern(&strtab, extern_funcs[i].name));
     nir_push(&sec_abi, extern_funcs[i].sig);
-    nir_push(&sec_abi, extern_funcs[i].is_noreturn ? NIR_EXTERN_FUNC_NORETURN : 0u);
+    nir_push(&sec_abi, (extern_funcs[i].is_noreturn ? NIR_EXTERN_FUNC_NORETURN : 0u) |
+                           (extern_funcs[i].is_cold ? NIR_EXTERN_FUNC_COLD : 0u));
   }
   nir_push(&sec_abi, (uint32_t)nextern_globals);
   for (int i = 0; i < nextern_globals; i++) {

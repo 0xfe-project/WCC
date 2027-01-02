@@ -3,7 +3,8 @@
 Type *ty_void = &(Type){TY_VOID, 1, 1};
 Type *ty_bool = &(Type){TY_BOOL, 1, 1};
 
-Type *ty_char = &(Type){TY_CHAR, 1, 1};
+Type *ty_char = &(Type){TY_CHAR, 1, 1, .is_plain_char = true};
+Type *ty_schar = &(Type){TY_CHAR, 1, 1};
 Type *ty_short = &(Type){TY_SHORT, 2, 2};
 Type *ty_int = &(Type){TY_INT, 4, 4};
 Type *ty_long = &(Type){TY_LONG, 4, 4};
@@ -23,6 +24,7 @@ Type *ty_double = &(Type){TY_DOUBLE, 8, 8};
 Type *ty_ldouble = &(Type){TY_LDOUBLE, 8, 8};
 
 void init_types(void) {
+  ty_char->is_unsigned = target.is_char_unsigned;
   ty_long->size = target.long_size;
   ty_long->align = target.long_align;
   ty_ulong->size = target.long_size;
@@ -54,6 +56,178 @@ bool is_numeric(Type *ty) {
   return is_integer(ty) || is_flonum(ty);
 }
 
+static bool is_record(Type *ty) {
+  return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+bool is_wide_long_double(Type *ty) {
+  return ty->kind == TY_LDOUBLE && target.ldouble_format != LDOUBLE_BINARY64;
+}
+
+bool holds_long_double(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return holds_long_double(ty->base);
+  if (is_record(ty))
+    for (Member *mem = ty->members; mem; mem = mem->next)
+      if (holds_long_double(mem->ty))
+        return true;
+  return ty->kind == TY_LDOUBLE;
+}
+
+typedef enum { CLASS_NONE, CLASS_INTEGER, CLASS_SSE, CLASS_X87, CLASS_MEMORY } SysvClass;
+
+typedef struct {
+  SysvClass eightbyte[2];
+} SysvClasses;
+
+static SysvClass merge_classes(SysvClass a, SysvClass b) {
+  if (a == b || b == CLASS_NONE)
+    return a;
+  if (a == CLASS_NONE)
+    return b;
+  if (a != CLASS_MEMORY && b != CLASS_MEMORY && (a == CLASS_INTEGER || b == CLASS_INTEGER))
+    return CLASS_INTEGER;
+  return CLASS_MEMORY;
+}
+
+static SysvClasses merge_eightbytes(SysvClasses a, SysvClasses b) {
+  for (int i = 0; i < 2; i++)
+    a.eightbyte[i] = merge_classes(a.eightbyte[i], b.eightbyte[i]);
+  return a;
+}
+
+static SysvClasses classify_bytes(SysvClass class, int first, int size) {
+  SysvClasses classes = {{CLASS_NONE, CLASS_NONE}};
+  for (int i = first / 8; i <= (first + size - 1) / 8 && i < 2; i++)
+    classes.eightbyte[i] = class;
+  return classes;
+}
+
+static SysvClasses classify_sysv(Type *ty, int offset) {
+  SysvClasses classes = {{CLASS_NONE, CLASS_NONE}};
+  if (ty->kind == TY_ARRAY) {
+    for (int i = 0; i < ty->array_len; i++)
+      classes = merge_eightbytes(classes, classify_sysv(ty->base, offset + i * ty->base->size));
+    return classes;
+  }
+  if (!is_record(ty)) {
+    SysvClass class = ty->kind == TY_LDOUBLE ? CLASS_X87 : is_flonum(ty) ? CLASS_SSE : CLASS_INTEGER;
+    return classify_bytes(offset % ty->size ? CLASS_MEMORY : class, offset, ty->size);
+  }
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    if (mem->is_bitfield && !mem->name)
+      continue;
+    int at = offset + mem->offset;
+    classes = merge_eightbytes(classes, mem->is_bitfield
+                                            ? classify_bytes(CLASS_INTEGER, at + mem->bit_offset / 8,
+                                                             (mem->bit_offset % 8 + mem->bit_width + 7) / 8)
+                                            : classify_sysv(mem->ty, at));
+  }
+  bool second_half_alone = classes.eightbyte[1] == CLASS_X87 && classes.eightbyte[0] != CLASS_X87;
+  if (second_half_alone || classes.eightbyte[0] == CLASS_MEMORY || classes.eightbyte[1] == CLASS_MEMORY)
+    return (SysvClasses){{CLASS_MEMORY, CLASS_MEMORY}};
+  return classes;
+}
+
+static bool is_sysv_pair_of(SysvClass class, Type *ty) {
+  if (target.ldouble_format != LDOUBLE_X87 || ty->size != 16 || ty->kind == TY_INT128 || ty->kind == TY_ARRAY)
+    return false;
+  SysvClasses classes = classify_sysv(ty, 0);
+  return classes.eightbyte[0] == class && classes.eightbyte[1] == class;
+}
+
+bool returns_on_x87_stack(Type *ty) {
+  return is_sysv_pair_of(CLASS_X87, ty);
+}
+
+bool is_integer_pair(Type *ty) {
+  return is_sysv_pair_of(CLASS_INTEGER, ty);
+}
+
+static bool is_sysv_register_record(Type *ty) {
+  if (target.ldouble_format != LDOUBLE_X87 || !is_record(ty) || ty->size <= 0 || ty->size > 16)
+    return false;
+  SysvClass first = classify_sysv(ty, 0).eightbyte[0];
+  return first == CLASS_INTEGER || first == CLASS_SSE;
+}
+
+static Type *homogeneous_element(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return homogeneous_element(ty->base);
+  if (!is_record(ty))
+    return is_flonum(ty) ? ty : NULL;
+  Type *common = NULL;
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    Type *element = mem->is_bitfield ? NULL : homogeneous_element(mem->ty);
+    if (!element || (common && common->kind != element->kind))
+      return NULL;
+    common = element;
+  }
+  return common;
+}
+
+static VaClass aapcs64_va_class(Type *ty) {
+  enum { MAX_HOMOGENEOUS_ELEMENTS = 4 };
+  Type *element = homogeneous_element(ty);
+  if (element && ty->size <= MAX_HOMOGENEOUS_ELEMENTS * element->size)
+    return is_record(ty) && element->kind != TY_LDOUBLE ? VA_GATHERED : VA_FLOATING;
+  return is_record(ty) && ty->size > 16 ? VA_BY_REFERENCE : VA_GENERAL;
+}
+
+VaClass va_class(Type *ty) {
+  if (target.kind == TGT_LINUX_ARM64)
+    return aapcs64_va_class(ty);
+  if (is_integer(ty) || ty->kind == TY_PTR)
+    return VA_GENERAL;
+  if (is_flonum(ty) && !is_wide_long_double(ty))
+    return VA_FLOATING;
+  return is_sysv_register_record(ty) ? VA_GATHERED : VA_IN_MEMORY;
+}
+
+int va_register_layout(Type *ty) {
+  if (va_class(ty) != VA_GATHERED)
+    return 0;
+  if (target.kind == TGT_LINUX_ARM64)
+    return homogeneous_element(ty)->size;
+  SysvClasses classes = classify_sysv(ty, 0);
+  return classes.eightbyte[0] | classes.eightbyte[1] << 2;
+}
+
+static void write_word(char *buf, uint64_t word) {
+  for (int i = 0; i < 8; i++)
+    buf[i] = word >> (8 * i);
+}
+
+void write_long_double(char *buf, double value) {
+  enum { FRACTION_BITS = 52, MAX_EXPONENT = 0x7ff, REBIAS = 16383 - 1023, WIDE_MAX_EXPONENT = 0x7fff };
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  if (target.ldouble_format == LDOUBLE_BINARY64) {
+    write_word(buf, bits);
+    return;
+  }
+
+  uint64_t hidden_bit = 1ULL << FRACTION_BITS;
+  uint64_t sign = bits >> 63;
+  uint64_t fraction = bits & (hidden_bit - 1);
+  int exponent = bits >> FRACTION_BITS & MAX_EXPONENT;
+  bool is_zero = !exponent && !fraction;
+  if (!exponent && !is_zero) {
+    for (exponent = 1; !(fraction & hidden_bit); exponent--)
+      fraction <<= 1;
+    fraction -= hidden_bit;
+  }
+  uint64_t wide_exponent = is_zero ? 0 : exponent == MAX_EXPONENT ? WIDE_MAX_EXPONENT : exponent + REBIAS;
+
+  if (target.ldouble_format == LDOUBLE_X87) {
+    write_word(buf, is_zero ? 0 : 1ULL << 63 | fraction << 11);
+    write_word(buf + 8, sign << 15 | wide_exponent);
+  } else {
+    write_word(buf, fraction << 60);
+    write_word(buf + 8, sign << 63 | wide_exponent << 48 | fraction >> 4);
+  }
+}
+
 static bool same_qualifiers(Type *t1, Type *t2) {
   return t1->is_const == t2->is_const && t1->is_volatile == t2->is_volatile &&
          t1->is_atomic == t2->is_atomic;
@@ -82,6 +256,7 @@ bool is_compatible(Type *t1, Type *t2) {
 
   switch (t1->kind) {
   case TY_CHAR:
+    return t1->is_plain_char == t2->is_plain_char && t1->is_unsigned == t2->is_unsigned;
   case TY_SHORT:
   case TY_INT:
   case TY_LONG:
@@ -129,14 +304,79 @@ Type *copy_type(Type *ty) {
   return ret;
 }
 
+static bool is_darwin(void) {
+  return target.kind == TGT_DARWIN_ARM64 || target.kind == TGT_DARWIN_X86_64 ||
+         target.kind == TGT_IOS_ARM64;
+}
+
+static bool is_linux(void) {
+  return target.kind == TGT_LINUX_ARM64 || target.kind == TGT_LINUX_X86_64;
+}
+
+static int power_of_two_at_least(int size) {
+  int power = 1;
+  while (power < size)
+    power *= 2;
+  return power;
+}
+
+static void lay_out_atomic(Type *ty) {
+  if (ty->size < 0 || ty->size > 16)
+    return;
+  int width = power_of_two_at_least(ty->size);
+  if (is_darwin())
+    ty->size = ty->align = width;
+  else if (is_linux() && ty->size == width)
+    ty->align = MAX(ty->align, width);
+}
+
+Type *atomic_type(Type *ty) {
+  if (ty->is_atomic)
+    return ty;
+  Type *atomic = copy_type(ty);
+  atomic->is_atomic = true;
+  lay_out_atomic(atomic);
+  return atomic;
+}
+
+Type *without_atomic(Type *ty) {
+  while (ty->is_atomic && ty->origin)
+    ty = ty->origin;
+  if (!ty->is_atomic)
+    return ty;
+  Type *value = copy_type(ty);
+  value->is_atomic = false;
+  return value;
+}
+
+AtomicAccess atomic_access(Type *object) {
+  int size = object->size;
+  bool is_word = size == 1 || size == 2 || size == 4 || size == 8;
+  bool is_whole = object->kind == TY_STRUCT || object->kind == TY_UNION || object->kind == TY_INT128;
+  if (object->kind == TY_LDOUBLE && !is_word)
+    return ATOMIC_UNSUPPORTED;
+  if (native_link && is_linux())
+    return is_word ? ATOMIC_WORD : ATOMIC_LIBRARY;
+  if (native_link && target.kind == TGT_DARWIN_ARM64) {
+    if (object->align < size)
+      return ATOMIC_LIBRARY;
+    return is_word ? ATOMIC_WORD : size == 16 ? ATOMIC_PAIR : ATOMIC_LIBRARY;
+  }
+  return is_word && !is_whole ? ATOMIC_WORD : ATOMIC_UNSUPPORTED;
+}
+
 void complete_copies(Type *ty) {
   for (Type *copy = ty->incomplete_copies; copy; copy = copy->next_copy) {
     copy->kind = ty->kind;
     copy->size = ty->size;
     copy->align = ty->align;
+    copy->member_align = ty->member_align;
+    copy->struct_align = ty->struct_align;
     copy->members = ty->members;
     copy->is_flexible = ty->is_flexible;
     copy->is_packed = ty->is_packed;
+    if (copy->is_atomic && !ty->is_atomic)
+      lay_out_atomic(copy);
     complete_copies(copy);
   }
   ty->incomplete_copies = NULL;
@@ -312,11 +552,7 @@ static void require_operand(Node *node, Node *operand, bool (*accepts)(Type *)) 
 static Type *atomic_value_type(Node *object) {
   if (object->ty->kind != TY_PTR)
     error_tok(object->tok, "pointer expected");
-  if (!object->ty->base->is_atomic)
-    return object->ty->base;
-  Type *value = copy_type(object->ty->base);
-  value->is_atomic = false;
-  return value;
+  return without_atomic(object->ty->base);
 }
 
 static Node *atomic_operand(Node *value, Node *object) {

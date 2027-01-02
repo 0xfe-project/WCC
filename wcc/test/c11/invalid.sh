@@ -24,16 +24,6 @@ reject() {
   expect_diagnostic "$2" "$1" "$work/input.c"
 }
 
-accept() {
-  printf '%s\n' "$2" >"$work/input.c"
-  if "$wcc" --target=$target -c "$work/input.c" -o "$work/out.o" >"$work/log" 2>&1; then
-    echo "[PASS] $1"
-  else
-    echo "[FAIL] $1: $(tail -1 "$work/log")"
-    fail=1
-  fi
-}
-
 mkdir "$work/directory"
 expect_diagnostic "a directory as input" "cannot read file" "$work/directory"
 
@@ -91,19 +81,13 @@ reject "compile-time constant" "int x; char a[2]; int f(int y) { switch (y) { ca
 reject "compile-time constant" "int f(void) { int a[2]; static int *p = a; return *p; }"
 reject "compile-time constant" "int f(void) { static const int t[] = {&&a - &&b}; a: b: return t[0]; }"
 
-target=linux-x86_64
-long_double="long double passed between wcc and other C code"
-reject "$long_double" "int printf(const char *, ...); void f(long double x) { printf(\"%Lg\", x); }"
-reject "$long_double" "int sscanf(const char *, const char *, ...); long double f(void) { static long double x; sscanf(\"1\", \"%Lg\", &x); return x; }"
-reject "$long_double" "long double sqrtl(long double); static double f(double x) { return sqrtl(x); } double g(void) { return f(1); }"
-reject "$long_double" "struct S { long double x[2]; }; void g(struct S); void f(void) { struct S s = {{1}}; g(s); }"
-reject "$long_double" "double f(long double (*g)(int)) { return g(1); }"
-reject "$long_double" "long double exported(void) { return 1; }"
-accept "a long double that stays within wcc" "
-typedef struct { long long a; long double b; } max_align_t;
-long double strtold(const char *, char **); int printf(const char *, ...); void *memcpy(void *, const void *, unsigned long);
-static long double half(long double x) { return x / 2; }
-static double sum(int n, ...) { __builtin_va_list ap; (void)ap; return n; }
-int main(void) { long double x = half(3), y; memcpy(&y, &x, sizeof x); return printf(\"%g\", (double)y) + (int)sum(1, x); }"
+for target in linux-x86_64 linux-arm64; do
+  reject "an atomic object" "_Atomic long double x; long double f(void) { return x; }"
+  reject "an atomic object" "void f(long double *x) { __atomic_store_n(x, 1, 5); }"
+done
+
+target=wasm32-wasi
+reject "an atomic object" "_Atomic __int128 x; int main(void) { x = 3; return (int)x; }"
+reject "an atomic object" "_Atomic struct { long long a, b; } x, y; int main(void) { __c11_atomic_store(&x, y, 5); return 0; }"
 
 exit $fail

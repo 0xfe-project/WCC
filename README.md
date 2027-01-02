@@ -34,6 +34,7 @@
 - Integer and floating-point arithmetic, comparisons, conversions, pointers, arrays, structs and unions (by value via address-passing and hidden sret parameter).
 - Control flow: `if`/`for`/`while`/`do`, `switch` (including GCC range `case 1 ... 5`), `goto`, computed `goto *p` / `&&label`.
 - Globals, static locals, string literals, static pointer and function-pointer initializers, function pointers, variadic functions (`va_list` / `va_start` / `va_arg` / `va_copy`).
+- `long double` has the size, alignment, memory format and calling convention of the platform's C compiler (x87 on Linux x86_64, binary128 on Linux arm64), so it can be exchanged with other objects. WCC computes with it as `double`: every read, including one that only copies the value, rounds to 53 bits and to the range of `double`, and `LDBL_*` describe `double`.
 - Attributes: `packed`, `aligned`, `__import_module__` / `__import_name__`, `export_name`, `used`, `alias`, `_Static_assert`, and standard libc annotation attributes.
 - Builtins: `__builtin_trap`, `__builtin_unreachable`, `__builtin_clz`/`ctz`/`popcount`, `__builtin_memcpy`/`memmove`/`memset`, `__builtin_isnan`, `__builtin_expect`, `__builtin_constant_p`.
 - SIMD: `<wcc_simd.h>` exposes `__wcc_add_i32x4(dst, lhs, rhs)`.

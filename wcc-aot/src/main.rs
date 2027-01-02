@@ -315,6 +315,54 @@ fn name_section_start(artifact: &mut CompiledArtifact, name: &str, section: Sect
     }
 }
 
+const X87_ROUTINES: [(&str, &[u8]); 6] = [
+    (
+        "__wcc_x87_load",
+        &[
+            0xdb, 0x2f, 0xdd, 0x5c, 0x24, 0xf8, 0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_store",
+        &[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xdd, 0x44, 0x24, 0xf8, 0xdb, 0x3f, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_push_double",
+        &[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0xf8, 0xdd, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    (
+        "__wcc_x87_pop_double",
+        &[
+            0xdd, 0x5c, 0x24, 0xf8, 0xf2, 0x0f, 0x10, 0x44, 0x24, 0xf8, 0xc3,
+        ],
+    ),
+    ("__wcc_x87_push", &[0xdb, 0x2f, 0xc3]),
+    ("__wcc_x87_pop", &[0xdb, 0x3f, 0xc3]),
+];
+
+fn attach_x87_routines(artifact: &mut CompiledArtifact) {
+    for (name, code) in X87_ROUTINES {
+        let is_called = artifact
+            .extern_symbols()
+            .iter()
+            .any(|symbol| symbol.name == name);
+        if is_called {
+            artifact.attach_section(
+                &format!(".text.{name}"),
+                SectionKind::Text,
+                16,
+                code.to_vec(),
+                0,
+                &[(name, 0)],
+            );
+        }
+    }
+}
+
 fn scan_expr_gpu_internal(expr: &Expr, imp: u32, callees: &mut Vec<u32>) -> bool {
     match expr {
         Expr::GpuBuiltin(_) | Expr::GpuSharedAddr(_) => true,
@@ -928,6 +976,8 @@ fn compile(
         }
     }
 
+    attach_x87_routines(&mut artifact);
+
     for weak_name in &weak_exports {
         artifact.set_symbol_weak(weak_name);
     }
@@ -1080,6 +1130,39 @@ fn link_linux_x86_64_mold(out: &Path, args: &[LinkArg], gpu_rt: Option<&Path>) -
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+const LINUX_X86_64_LIBRARY_DIRS: [&str; 5] = [
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib64",
+    "/lib",
+];
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn find_libatomic(gcc_dir: Option<&Path>) -> Option<PathBuf> {
+    let in_gcc_dir = gcc_dir
+        .into_iter()
+        .flat_map(|dir| ["libatomic.so", "libatomic.a"].map(|name| dir.join(name)));
+    let in_library_dirs = LINUX_X86_64_LIBRARY_DIRS.iter().flat_map(|dir| {
+        ["libatomic.so", "libatomic.so.1", "libatomic.a"].map(|name| Path::new(dir).join(name))
+    });
+    in_gcc_dir.chain(in_library_dirs).find(|p| p.exists())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn explain_missing_libatomic(kind: TargetKind, object: &[u8], args: &[OsString]) {
+    let calls_it = |bytes: &[u8]| bytes.windows(10).any(|w| w == b"\0__atomic_");
+    if matches!(kind, TargetKind::LinuxX86_64)
+        && find_libatomic(find_gcc_crt_dir().as_deref()).is_none()
+        && (calls_it(object) || args.iter().any(|a| fs::read(a).is_ok_and(|b| calls_it(&b))))
+    {
+        eprintln!(
+            "wcc-aot: atomics on 16-byte or odd-sized objects call libatomic, which is not installed"
+        );
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn linux_x86_64_linker_argv(
     out: &Path,
     args: &[LinkArg],
@@ -1087,13 +1170,7 @@ fn linux_x86_64_linker_argv(
     gpu_rt: Option<&Path>,
 ) -> Result<Vec<OsString>> {
     let shared = args.contains(&LinkArg::Shared);
-    let crt_dirs = [
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
-        "/lib64",
-        "/lib",
-    ];
+    let crt_dirs = LINUX_X86_64_LIBRARY_DIRS;
     let find_crt = |name: &str| -> Option<PathBuf> {
         crt_dirs
             .iter()
@@ -1151,6 +1228,11 @@ fn linux_x86_64_linker_argv(
     }
     if let Some(d) = &gcc_dir {
         argv.push(format!("-L{}", d.display()).into());
+    }
+    if let Some(libatomic) = find_libatomic(gcc_dir.as_deref()) {
+        argv.extend(["--push-state".into(), "--as-needed".into()]);
+        argv.push(libatomic.into_os_string());
+        argv.push("--pop-state".into());
     }
     argv.push("-lc".into());
     argv.push("-lm".into());
@@ -1371,14 +1453,18 @@ impl Drop for TemporaryObject {
 }
 
 fn link_program(kind: TargetKind, out: &Path, object: &[u8], args: &[OsString]) -> Result<bool> {
-    let object = TemporaryObject::create(object)?;
+    let temporary = TemporaryObject::create(object)?;
     let status = Command::new(env::current_exe()?)
         .arg(format!("--link={kind:?}"))
         .arg(out)
         .arg("--")
-        .arg(&object.0)
+        .arg(&temporary.0)
         .args(args)
         .status()?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !status.success() {
+        explain_missing_libatomic(kind, object, args);
+    }
     Ok(status.success())
 }
 
@@ -1498,6 +1584,28 @@ mod tests {
         assert!(at("--export-dynamic").is_some());
         assert!(at("out dir/lib.so").is_some());
         assert!(at("a b.o") < at("-lfoo") && at("-lfoo") < at("-lc"));
+    }
+
+    #[test]
+    fn linux_links_libatomic_only_when_needed_and_present() {
+        let gcc_dir = env::temp_dir().join(format!("wcc-aot-libatomic-{}", std::process::id()));
+        fs::create_dir_all(&gcc_dir).unwrap();
+        let library = gcc_dir.join("libatomic.so");
+        fs::write(&library, b"").unwrap();
+        let found = find_libatomic(Some(&gcc_dir));
+        let argv = linux_x86_64_linker_argv(
+            Path::new("out"),
+            &[LinkArg::Shared],
+            Some(gcc_dir.clone()),
+            None,
+        )
+        .unwrap();
+        fs::remove_dir_all(&gcc_dir).unwrap();
+        assert_eq!(found.as_deref(), Some(library.as_path()));
+        let at = argv.iter().position(|a| a == library.as_os_str()).unwrap();
+        assert_eq!(argv[at - 1], "--as-needed");
+        assert_eq!(argv[at + 1], "--pop-state");
+        assert!(at < argv.iter().position(|a| a == "-lc").unwrap());
     }
 
     #[test]

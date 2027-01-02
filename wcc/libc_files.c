@@ -5457,52 +5457,73 @@ static const char libc_files_text_337[] = "#ifndef __STDARG_H\n#define __STDARG_
     "6_64: 24-byte SysV AMD64 __va_list_tag struct\n//   - linux-arm64:  32-byte AAPCS64 __va_list struct\n//   - darwin-arm64: char * stack pointer\ntypedef __builtin_va_list va_list;\n\n#if defined(__aarch64_"
     "_) && defined(__linux__)\n\nstatic __builtin_va_list __va_begin(void *args) {\n  __builtin_va_list ap;\n  ap.__stack = args;\n  ap.__gr_top = 0;\n  ap.__vr_top = 0;\n  ap.__gr_offs = 0;\n  ap.__vr_offs = 0;\n "
     " return ap;\n}\n\n#define va_start(ap, last) ((ap) = __va_begin(__va_buf__))\n#define va_end(ap)\n#define va_copy(dest, src) ((dest) = (src))\n\nstatic void *__va_arg_mem(__builtin_va_list *ap, int sz, int a"
-    "lign) {\n  unsigned long p = (unsigned long)ap->__stack;\n  if (align > 8)\n    p = (p + 15) / 16 * 16;\n  ap->__stack = (void *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return (void *)p;\n}\n\n#define va_ar"
-    "g(ap, ty) (*(ty *)__va_arg_mem(&(ap), sizeof(ty), _Alignof(ty)))\n\n#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))\n\n#define va_start(ap, last) ((ap) = (char *)__va_buf__)\n#defi"
-    "ne va_end(ap)\n#define va_copy(dest, src) ((dest) = (src))\n\nstatic void *__va_arg_mem(__builtin_va_list *ap, int sz, int align) {\n  unsigned long p = (unsigned long)(*ap);\n  if (align > 8)\n    p = (p +"
-    " 15) / 16 * 16;\n  *ap = (char *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return (void *)p;\n}\n\n#define va_arg(ap, ty) (*(ty *)__va_arg_mem(&(ap), sizeof(ty), _Alignof(ty)))\n\n#else\n\n#ifdef __x86_64__\n#d"
-    "efine __WCC_VA_FP_MAX 176\n#else\n#define __WCC_VA_FP_MAX 112\n#endif\n\n// Every argument this frontend passes through \"...\" is in memory: the caller\n// marshals them into a buffer of its own frame and pa"
-    "sses the address as one\n// more parameter, because a wasm signature is fixed. So a va_list starts with\n// both counters spent and only the memory path live.\nstatic void __va_begin(__builtin_va_list ap"
-    ", void *args) {\n  ap->gp_offset = 48;\n  ap->fp_offset = __WCC_VA_FP_MAX;\n  ap->reg_save_area = 0;\n  ap->overflow_arg_area = args;\n}\n\n#define va_start(ap, last) __va_begin(ap, __va_buf__)\n#define va_en"
-    "d(ap)\n#define va_copy(dest, src) ((void)(*(dest) = *(src)))\n\nstatic void *__va_arg_mem(__builtin_va_list ap, int sz, int align) {\n  unsigned long p = (unsigned long)ap->overflow_arg_area;\n  if (align "
-    "> 8)\n    p = (p + 15) / 16 * 16;\n  ap->overflow_arg_area = (void *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return (void *)p;\n}\n\nstatic void *__va_arg_gp(__builtin_va_list ap, int sz, int align) {\n  i"
-    "f (ap->gp_offset >= 48)\n    return __va_arg_mem(ap, sz, align);\n\n  void *r = (char *)ap->reg_save_area + ap->gp_offset;\n  ap->gp_offset += 8;\n  return r;\n}\n\nstatic void *__va_arg_fp(__builtin_va_list "
-    "ap, int sz, int align) {\n  if (ap->fp_offset >= __WCC_VA_FP_MAX)\n    return __va_arg_mem(ap, sz, align);\n\n  void *r = (char *)ap->reg_save_area + ap->fp_offset;\n  ap->fp_offset += 8;\n  return r;\n}\n\n#d"
-    "efine va_arg(ap, ty)                                                    \\\n  ({                                                                      \\\n    int klass = __builtin_reg_class(ty);          "
-    "                        \\\n    *(ty *)(klass == 0 ? __va_arg_gp(ap, sizeof(ty), _Alignof(ty))      \\\n            : klass == 1 ? __va_arg_fp(ap, sizeof(ty), _Alignof(ty))    \\\n                         :"
-    " __va_arg_mem(ap, sizeof(ty), _Alignof(ty))); \\\n  })\n\n#endif\n\n// GCC spells the same four operations __builtin_va_something, and musl's printf\n// uses those spellings. One implementation, two names.\n#"
-    "define __builtin_va_start(ap, last) va_start(ap, last)\n#define __builtin_va_arg(ap, ty) va_arg(ap, ty)\n#define __builtin_va_end(ap) va_end(ap)\n#define __builtin_va_copy(dest, src) va_copy(dest, src)\n\n"
-    "#define __GNUC_VA_LIST 1\ntypedef va_list __gnuc_va_list;\n\n#endif\n";
+    "lign) {\n  unsigned long p = (unsigned long)ap->__stack;\n  if (align > 8)\n    p = (p + 15) / 16 * 16;\n  ap->__stack = (void *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return (void *)p;\n}\n\nstatic void *"
+    "__va_arg_gp(__builtin_va_list *ap, int sz, int align) {\n  int offs = ap->__gr_offs;\n  if (offs >= 0)\n    return __va_arg_mem(ap, sz, align);\n  if (align > 8)\n    offs = offs / 16 * 16;\n  ap->__gr_offs"
+    " = offs + (sz + 7) / 8 * 8;\n  if (ap->__gr_offs > 0)\n    return __va_arg_mem(ap, sz, align);\n  return (char *)ap->__gr_top + offs;\n}\n\nstatic void *__va_arg_fp(__builtin_va_list *ap, int sz, int align)"
+    " {\n  int offs = ap->__vr_offs;\n  if (offs >= 0)\n    return __va_arg_mem(ap, sz, align);\n  ap->__vr_offs = offs + (sz + 15) / 16 * 16;\n  if (ap->__vr_offs > 0)\n    return __va_arg_mem(ap, sz, align);\n "
+    " return (char *)ap->__vr_top + offs;\n}\n\nstatic void *__va_arg_gathered(__builtin_va_list *ap, void *gathered, int element, int sz, int align) {\n  int offs = ap->__vr_offs;\n  if (offs >= 0)\n    return "
+    "__va_arg_mem(ap, sz, align);\n  ap->__vr_offs = offs + sz / element * 16;\n  if (ap->__vr_offs > 0)\n    return __va_arg_mem(ap, sz, align);\n\n  char *from = (char *)ap->__vr_top + offs;\n  for (int i = 0;"
+    " i < sz / element; i++)\n    if (element == 4)\n      ((unsigned *)gathered)[i] = *(unsigned *)(from + i * 16);\n    else\n      ((unsigned long *)gathered)[i] = *(unsigned long *)(from + i * 16);\n  retur"
+    "n gathered;\n}\n\n#define va_arg(ap, ty)                                                                       \\\n  ({                                                                                      "
+    "   \\\n    int klass = __builtin_reg_class(ty);                                                     \\\n    *(ty *)(klass == 0   ? __va_arg_gp(&(ap), sizeof(ty), _Alignof(ty))                      \\\n     "
+    "       : klass == 1 ? __va_arg_fp(&(ap), sizeof(ty), _Alignof(ty))                      \\\n            : klass == 3 ? *(void **)__va_arg_gp(&(ap), 8, 8)                                \\\n               "
+    "          : __va_arg_gathered(&(ap), (char[32]){0}, klass >> 3, sizeof(ty), _Alignof(ty))); \\\n  })\n\n#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))\n\n#define va_start(ap, last)"
+    " ((ap) = (char *)__va_buf__)\n#define va_end(ap)\n#define va_copy(dest, src) ((dest) = (src))\n\nstatic void *__va_arg_mem(__builtin_va_list *ap, int sz, int align) {\n  unsigned long p = (unsigned long)(*"
+    "ap);\n  if (align > 8)\n    p = (p + 15) / 16 * 16;\n  *ap = (char *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return (void *)p;\n}\n\n#define va_arg(ap, ty) (*(ty *)__va_arg_mem(&(ap), sizeof(ty), _Alignof("
+    "ty)))\n\n#elif defined(__x86_64__) && !defined(_WIN32)\n\nstatic void __va_begin(__builtin_va_list ap, void *args) {\n  ap->gp_offset = 48;\n  ap->fp_offset = 176;\n  ap->reg_save_area = 0;\n  ap->overflow_ar"
+    "g_area = args;\n}\n\n#define va_start(ap, last) __va_begin(ap, __va_buf__)\n#define va_end(ap)\n#define va_copy(dest, src) ((void)(*(dest) = *(src)))\n\nstatic void *__va_arg_mem(__builtin_va_list ap, int sz"
+    ", int align) {\n  unsigned long p = (unsigned long)ap->overflow_arg_area;\n  if (align > 8)\n    p = (p + 15) / 16 * 16;\n  ap->overflow_arg_area = (void *)((p + (unsigned long)sz + 7) / 8 * 8);\n  return "
+    "(void *)p;\n}\n\nstatic void *__va_arg_gp(__builtin_va_list ap, int sz, int align) {\n  int next = ap->gp_offset + (sz + 7) / 8 * 8;\n  if (next > 48)\n    return __va_arg_mem(ap, sz, align);\n\n  void *r = ("
+    "char *)ap->reg_save_area + ap->gp_offset;\n  ap->gp_offset = next;\n  return r;\n}\n\nstatic void *__va_arg_fp(__builtin_va_list ap, int sz, int align) {\n  if (ap->fp_offset >= 176)\n    return __va_arg_mem"
+    "(ap, sz, align);\n\n  void *r = (char *)ap->reg_save_area + ap->fp_offset;\n  ap->fp_offset += 16;\n  return r;\n}\n\nstatic void *__va_arg_gathered(__builtin_va_list ap, void *gathered, int eightbytes, int "
+    "sz, int align) {\n  enum { __in_gp = 1, __in_fp = 2 };\n  int first = eightbytes & 3, second = eightbytes >> 2;\n  int gp = (first == __in_gp) + (second == __in_gp);\n  int fp = (first == __in_fp) + (seco"
+    "nd == __in_fp);\n  if (ap->gp_offset + gp * 8 > 48 || ap->fp_offset + fp * 16 > 176)\n    return __va_arg_mem(ap, sz, align);\n\n  unsigned long *out = gathered;\n  for (int i = 0; i < 2; i++) {\n    int pl"
+    "ace = i ? second : first;\n    if (place == __in_gp)\n      out[i] = *(unsigned long *)__va_arg_gp(ap, 8, 8);\n    else if (place == __in_fp)\n      out[i] = *(unsigned long *)__va_arg_fp(ap, 8, 8);\n  }\n "
+    " return out;\n}\n\n#define va_arg(ap, ty)                                                                    \\\n  ({                                                                                      \\\n"
+    "    int klass = __builtin_reg_class(ty);                                                  \\\n    *(ty *)(klass == 0   ? __va_arg_gp(ap, sizeof(ty), _Alignof(ty))                      \\\n            : kl"
+    "ass == 1 ? __va_arg_fp(ap, sizeof(ty), _Alignof(ty))                      \\\n            : klass == 2 ? __va_arg_mem(ap, sizeof(ty), _Alignof(ty))                     \\\n                         : __va_"
+    "arg_gathered(ap, (char[16]){0}, klass >> 3, sizeof(ty), _Alignof(ty))); \\\n  })\n\n#else\n\n#ifdef __x86_64__\n#define __WCC_VA_FP_MAX 176\n#else\n#define __WCC_VA_FP_MAX 112\n#endif\n\n// Every argument this fr"
+    "ontend passes through \"...\" is in memory: the caller\n// marshals them into a buffer of its own frame and passes the address as one\n// more parameter, because a wasm signature is fixed. So a va_list st"
+    "arts with\n// both counters spent and only the memory path live.\nstatic void __va_begin(__builtin_va_list ap, void *args) {\n  ap->gp_offset = 48;\n  ap->fp_offset = __WCC_VA_FP_MAX;\n  ap->reg_save_area "
+    "= 0;\n  ap->overflow_arg_area = args;\n}\n\n#define va_start(ap, last) __va_begin(ap, __va_buf__)\n#define va_end(ap)\n#define va_copy(dest, src) ((void)(*(dest) = *(src)))\n\nstatic void *__va_arg_mem(__buil"
+    "tin_va_list ap, int sz, int align) {\n  unsigned long p = (unsigned long)ap->overflow_arg_area;\n  if (align > 8)\n    p = (p + 15) / 16 * 16;\n  ap->overflow_arg_area = (void *)((p + (unsigned long)sz + "
+    "7) / 8 * 8);\n  return (void *)p;\n}\n\nstatic void *__va_arg_gp(__builtin_va_list ap, int sz, int align) {\n  if (ap->gp_offset >= 48)\n    return __va_arg_mem(ap, sz, align);\n\n  void *r = (char *)ap->reg_"
+    "save_area + ap->gp_offset;\n  ap->gp_offset += 8;\n  return r;\n}\n\nstatic void *__va_arg_fp(__builtin_va_list ap, int sz, int align) {\n  if (ap->fp_offset >= __WCC_VA_FP_MAX)\n    return __va_arg_mem(ap, "
+    "sz, align);\n\n  void *r = (char *)ap->reg_save_area + ap->fp_offset;\n  ap->fp_offset += 8;\n  return r;\n}\n\n#define va_arg(ap, ty)                                                    \\\n  ({               "
+    "                                                       \\\n    int klass = __builtin_reg_class(ty);                                  \\\n    *(ty *)(klass == 0 ? __va_arg_gp(ap, sizeof(ty), _Alignof(ty)) "
+    "     \\\n            : klass == 1 ? __va_arg_fp(ap, sizeof(ty), _Alignof(ty))    \\\n                         : __va_arg_mem(ap, sizeof(ty), _Alignof(ty))); \\\n  })\n\n#endif\n\n// GCC spells the same four ope"
+    "rations __builtin_va_something, and musl's printf\n// uses those spellings. One implementation, two names.\n#define __builtin_va_start(ap, last) va_start(ap, last)\n#define __builtin_va_arg(ap, ty) va_ar"
+    "g(ap, ty)\n#define __builtin_va_end(ap) va_end(ap)\n#define __builtin_va_copy(dest, src) va_copy(dest, src)\n\n#define __GNUC_VA_LIST 1\ntypedef va_list __gnuc_va_list;\n\n#endif\n";
 
 // own/stdatomic.h
 static const char libc_files_text_338[] = "#ifndef __STDATOMIC_H\n#define __STDATOMIC_H\n\n#define ATOMIC_BOOL_LOCK_FREE 2\n#define ATOMIC_CHAR_LOCK_FREE 2\n#define ATOMIC_CHAR16_T_LOCK_FREE 2\n#define ATOMIC_CHAR32_T_LOCK_FREE 2\n#define ATOMIC_WCHA"
     "R_T_LOCK_FREE 2\n#define ATOMIC_SHORT_LOCK_FREE 2\n#define ATOMIC_INT_LOCK_FREE 2\n#define ATOMIC_LONG_LOCK_FREE 2\n#define ATOMIC_LLONG_LOCK_FREE 2\n#define ATOMIC_POINTER_LOCK_FREE 2\n\ntypedef enum {\n  me"
     "mory_order_relaxed,\n  memory_order_consume,\n  memory_order_acquire,\n  memory_order_release,\n  memory_order_acq_rel,\n  memory_order_seq_cst,\n} memory_order;\n\n#define ATOMIC_FLAG_INIT 0\n#define ATOMIC_V"
     "AR_INIT(value) (value)\n#define atomic_init(object, value) __c11_atomic_init((object), (value))\n#define kill_dependency(x) (x)\n#define atomic_thread_fence(order) __c11_atomic_thread_fence(order)\n#defin"
-    "e atomic_signal_fence(order) __c11_atomic_signal_fence(order)\n#define atomic_is_lock_free(object) __c11_atomic_is_lock_free(sizeof(*(object)))\n\n#define atomic_load_explicit(object, order) __c11_atomic"
-    "_load((object), (order))\n#define atomic_store_explicit(object, value, order) \\\n  __c11_atomic_store((object), (value), (order))\n#define atomic_exchange_explicit(object, value, order) \\\n  __c11_atomic_"
-    "exchange((object), (value), (order))\n#define atomic_fetch_add_explicit(object, value, order) \\\n  __c11_atomic_fetch_add((object), (value), (order))\n#define atomic_fetch_sub_explicit(object, value, ord"
-    "er) \\\n  __c11_atomic_fetch_sub((object), (value), (order))\n#define atomic_fetch_or_explicit(object, value, order) \\\n  __c11_atomic_fetch_or((object), (value), (order))\n#define atomic_fetch_xor_explici"
-    "t(object, value, order) \\\n  __c11_atomic_fetch_xor((object), (value), (order))\n#define atomic_fetch_and_explicit(object, value, order) \\\n  __c11_atomic_fetch_and((object), (value), (order))\n#define at"
-    "omic_compare_exchange_strong_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_strong((object), (expected), (desired), (success), (failure))\n#define atomic_compar"
-    "e_exchange_weak_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_weak((object), (expected), (desired), (success), (failure))\n\n#define atomic_load(object) atomic_"
-    "load_explicit(object, memory_order_seq_cst)\n#define atomic_store(object, value) \\\n  atomic_store_explicit(object, value, memory_order_seq_cst)\n#define atomic_exchange(object, value) \\\n  atomic_exchang"
-    "e_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_add(object, value) \\\n  atomic_fetch_add_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_sub(object, value) \\\n  a"
-    "tomic_fetch_sub_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_or(object, value) \\\n  atomic_fetch_or_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_xor(object, "
-    "value) \\\n  atomic_fetch_xor_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_and(object, value) \\\n  atomic_fetch_and_explicit(object, value, memory_order_seq_cst)\n#define atomic_comp"
-    "are_exchange_strong(object, expected, desired) \\\n  atomic_compare_exchange_strong_explicit(object, expected, desired, \\\n                                          memory_order_seq_cst, memory_order_seq"
-    "_cst)\n#define atomic_compare_exchange_weak(object, expected, desired) \\\n  atomic_compare_exchange_weak_explicit(object, expected, desired, \\\n                                        memory_order_seq_cs"
-    "t, memory_order_seq_cst)\n\n#define atomic_flag_test_and_set(flag) atomic_exchange(flag, 1)\n#define atomic_flag_test_and_set_explicit(flag, order) atomic_exchange_explicit(flag, 1, order)\n#define atomic"
-    "_flag_clear(flag) atomic_store(flag, 0)\n#define atomic_flag_clear_explicit(flag, order) atomic_store_explicit(flag, 0, order)\n\ntypedef _Atomic _Bool atomic_flag;\ntypedef _Atomic _Bool atomic_bool;\ntyp"
-    "edef _Atomic char atomic_char;\ntypedef _Atomic signed char atomic_schar;\ntypedef _Atomic unsigned char atomic_uchar;\ntypedef _Atomic short atomic_short;\ntypedef _Atomic unsigned short atomic_ushort;\nt"
-    "ypedef _Atomic int atomic_int;\ntypedef _Atomic unsigned int atomic_uint;\ntypedef _Atomic long atomic_long;\ntypedef _Atomic unsigned long atomic_ulong;\ntypedef _Atomic long long atomic_llong;\ntypedef _"
-    "Atomic unsigned long long atomic_ullong;\ntypedef _Atomic unsigned short atomic_char16_t;\ntypedef _Atomic unsigned atomic_char32_t;\ntypedef _Atomic unsigned atomic_wchar_t;\ntypedef _Atomic signed char "
-    "atomic_int_least8_t;\ntypedef _Atomic unsigned char atomic_uint_least8_t;\ntypedef _Atomic short atomic_int_least16_t;\ntypedef _Atomic unsigned short atomic_uint_least16_t;\ntypedef _Atomic int atomic_in"
-    "t_least32_t;\ntypedef _Atomic unsigned int atomic_uint_least32_t;\ntypedef _Atomic long long atomic_int_least64_t;\ntypedef _Atomic unsigned long long atomic_uint_least64_t;\ntypedef _Atomic signed char a"
-    "tomic_int_fast8_t;\ntypedef _Atomic unsigned char atomic_uint_fast8_t;\ntypedef _Atomic short atomic_int_fast16_t;\ntypedef _Atomic unsigned short atomic_uint_fast16_t;\ntypedef _Atomic int atomic_int_fas"
-    "t32_t;\ntypedef _Atomic unsigned int atomic_uint_fast32_t;\ntypedef _Atomic long long atomic_int_fast64_t;\ntypedef _Atomic unsigned long long atomic_uint_fast64_t;\ntypedef _Atomic __INTPTR_TYPE__ atomic"
-    "_intptr_t;\ntypedef _Atomic __UINTPTR_TYPE__ atomic_uintptr_t;\ntypedef _Atomic __SIZE_TYPE__ atomic_size_t;\ntypedef _Atomic __PTRDIFF_TYPE__ atomic_ptrdiff_t;\ntypedef _Atomic __INTMAX_TYPE__ atomic_int"
-    "max_t;\ntypedef _Atomic __UINTMAX_TYPE__ atomic_uintmax_t;\n\n#endif\n";
+    "e atomic_signal_fence(order) __c11_atomic_signal_fence(order)\n#define atomic_is_lock_free(object) __atomic_is_lock_free(sizeof(*(object)), (object))\n\n#define atomic_load_explicit(object, order) __c11_"
+    "atomic_load((object), (order))\n#define atomic_store_explicit(object, value, order) \\\n  __c11_atomic_store((object), (value), (order))\n#define atomic_exchange_explicit(object, value, order) \\\n  __c11_a"
+    "tomic_exchange((object), (value), (order))\n#define atomic_fetch_add_explicit(object, value, order) \\\n  __c11_atomic_fetch_add((object), (value), (order))\n#define atomic_fetch_sub_explicit(object, valu"
+    "e, order) \\\n  __c11_atomic_fetch_sub((object), (value), (order))\n#define atomic_fetch_or_explicit(object, value, order) \\\n  __c11_atomic_fetch_or((object), (value), (order))\n#define atomic_fetch_xor_e"
+    "xplicit(object, value, order) \\\n  __c11_atomic_fetch_xor((object), (value), (order))\n#define atomic_fetch_and_explicit(object, value, order) \\\n  __c11_atomic_fetch_and((object), (value), (order))\n#def"
+    "ine atomic_compare_exchange_strong_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_strong((object), (expected), (desired), (success), (failure))\n#define atomic_"
+    "compare_exchange_weak_explicit(object, expected, desired, success, failure) \\\n  __c11_atomic_compare_exchange_weak((object), (expected), (desired), (success), (failure))\n\n#define atomic_load(object) a"
+    "tomic_load_explicit(object, memory_order_seq_cst)\n#define atomic_store(object, value) \\\n  atomic_store_explicit(object, value, memory_order_seq_cst)\n#define atomic_exchange(object, value) \\\n  atomic_e"
+    "xchange_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_add(object, value) \\\n  atomic_fetch_add_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_sub(object, value)"
+    " \\\n  atomic_fetch_sub_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_or(object, value) \\\n  atomic_fetch_or_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_xor(ob"
+    "ject, value) \\\n  atomic_fetch_xor_explicit(object, value, memory_order_seq_cst)\n#define atomic_fetch_and(object, value) \\\n  atomic_fetch_and_explicit(object, value, memory_order_seq_cst)\n#define atomi"
+    "c_compare_exchange_strong(object, expected, desired) \\\n  atomic_compare_exchange_strong_explicit(object, expected, desired, \\\n                                          memory_order_seq_cst, memory_ord"
+    "er_seq_cst)\n#define atomic_compare_exchange_weak(object, expected, desired) \\\n  atomic_compare_exchange_weak_explicit(object, expected, desired, \\\n                                        memory_order_"
+    "seq_cst, memory_order_seq_cst)\n\n#define atomic_flag_test_and_set(flag) atomic_exchange(flag, 1)\n#define atomic_flag_test_and_set_explicit(flag, order) atomic_exchange_explicit(flag, 1, order)\n#define "
+    "atomic_flag_clear(flag) atomic_store(flag, 0)\n#define atomic_flag_clear_explicit(flag, order) atomic_store_explicit(flag, 0, order)\n\ntypedef _Atomic _Bool atomic_flag;\ntypedef _Atomic _Bool atomic_boo"
+    "l;\ntypedef _Atomic char atomic_char;\ntypedef _Atomic signed char atomic_schar;\ntypedef _Atomic unsigned char atomic_uchar;\ntypedef _Atomic short atomic_short;\ntypedef _Atomic unsigned short atomic_ush"
+    "ort;\ntypedef _Atomic int atomic_int;\ntypedef _Atomic unsigned int atomic_uint;\ntypedef _Atomic long atomic_long;\ntypedef _Atomic unsigned long atomic_ulong;\ntypedef _Atomic long long atomic_llong;\ntyp"
+    "edef _Atomic unsigned long long atomic_ullong;\ntypedef _Atomic unsigned short atomic_char16_t;\ntypedef _Atomic unsigned atomic_char32_t;\ntypedef _Atomic unsigned atomic_wchar_t;\ntypedef _Atomic signed"
+    " char atomic_int_least8_t;\ntypedef _Atomic unsigned char atomic_uint_least8_t;\ntypedef _Atomic short atomic_int_least16_t;\ntypedef _Atomic unsigned short atomic_uint_least16_t;\ntypedef _Atomic int ato"
+    "mic_int_least32_t;\ntypedef _Atomic unsigned int atomic_uint_least32_t;\ntypedef _Atomic long long atomic_int_least64_t;\ntypedef _Atomic unsigned long long atomic_uint_least64_t;\ntypedef _Atomic signed "
+    "char atomic_int_fast8_t;\ntypedef _Atomic unsigned char atomic_uint_fast8_t;\ntypedef _Atomic short atomic_int_fast16_t;\ntypedef _Atomic unsigned short atomic_uint_fast16_t;\ntypedef _Atomic int atomic_i"
+    "nt_fast32_t;\ntypedef _Atomic unsigned int atomic_uint_fast32_t;\ntypedef _Atomic long long atomic_int_fast64_t;\ntypedef _Atomic unsigned long long atomic_uint_fast64_t;\ntypedef _Atomic __INTPTR_TYPE__ "
+    "atomic_intptr_t;\ntypedef _Atomic __UINTPTR_TYPE__ atomic_uintptr_t;\ntypedef _Atomic __SIZE_TYPE__ atomic_size_t;\ntypedef _Atomic __PTRDIFF_TYPE__ atomic_ptrdiff_t;\ntypedef _Atomic __INTMAX_TYPE__ atom"
+    "ic_intmax_t;\ntypedef _Atomic __UINTMAX_TYPE__ atomic_uintmax_t;\n\n#endif\n";
 
 // own/stdbool.h
 static const char libc_files_text_339[] = "#ifndef __STDBOOL_H\n#define __STDBOOL_H\n\n#define bool _Bool\n#define true 1\n#define false 0\n#define __bool_true_false_are_defined 1\n\n#endif\n";
@@ -5520,23 +5541,28 @@ static const char libc_files_text_341[] = "#ifndef __STDNORETURN_H\n#define __ST
 // own/sys/darwin-arm64/alloca.h
 static const char libc_files_text_342[] = "#ifndef _WCC_DARWIN_ALLOCA_H\n#define _WCC_DARWIN_ALLOCA_H\n\n#include <stddef.h>\n#define alloca(size) __builtin_alloca(size)\n\n#endif\n";
 
+// own/sys/darwin-arm64/arpa/inet.h
+static const char libc_files_text_343[] = "#ifndef _WCC_DARWIN_ARPA_INET_H\n#define _WCC_DARWIN_ARPA_INET_H\n\n#include <netinet/in.h>\n\nin_addr_t inet_addr(const char *text);\nin_addr_t inet_network(const char *text);\nchar *inet_ntoa(struct in_add"
+    "r address);\nint inet_aton(const char *text, struct in_addr *address);\nconst char *inet_ntop(int family, const void *address, char *buf, socklen_t size);\nint inet_pton(int family, const char *text, voi"
+    "d *address);\nin_addr_t inet_lnaof(struct in_addr address);\nin_addr_t inet_netof(struct in_addr address);\nstruct in_addr inet_makeaddr(in_addr_t network, in_addr_t local);\n\n#endif\n";
+
 // own/sys/darwin-arm64/assert.h
-static const char libc_files_text_343[] = "#undef assert\n\n#ifdef NDEBUG\n#define assert(expr) ((void)0)\n#else\n_Noreturn void __assert_rtn(const char *function, const char *file, int line, const char *assertion);\n#define assert(expr) ((expr) ? ("
+static const char libc_files_text_344[] = "#undef assert\n\n#ifdef NDEBUG\n#define assert(expr) ((void)0)\n#else\n_Noreturn void __assert_rtn(const char *function, const char *file, int line, const char *assertion);\n#define assert(expr) ((expr) ? ("
     "void)0 : __assert_rtn(__func__, __FILE__, __LINE__, #expr))\n#endif\n\n#ifndef static_assert\n#define static_assert _Static_assert\n#endif\n";
 
 // own/sys/darwin-arm64/bits/timespec.h
-static const char libc_files_text_344[] = "#ifndef _WCC_DARWIN_BITS_TIMESPEC_H\n#define _WCC_DARWIN_BITS_TIMESPEC_H\n\ntypedef long time_t;\n\nstruct timespec {\n  time_t tv_sec;\n  long tv_nsec;\n};\n\n#endif\n";
+static const char libc_files_text_345[] = "#ifndef _WCC_DARWIN_BITS_TIMESPEC_H\n#define _WCC_DARWIN_BITS_TIMESPEC_H\n\ntypedef long time_t;\n\nstruct timespec {\n  time_t tv_sec;\n  long tv_nsec;\n};\n\n#endif\n";
 
 // own/sys/darwin-arm64/bits/timeval.h
-static const char libc_files_text_345[] = "#ifndef _WCC_DARWIN_BITS_TIMEVAL_H\n#define _WCC_DARWIN_BITS_TIMEVAL_H\n\ntypedef long time_t;\ntypedef int suseconds_t;\n\nstruct timeval {\n  time_t tv_sec;\n  suseconds_t tv_usec;\n};\n\n#endif\n";
+static const char libc_files_text_346[] = "#ifndef _WCC_DARWIN_BITS_TIMEVAL_H\n#define _WCC_DARWIN_BITS_TIMEVAL_H\n\ntypedef long time_t;\ntypedef int suseconds_t;\n\nstruct timeval {\n  time_t tv_sec;\n  suseconds_t tv_usec;\n};\n\n#endif\n";
 
 // own/sys/darwin-arm64/ctype.h
-static const char libc_files_text_346[] = "#ifndef _WCC_DARWIN_CTYPE_H\n#define _WCC_DARWIN_CTYPE_H\n\nint isalnum(int c);\nint isalpha(int c);\nint isascii(int c);\nint isblank(int c);\nint iscntrl(int c);\nint isdigit(int c);\nint isgraph(int c);\nint"
+static const char libc_files_text_347[] = "#ifndef _WCC_DARWIN_CTYPE_H\n#define _WCC_DARWIN_CTYPE_H\n\nint isalnum(int c);\nint isalpha(int c);\nint isascii(int c);\nint isblank(int c);\nint iscntrl(int c);\nint isdigit(int c);\nint isgraph(int c);\nint"
     " islower(int c);\nint isprint(int c);\nint ispunct(int c);\nint isspace(int c);\nint isupper(int c);\nint isxdigit(int c);\nint toascii(int c);\nint tolower(int c);\nint toupper(int c);\nint digittoint(int c);"
     "\n\n#endif\n";
 
 // own/sys/darwin-arm64/dirent.h
-static const char libc_files_text_347[] = "#ifndef _WCC_DARWIN_DIRENT_H\n#define _WCC_DARWIN_DIRENT_H\n\n#include <sys/types.h>\n\ntypedef struct _dirdesc DIR;\n\nstruct dirent {\n  ino_t d_ino;\n  uint64_t d_seekoff;\n  uint16_t d_reclen;\n  uint16_t d_"
+static const char libc_files_text_348[] = "#ifndef _WCC_DARWIN_DIRENT_H\n#define _WCC_DARWIN_DIRENT_H\n\n#include <sys/types.h>\n\ntypedef struct _dirdesc DIR;\n\nstruct dirent {\n  ino_t d_ino;\n  uint64_t d_seekoff;\n  uint16_t d_reclen;\n  uint16_t d_"
     "namlen;\n  uint8_t d_type;\n  char d_name[1024];\n};\n\n#define d_fileno d_ino\n\n#define DT_UNKNOWN 0\n#define DT_FIFO    1\n#define DT_CHR     2\n#define DT_DIR     4\n#define DT_BLK     6\n#define DT_REG     8"
     "\n#define DT_LNK     10\n#define DT_SOCK    12\n#define DT_WHT     14\n\n#if defined(__x86_64__)\n#define opendir opendir$INODE64\n#define fdopendir fdopendir$INODE64\n#define readdir readdir$INODE64\n#define "
     "readdir_r readdir_r$INODE64\n#define rewinddir rewinddir$INODE64\n#define telldir telldir$INODE64\n#define seekdir seekdir$INODE64\n#define alphasort alphasort$INODE64\n#define scandir scandir$INODE64\n#end"
@@ -5545,13 +5571,13 @@ static const char libc_files_text_347[] = "#ifndef _WCC_DARWIN_DIRENT_H\n#define
     " dirent ***entries,\n            int (*select)(const struct dirent *),\n            int (*compare)(const struct dirent **, const struct dirent **));\n\n#endif\n";
 
 // own/sys/darwin-arm64/dlfcn.h
-static const char libc_files_text_348[] = "#ifndef _WCC_DARWIN_DLFCN_H\n#define _WCC_DARWIN_DLFCN_H\n\ntypedef struct dl_info {\n  const char *dli_fname;\n  void *dli_fbase;\n  const char *dli_sname;\n  void *dli_saddr;\n} Dl_info;\n\n#define RTLD_LAZY "
+static const char libc_files_text_349[] = "#ifndef _WCC_DARWIN_DLFCN_H\n#define _WCC_DARWIN_DLFCN_H\n\ntypedef struct dl_info {\n  const char *dli_fname;\n  void *dli_fbase;\n  const char *dli_sname;\n  void *dli_saddr;\n} Dl_info;\n\n#define RTLD_LAZY "
     "    0x1\n#define RTLD_NOW      0x2\n#define RTLD_LOCAL    0x4\n#define RTLD_GLOBAL   0x8\n#define RTLD_NOLOAD   0x10\n#define RTLD_NODELETE 0x80\n#define RTLD_FIRST    0x100\n\n#define RTLD_NEXT      ((void *"
     ")-1)\n#define RTLD_DEFAULT   ((void *)-2)\n#define RTLD_SELF      ((void *)-3)\n#define RTLD_MAIN_ONLY ((void *)-5)\n\nvoid *dlopen(const char *path, int mode);\nvoid *dlsym(void *handle, const char *symbol"
     ");\nint dlclose(void *handle);\nchar *dlerror(void);\nint dladdr(const void *address, Dl_info *info);\n\n#endif\n";
 
 // own/sys/darwin-arm64/errno.h
-static const char libc_files_text_349[] = "#ifndef _WCC_DARWIN_ERRNO_H\n#define _WCC_DARWIN_ERRNO_H\n\nextern int *__error(void);\n#define errno (*__error())\n\n#define EPERM           1\n#define ENOENT          2\n#define ESRCH           3\n#define EI"
+static const char libc_files_text_350[] = "#ifndef _WCC_DARWIN_ERRNO_H\n#define _WCC_DARWIN_ERRNO_H\n\nextern int *__error(void);\n#define errno (*__error())\n\n#define EPERM           1\n#define ENOENT          2\n#define ESRCH           3\n#define EI"
     "NTR           4\n#define EIO             5\n#define ENXIO           6\n#define E2BIG           7\n#define ENOEXEC         8\n#define EBADF           9\n#define ECHILD          10\n#define EDEADLK         11\n"
     "#define ENOMEM          12\n#define EACCES          13\n#define EFAULT          14\n#define ENOTBLK         15\n#define EBUSY           16\n#define EEXIST          17\n#define EXDEV           18\n#define ENO"
     "DEV          19\n#define ENOTDIR         20\n#define EISDIR          21\n#define EINVAL          22\n#define ENFILE          23\n#define EMFILE          24\n#define ENOTTY          25\n#define ETXTBSY       "
@@ -5569,7 +5595,7 @@ static const char libc_files_text_349[] = "#ifndef _WCC_DARWIN_ERRNO_H\n#define 
     "06\n\n#endif\n";
 
 // own/sys/darwin-arm64/fcntl.h
-static const char libc_files_text_350[] = "#ifndef _WCC_DARWIN_FCNTL_H\n#define _WCC_DARWIN_FCNTL_H\n\n#include <sys/types.h>\n\n#define O_RDONLY       0x00000000\n#define O_WRONLY       0x00000001\n#define O_RDWR         0x00000002\n#define O_ACCMODE"
+static const char libc_files_text_351[] = "#ifndef _WCC_DARWIN_FCNTL_H\n#define _WCC_DARWIN_FCNTL_H\n\n#include <sys/types.h>\n\n#define O_RDONLY       0x00000000\n#define O_WRONLY       0x00000001\n#define O_RDWR         0x00000002\n#define O_ACCMODE"
     "      0x00000003\n#define O_NONBLOCK     0x00000004\n#define O_NDELAY       O_NONBLOCK\n#define O_APPEND       0x00000008\n#define O_SHLOCK       0x00000010\n#define O_EXLOCK       0x00000020\n#define O_ASY"
     "NC        0x00000040\n#define O_SYNC         0x00000080\n#define O_FSYNC        O_SYNC\n#define O_NOFOLLOW     0x00000100\n#define O_CREAT        0x00000200\n#define O_TRUNC        0x00000400\n#define O_EXC"
     "L         0x00000800\n#define O_EVTONLY      0x00008000\n#define O_NOCTTY       0x00020000\n#define O_DIRECTORY    0x00100000\n#define O_SYMLINK      0x00200000\n#define O_DSYNC        0x00400000\n#define O"
@@ -5582,7 +5608,7 @@ static const char libc_files_text_350[] = "#ifndef _WCC_DARWIN_FCNTL_H\n#define 
     " fcntl(int fd, int command, ...);\nint flock(int fd, int operation);\n\n#endif\n";
 
 // own/sys/darwin-arm64/fenv.h
-static const char libc_files_text_351[] = "#ifndef _WCC_DARWIN_FENV_H\n#define _WCC_DARWIN_FENV_H\n\n#if defined(__aarch64__)\n\ntypedef unsigned short fexcept_t;\n\ntypedef struct {\n  unsigned long long __fpsr;\n  unsigned long long __fpcr;\n} fenv_t;"
+static const char libc_files_text_352[] = "#ifndef _WCC_DARWIN_FENV_H\n#define _WCC_DARWIN_FENV_H\n\n#if defined(__aarch64__)\n\ntypedef unsigned short fexcept_t;\n\ntypedef struct {\n  unsigned long long __fpsr;\n  unsigned long long __fpcr;\n} fenv_t;"
     "\n\n#define FE_INVALID     0x01\n#define FE_DIVBYZERO   0x02\n#define FE_OVERFLOW    0x04\n#define FE_UNDERFLOW   0x08\n#define FE_INEXACT     0x10\n#define FE_FLUSHTOZERO 0x80\n#define FE_ALL_EXCEPT  0x9f\n\n#"
     "define FE_TONEAREST  0x000000\n#define FE_UPWARD     0x400000\n#define FE_DOWNWARD   0x800000\n#define FE_TOWARDZERO 0xc00000\n\n#else\n\ntypedef unsigned short fexcept_t;\n\ntypedef struct {\n  unsigned short "
     "__control;\n  unsigned short __status;\n  unsigned int __mxcsr;\n  char __reserved[8];\n} fenv_t;\n\n#define FE_INVALID       0x01\n#define FE_DENORMALOPERAND 0x02\n#define FE_DIVBYZERO     0x04\n#define FE_OV"
@@ -5591,8 +5617,41 @@ static const char libc_files_text_351[] = "#ifndef _WCC_DARWIN_FENV_H\n#define _
     "pt(int excepts);\nint fesetexceptflag(const fexcept_t *flags, int excepts);\nint fetestexcept(int excepts);\nint fegetround(void);\nint fesetround(int rounding);\nint fegetenv(fenv_t *env);\nint feholdexcep"
     "t(fenv_t *env);\nint fesetenv(const fenv_t *env);\nint feupdateenv(const fenv_t *env);\n\n#endif\n";
 
+// own/sys/darwin-arm64/fnmatch.h
+static const char libc_files_text_353[] = "#ifndef _WCC_DARWIN_FNMATCH_H\n#define _WCC_DARWIN_FNMATCH_H\n\n#define FNM_NOMATCH     1\n#define FNM_NOSYS       (-1)\n#define FNM_NOESCAPE    0x01\n#define FNM_PATHNAME    0x02\n#define FNM_FILE_NAME   FN"
+    "M_PATHNAME\n#define FNM_PERIOD      0x04\n#define FNM_LEADING_DIR 0x08\n#define FNM_CASEFOLD    0x10\n\nint fnmatch(const char *pattern, const char *text, int flags);\n\n#endif\n";
+
+// own/sys/darwin-arm64/ftw.h
+static const char libc_files_text_354[] = "#ifndef _WCC_DARWIN_FTW_H\n#define _WCC_DARWIN_FTW_H\n\n#include <sys/stat.h>\n\n#define FTW_F   0\n#define FTW_D   1\n#define FTW_DNR 2\n#define FTW_DP  3\n#define FTW_NS  4\n#define FTW_SL  5\n#define FTW_SLN "
+    "6\n\n#define FTW_PHYS  0x01\n#define FTW_MOUNT 0x02\n#define FTW_DEPTH 0x04\n#define FTW_CHDIR 0x08\n\nstruct FTW {\n  int base;\n  int level;\n};\n\n#if defined(__x86_64__)\n#define ftw ftw$INODE64\n#define nftw n"
+    "ftw$INODE64\n#endif\n\nint ftw(const char *path, int (*visit)(const char *, const struct stat *, int), int depth);\nint nftw(const char *path, int (*visit)(const char *, const struct stat *, int, struct F"
+    "TW *),\n         int depth, int flags);\n\n#endif\n";
+
+// own/sys/darwin-arm64/getopt.h
+static const char libc_files_text_355[] = "#ifndef _WCC_DARWIN_GETOPT_H\n#define _WCC_DARWIN_GETOPT_H\n\n#include <unistd.h>\n\n#define no_argument       0\n#define required_argument 1\n#define optional_argument 2\n\nstruct option {\n  const char *name;"
+    "\n  int has_arg;\n  int *flag;\n  int val;\n};\n\nint getopt_long(int argc, char *const *argv, const char *options, const struct option *long_options,\n                int *index);\nint getopt_long_only(int a"
+    "rgc, char *const *argv, const char *options,\n                     const struct option *long_options, int *index);\n\n#endif\n";
+
+// own/sys/darwin-arm64/glob.h
+static const char libc_files_text_356[] = "#ifndef _WCC_DARWIN_GLOB_H\n#define _WCC_DARWIN_GLOB_H\n\n#include <stddef.h>\n\nstruct dirent;\nstruct stat;\n\ntypedef struct {\n  size_t gl_pathc;\n  int gl_matchc;\n  size_t gl_offs;\n  int gl_flags;\n  char *"
+    "*gl_pathv;\n  int (*gl_errfunc)(const char *, int);\n  void (*gl_closedir)(void *);\n  struct dirent *(*gl_readdir)(void *);\n  void *(*gl_opendir)(const char *);\n  int (*gl_lstat)(const char *, struct st"
+    "at *);\n  int (*gl_stat)(const char *, struct stat *);\n} glob_t;\n\n#define GLOB_APPEND     0x0001\n#define GLOB_DOOFFS     0x0002\n#define GLOB_ERR        0x0004\n#define GLOB_MARK       0x0008\n#define GLO"
+    "B_NOCHECK    0x0010\n#define GLOB_NOSORT     0x0020\n#define GLOB_ALTDIRFUNC 0x0040\n#define GLOB_BRACE      0x0080\n#define GLOB_MAGCHAR    0x0100\n#define GLOB_NOMAGIC    0x0200\n#define GLOB_QUOTE      0"
+    "x0400\n#define GLOB_TILDE      0x0800\n#define GLOB_LIMIT      0x1000\n#define GLOB_NOESCAPE   0x2000\n\n#define GLOB_NOSPACE (-1)\n#define GLOB_ABORTED (-2)\n#define GLOB_NOMATCH (-3)\n#define GLOB_NOSYS   ("
+    "-4)\n\n#if defined(__x86_64__)\n#define glob glob$INODE64\n#endif\n\nint glob(const char *restrict pattern, int flags, int (*on_error)(const char *, int),\n         glob_t *restrict result);\nvoid globfree(gl"
+    "ob_t *result);\n\n#endif\n";
+
+// own/sys/darwin-arm64/grp.h
+static const char libc_files_text_357[] = "#ifndef _WCC_DARWIN_GRP_H\n#define _WCC_DARWIN_GRP_H\n\n#include <sys/types.h>\n\nstruct group {\n  char *gr_name;\n  char *gr_passwd;\n  gid_t gr_gid;\n  char **gr_mem;\n};\n\nstruct group *getgrgid(gid_t gid);\n"
+    "struct group *getgrnam(const char *name);\nint getgrgid_r(gid_t gid, struct group *entry, char *buf, size_t size, struct group **result);\nint getgrnam_r(const char *name, struct group *entry, char *buf"
+    ", size_t size, struct group **result);\nstruct group *getgrent(void);\nvoid setgrent(void);\nvoid endgrent(void);\n\n#endif\n";
+
+// own/sys/darwin-arm64/iconv.h
+static const char libc_files_text_358[] = "#ifndef _WCC_DARWIN_ICONV_H\n#define _WCC_DARWIN_ICONV_H\n\n#include <stddef.h>\n\ntypedef struct __tag_iconv_t *iconv_t;\n\niconv_t iconv_open(const char *to, const char *from);\nsize_t iconv(iconv_t convers"
+    "ion, char **restrict in, size_t *restrict in_left, char **restrict out,\n             size_t *restrict out_left);\nint iconv_close(iconv_t conversion);\n\n#endif\n";
+
 // own/sys/darwin-arm64/inttypes.h
-static const char libc_files_text_352[] = "#ifndef _WCC_DARWIN_INTTYPES_H\n#define _WCC_DARWIN_INTTYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n\ntypedef struct {\n  intmax_t quot;\n  intmax_t rem;\n} imaxdiv_t;\n\nintmax_t imaxabs(intmax_t n);\nim"
+static const char libc_files_text_359[] = "#ifndef _WCC_DARWIN_INTTYPES_H\n#define _WCC_DARWIN_INTTYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n\ntypedef struct {\n  intmax_t quot;\n  intmax_t rem;\n} imaxdiv_t;\n\nintmax_t imaxabs(intmax_t n);\nim"
     "axdiv_t imaxdiv(intmax_t numer, intmax_t denom);\nintmax_t strtoimax(const char *restrict s, char **restrict end, int base);\nuintmax_t strtoumax(const char *restrict s, char **restrict end, int base);\n"
     "intmax_t wcstoimax(const wchar_t *restrict s, wchar_t **restrict end, int base);\nuintmax_t wcstoumax(const wchar_t *restrict s, wchar_t **restrict end, int base);\n\n#define PRId8       \"hhd\"\n#define PR"
     "Id16      \"hd\"\n#define PRId32      \"d\"\n#define PRId64      \"lld\"\n#define PRIdLEAST8  \"hhd\"\n#define PRIdLEAST16 \"hd\"\n#define PRIdLEAST32 \"d\"\n#define PRIdLEAST64 \"lld\"\n#define PRIdFAST8   \"hhd\"\n#define "
@@ -5617,14 +5676,28 @@ static const char libc_files_text_352[] = "#ifndef _WCC_DARWIN_INTTYPES_H\n#defi
     " \"llx\"\n#define SCNxMAX     \"jx\"\n#define SCNxPTR     \"lx\"\n\n#endif\n";
 
 // own/sys/darwin-arm64/iso646.h
-static const char libc_files_text_353[] = "#ifndef _WCC_DARWIN_ISO646_H\n#define _WCC_DARWIN_ISO646_H\n\n#define and    &&\n#define and_eq &=\n#define bitand &\n#define bitor  |\n#define compl  ~\n#define not    !\n#define not_eq !=\n#define or     ||\n#"
+static const char libc_files_text_360[] = "#ifndef _WCC_DARWIN_ISO646_H\n#define _WCC_DARWIN_ISO646_H\n\n#define and    &&\n#define and_eq &=\n#define bitand &\n#define bitor  |\n#define compl  ~\n#define not    !\n#define not_eq !=\n#define or     ||\n#"
     "define or_eq  |=\n#define xor    ^\n#define xor_eq ^=\n\n#endif\n";
 
+// own/sys/darwin-arm64/langinfo.h
+static const char libc_files_text_361[] = "#ifndef _WCC_DARWIN_LANGINFO_H\n#define _WCC_DARWIN_LANGINFO_H\n\ntypedef int nl_item;\n\n#define CODESET     0\n#define D_T_FMT     1\n#define D_FMT       2\n#define T_FMT       3\n#define T_FMT_AMPM  4\n#defi"
+    "ne AM_STR      5\n#define PM_STR      6\n#define DAY_1       7\n#define DAY_2       8\n#define DAY_3       9\n#define DAY_4       10\n#define DAY_5       11\n#define DAY_6       12\n#define DAY_7       13\n#de"
+    "fine ABDAY_1     14\n#define ABDAY_2     15\n#define ABDAY_3     16\n#define ABDAY_4     17\n#define ABDAY_5     18\n#define ABDAY_6     19\n#define ABDAY_7     20\n#define MON_1       21\n#define MON_2      "
+    " 22\n#define MON_3       23\n#define MON_4       24\n#define MON_5       25\n#define MON_6       26\n#define MON_7       27\n#define MON_8       28\n#define MON_9       29\n#define MON_10      30\n#define MON_"
+    "11      31\n#define MON_12      32\n#define ABMON_1     33\n#define ABMON_2     34\n#define ABMON_3     35\n#define ABMON_4     36\n#define ABMON_5     37\n#define ABMON_6     38\n#define ABMON_7     39\n#defi"
+    "ne ABMON_8     40\n#define ABMON_9     41\n#define ABMON_10    42\n#define ABMON_11    43\n#define ABMON_12    44\n#define ERA         45\n#define ERA_D_FMT   46\n#define ERA_D_T_FMT 47\n#define ERA_T_FMT   4"
+    "8\n#define ALT_DIGITS  49\n#define RADIXCHAR   50\n#define THOUSEP     51\n#define YESEXPR     52\n#define NOEXPR      53\n#define YESSTR      54\n#define NOSTR       55\n#define CRNCYSTR    56\n\nchar *nl_lang"
+    "info(nl_item item);\n\n#endif\n";
+
 // own/sys/darwin-arm64/libgen.h
-static const char libc_files_text_354[] = "#ifndef _WCC_DARWIN_LIBGEN_H\n#define _WCC_DARWIN_LIBGEN_H\n\nchar *basename(char *path);\nchar *dirname(char *path);\n\n#endif\n";
+static const char libc_files_text_362[] = "#ifndef _WCC_DARWIN_LIBGEN_H\n#define _WCC_DARWIN_LIBGEN_H\n\nchar *basename(char *path);\nchar *dirname(char *path);\n\n#endif\n";
+
+// own/sys/darwin-arm64/libproc.h
+static const char libc_files_text_363[] = "#ifndef _WCC_DARWIN_LIBPROC_H\n#define _WCC_DARWIN_LIBPROC_H\n\n#include <stdint.h>\n#include <sys/param.h>\n#include <sys/resource.h>\n\n#define PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN)\n\nint proc_name(int "
+    "pid, void *buf, uint32_t size);\nint proc_pidpath(int pid, void *buf, uint32_t size);\nint proc_pid_rusage(int pid, int flavor, rusage_info_t *usage);\n\n#endif\n";
 
 // own/sys/darwin-arm64/limits.h
-static const char libc_files_text_355[] = "#ifndef _WCC_DARWIN_LIMITS_H\n#define _WCC_DARWIN_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   "
+static const char libc_files_text_364[] = "#ifndef _WCC_DARWIN_LIMITS_H\n#define _WCC_DARWIN_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   "
     "SCHAR_MAX\n\n#define MB_LEN_MAX 6\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#define UINT_MAX   42"
     "94967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854775807LL - 1LL)\n#define "
     "LLONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define PATH_MAX   1024\n#define NAME_MAX   255\n#define PIPE_BUF   512\n#define LINE_MAX   2048\n"
@@ -5632,17 +5705,36 @@ static const char libc_files_text_355[] = "#ifndef _WCC_DARWIN_LIMITS_H\n#define
     "4\n#define LONG_BIT    64\n#define WORD_BIT    32\n#define SIZE_T_MAX  ULONG_MAX\n\n#endif\n";
 
 // own/sys/darwin-arm64/locale.h
-static const char libc_files_text_356[] = "#ifndef _WCC_DARWIN_LOCALE_H\n#define _WCC_DARWIN_LOCALE_H\n\n#include <stddef.h>\n\n#define LC_ALL      0\n#define LC_COLLATE  1\n#define LC_CTYPE    2\n#define LC_MONETARY 3\n#define LC_NUMERIC  4\n#define LC"
+static const char libc_files_text_365[] = "#ifndef _WCC_DARWIN_LOCALE_H\n#define _WCC_DARWIN_LOCALE_H\n\n#include <stddef.h>\n\n#define LC_ALL      0\n#define LC_COLLATE  1\n#define LC_CTYPE    2\n#define LC_MONETARY 3\n#define LC_NUMERIC  4\n#define LC"
     "_TIME     5\n#define LC_MESSAGES 6\n\nstruct lconv {\n  char *decimal_point;\n  char *thousands_sep;\n  char *grouping;\n  char *int_curr_symbol;\n  char *currency_symbol;\n  char *mon_decimal_point;\n  char *m"
     "on_thousands_sep;\n  char *mon_grouping;\n  char *positive_sign;\n  char *negative_sign;\n  char int_frac_digits;\n  char frac_digits;\n  char p_cs_precedes;\n  char p_sep_by_space;\n  char n_cs_precedes;\n  c"
     "har n_sep_by_space;\n  char p_sign_posn;\n  char n_sign_posn;\n  char int_p_cs_precedes;\n  char int_n_cs_precedes;\n  char int_p_sep_by_space;\n  char int_n_sep_by_space;\n  char int_p_sign_posn;\n  char int"
     "_n_sign_posn;\n};\n\nchar *setlocale(int category, const char *locale);\nstruct lconv *localeconv(void);\n\n#endif\n";
 
+// own/sys/darwin-arm64/mach-o/dyld.h
+static const char libc_files_text_366[] = "#ifndef _WCC_DARWIN_MACH_O_DYLD_H\n#define _WCC_DARWIN_MACH_O_DYLD_H\n\n#include <stdint.h>\n#include <mach-o/loader.h>\n\nuint32_t _dyld_image_count(void);\nconst struct mach_header *_dyld_get_image_header("
+    "uint32_t index);\nintptr_t _dyld_get_image_vmaddr_slide(uint32_t index);\nconst char *_dyld_get_image_name(uint32_t index);\nint _NSGetExecutablePath(char *buf, uint32_t *size);\n\n#endif\n";
+
+// own/sys/darwin-arm64/mach-o/getsect.h
+static const char libc_files_text_367[] = "#ifndef _WCC_DARWIN_MACH_O_GETSECT_H\n#define _WCC_DARWIN_MACH_O_GETSECT_H\n\n#include <mach-o/loader.h>\n\nuint8_t *getsectiondata(const struct mach_header_64 *header, const char *segment, const char *sec"
+    "tion,\n                        unsigned long *size);\nuint8_t *getsegmentdata(const struct mach_header_64 *header, const char *segment, unsigned long *size);\n\n#endif\n";
+
+// own/sys/darwin-arm64/mach-o/ldsyms.h
+static const char libc_files_text_368[] = "#ifndef _WCC_DARWIN_MACH_O_LDSYMS_H\n#define _WCC_DARWIN_MACH_O_LDSYMS_H\n\n#include <mach-o/loader.h>\n\nextern const struct mach_header_64 _mh_execute_header;\nextern const struct mach_header_64 _mh_dylib"
+    "_header;\nextern const struct mach_header_64 _mh_bundle_header;\n\n#endif\n";
+
+// own/sys/darwin-arm64/mach-o/loader.h
+static const char libc_files_text_369[] = "#ifndef _WCC_DARWIN_MACH_O_LOADER_H\n#define _WCC_DARWIN_MACH_O_LOADER_H\n\n#include <stdint.h>\n\n#define MH_MAGIC    0xfeedface\n#define MH_MAGIC_64 0xfeedfacf\n\nstruct mach_header {\n  uint32_t magic;\n  in"
+    "t32_t cputype;\n  int32_t cpusubtype;\n  uint32_t filetype;\n  uint32_t ncmds;\n  uint32_t sizeofcmds;\n  uint32_t flags;\n};\n\nstruct mach_header_64 {\n  uint32_t magic;\n  int32_t cputype;\n  int32_t cpusubty"
+    "pe;\n  uint32_t filetype;\n  uint32_t ncmds;\n  uint32_t sizeofcmds;\n  uint32_t flags;\n  uint32_t reserved;\n};\n\n#endif\n";
+
 // own/sys/darwin-arm64/machine/endian.h
-static const char libc_files_text_357[] = "#ifndef _WCC_DARWIN_MACHINE_ENDIAN_H\n#define _WCC_DARWIN_MACHINE_ENDIAN_H\n\n#define LITTLE_ENDIAN 1234\n#define BIG_ENDIAN    4321\n#define PDP_ENDIAN    3412\n#define BYTE_ORDER    LITTLE_ENDIAN\n\n#endif\n";
+static const char libc_files_text_370[] = "#ifndef _WCC_DARWIN_MACHINE_ENDIAN_H\n#define _WCC_DARWIN_MACHINE_ENDIAN_H\n\n#define LITTLE_ENDIAN 1234\n#define BIG_ENDIAN    4321\n#define PDP_ENDIAN    3412\n#define BYTE_ORDER    LITTLE_ENDIAN\n\n#define"
+    " htons(x)  __builtin_bswap16(x)\n#define ntohs(x)  __builtin_bswap16(x)\n#define htonl(x)  __builtin_bswap32(x)\n#define ntohl(x)  __builtin_bswap32(x)\n#define htonll(x) __builtin_bswap64(x)\n#define ntoh"
+    "ll(x) __builtin_bswap64(x)\n\n#endif\n";
 
 // own/sys/darwin-arm64/math.h
-static const char libc_files_text_358[] = "#ifndef _WCC_DARWIN_MATH_H\n#define _WCC_DARWIN_MATH_H\n\ntypedef float float_t;\ntypedef double double_t;\n\n#define HUGE_VAL  (1.0 / 0.0)\n#define HUGE_VALF (1.0f / 0.0f)\n#define HUGE_VALL (1.0L / 0.0L)\n#d"
+static const char libc_files_text_371[] = "#ifndef _WCC_DARWIN_MATH_H\n#define _WCC_DARWIN_MATH_H\n\ntypedef float float_t;\ntypedef double double_t;\n\n#define HUGE_VAL  (1.0 / 0.0)\n#define HUGE_VALF (1.0f / 0.0f)\n#define HUGE_VALL (1.0L / 0.0L)\n#d"
     "efine INFINITY  (1.0f / 0.0f)\n#define NAN       __builtin_nanf(\"\")\n\n#define FP_NAN       1\n#define FP_INFINITE  2\n#define FP_ZERO      3\n#define FP_SUBNORMAL 5\n#define FP_NORMAL    4\n\n#define FP_ILOGB"
     "0   (-2147483647 - 1)\n#define FP_ILOGBNAN (-2147483647 - 1)\n\n#define MATH_ERRNO       1\n#define MATH_ERREXCEPT   2\n#define math_errhandling MATH_ERREXCEPT\n\n#define M_E        2.7182818284590452354\n#de"
     "fine M_LOG2E    1.4426950408889634074\n#define M_LOG10E   0.43429448190325182765\n#define M_LN2      0.69314718055994530942\n#define M_LN10     2.30258509299404568402\n#define M_PI       3.141592653589793"
@@ -5681,15 +5773,107 @@ static const char libc_files_text_358[] = "#ifndef _WCC_DARWIN_MATH_H\n#define _
     "ble x);\ndouble y0(double x);\ndouble y1(double x);\ndouble yn(int n, double x);\ndouble lgamma_r(double x, int *sign);\nextern int signgam;\n\n#endif\n";
 
 // own/sys/darwin-arm64/memory.h
-static const char libc_files_text_359[] = "#ifndef _WCC_DARWIN_MEMORY_H\n#define _WCC_DARWIN_MEMORY_H\n\n#include <string.h>\n\n#endif\n";
+static const char libc_files_text_372[] = "#ifndef _WCC_DARWIN_MEMORY_H\n#define _WCC_DARWIN_MEMORY_H\n\n#include <string.h>\n\n#endif\n";
+
+// own/sys/darwin-arm64/net/if.h
+static const char libc_files_text_373[] = "#ifndef _WCC_DARWIN_NET_IF_H\n#define _WCC_DARWIN_NET_IF_H\n\n#include <sys/socket.h>\n\n#define IF_NAMESIZE 16\n#define IFNAMSIZ    IF_NAMESIZE\n\n#define IFF_UP          0x1\n#define IFF_BROADCAST   0x2\n#def"
+    "ine IFF_DEBUG       0x4\n#define IFF_LOOPBACK    0x8\n#define IFF_POINTOPOINT 0x10\n#define IFF_NOTRAILERS  0x20\n#define IFF_RUNNING     0x40\n#define IFF_NOARP       0x80\n#define IFF_PROMISC     0x100\n#d"
+    "efine IFF_ALLMULTI    0x200\n#define IFF_OACTIVE     0x400\n#define IFF_SIMPLEX     0x800\n#define IFF_LINK0       0x1000\n#define IFF_LINK1       0x2000\n#define IFF_LINK2       0x4000\n#define IFF_ALTPHYS"
+    "     IFF_LINK2\n#define IFF_MULTICAST   0x8000\n\nstruct if_nameindex {\n  unsigned int if_index;\n  char *if_name;\n};\n\nstruct ifreq {\n  char ifr_name[IFNAMSIZ];\n  union {\n    struct sockaddr ifru_addr;\n  "
+    "  struct sockaddr ifru_dstaddr;\n    struct sockaddr ifru_broadaddr;\n    short ifru_flags;\n    int ifru_metric;\n    int ifru_mtu;\n    int ifru_phys;\n    int ifru_media;\n    int ifru_intval;\n    caddr_t"
+    " ifru_data;\n  } ifr_ifru;\n};\n\n#define ifr_addr      ifr_ifru.ifru_addr\n#define ifr_dstaddr   ifr_ifru.ifru_dstaddr\n#define ifr_broadaddr ifr_ifru.ifru_broadaddr\n#define ifr_flags     ifr_ifru.ifru_fla"
+    "gs\n#define ifr_metric    ifr_ifru.ifru_metric\n#define ifr_mtu       ifr_ifru.ifru_mtu\n#define ifr_phys      ifr_ifru.ifru_phys\n#define ifr_media     ifr_ifru.ifru_media\n#define ifr_intval    ifr_ifru."
+    "ifru_intval\n#define ifr_data      ifr_ifru.ifru_data\n\n#pragma pack(push, 4)\nstruct ifconf {\n  int ifc_len;\n  union {\n    caddr_t ifcu_buf;\n    struct ifreq *ifcu_req;\n  } ifc_ifcu;\n};\n#pragma pack(pop"
+    ")\n\n#define ifc_buf ifc_ifcu.ifcu_buf\n#define ifc_req ifc_ifcu.ifcu_req\n\nunsigned int if_nametoindex(const char *name);\nchar *if_indextoname(unsigned int index, char *name);\nstruct if_nameindex *if_nam"
+    "eindex(void);\nvoid if_freenameindex(struct if_nameindex *list);\n\n#endif\n";
+
+// own/sys/darwin-arm64/netdb.h
+static const char libc_files_text_374[] = "#ifndef _WCC_DARWIN_NETDB_H\n#define _WCC_DARWIN_NETDB_H\n\n#include <netinet/in.h>\n\nstruct hostent {\n  char *h_name;\n  char **h_aliases;\n  int h_addrtype;\n  int h_length;\n  char **h_addr_list;\n};\n\n#defi"
+    "ne h_addr h_addr_list[0]\n\nstruct netent {\n  char *n_name;\n  char **n_aliases;\n  int n_addrtype;\n  uint32_t n_net;\n};\n\nstruct servent {\n  char *s_name;\n  char **s_aliases;\n  int s_port;\n  char *s_proto"
+    ";\n};\n\nstruct protoent {\n  char *p_name;\n  char **p_aliases;\n  int p_proto;\n};\n\nstruct addrinfo {\n  int ai_flags;\n  int ai_family;\n  int ai_socktype;\n  int ai_protocol;\n  socklen_t ai_addrlen;\n  char *"
+    "ai_canonname;\n  struct sockaddr *ai_addr;\n  struct addrinfo *ai_next;\n};\n\n#define NETDB_INTERNAL (-1)\n#define NETDB_SUCCESS  0\n#define HOST_NOT_FOUND 1\n#define TRY_AGAIN      2\n#define NO_RECOVERY    "
+    "3\n#define NO_DATA        4\n#define NO_ADDRESS     NO_DATA\n\n#define EAI_ADDRFAMILY 1\n#define EAI_AGAIN      2\n#define EAI_BADFLAGS   3\n#define EAI_FAIL       4\n#define EAI_FAMILY     5\n#define EAI_MEMO"
+    "RY     6\n#define EAI_NODATA     7\n#define EAI_NONAME     8\n#define EAI_SERVICE    9\n#define EAI_SOCKTYPE   10\n#define EAI_SYSTEM     11\n#define EAI_BADHINTS   12\n#define EAI_PROTOCOL   13\n#define EAI_"
+    "OVERFLOW   14\n#define EAI_MAX        15\n\n#define AI_PASSIVE      0x00000001\n#define AI_CANONNAME    0x00000002\n#define AI_NUMERICHOST  0x00000004\n#define AI_ALL          0x00000100\n#define AI_V4MAPPED"
+    "_CFG 0x00000200\n#define AI_ADDRCONFIG   0x00000400\n#define AI_V4MAPPED     0x00000800\n#define AI_NUMERICSERV  0x00001000\n#define AI_DEFAULT      (AI_V4MAPPED_CFG | AI_ADDRCONFIG)\n\n#define NI_NOFQDN   "
+    "    0x00000001\n#define NI_NUMERICHOST  0x00000002\n#define NI_NAMEREQD     0x00000004\n#define NI_NUMERICSERV  0x00000008\n#define NI_DGRAM        0x00000010\n#define NI_NUMERICSCOPE 0x00000100\n#define NI"
+    "_MAXHOST      1025\n#define NI_MAXSERV      32\n\nextern int h_errno;\n\nint getaddrinfo(const char *restrict host, const char *restrict service,\n                const struct addrinfo *restrict hints, stru"
+    "ct addrinfo **restrict result);\nvoid freeaddrinfo(struct addrinfo *list);\nconst char *gai_strerror(int error);\nint getnameinfo(const struct sockaddr *restrict address, socklen_t size, char *restrict h"
+    "ost,\n                socklen_t host_size, char *restrict service, socklen_t service_size, int flags);\n\nstruct hostent *gethostbyname(const char *name);\nstruct hostent *gethostbyname2(const char *name,"
+    " int family);\nstruct hostent *gethostbyaddr(const void *address, socklen_t size, int family);\nstruct hostent *gethostent(void);\nvoid sethostent(int stay_open);\nvoid endhostent(void);\nvoid herror(const"
+    " char *message);\nconst char *hstrerror(int error);\n\nstruct netent *getnetbyname(const char *name);\nstruct netent *getnetbyaddr(uint32_t network, int family);\nstruct netent *getnetent(void);\nvoid setne"
+    "tent(int stay_open);\nvoid endnetent(void);\n\nstruct protoent *getprotobyname(const char *name);\nstruct protoent *getprotobynumber(int protocol);\nstruct protoent *getprotoent(void);\nvoid setprotoent(int"
+    " stay_open);\nvoid endprotoent(void);\n\nstruct servent *getservbyname(const char *name, const char *protocol);\nstruct servent *getservbyport(int port, const char *protocol);\nstruct servent *getservent(v"
+    "oid);\nvoid setservent(int stay_open);\nvoid endservent(void);\n\n#endif\n";
+
+// own/sys/darwin-arm64/netinet/in.h
+static const char libc_files_text_375[] = "#ifndef _WCC_DARWIN_NETINET_IN_H\n#define _WCC_DARWIN_NETINET_IN_H\n\n#include <stdint.h>\n#include <sys/socket.h>\n#include <machine/endian.h>\n\ntypedef uint32_t in_addr_t;\ntypedef uint16_t in_port_t;\n\n#de"
+    "fine IPPROTO_IP       0\n#define IPPROTO_HOPOPTS  0\n#define IPPROTO_ICMP     1\n#define IPPROTO_IGMP     2\n#define IPPROTO_IPV4     4\n#define IPPROTO_IPIP     IPPROTO_IPV4\n#define IPPROTO_TCP      6\n#de"
+    "fine IPPROTO_EGP      8\n#define IPPROTO_PUP      12\n#define IPPROTO_UDP      17\n#define IPPROTO_IDP      22\n#define IPPROTO_IPV6     41\n#define IPPROTO_ROUTING  43\n#define IPPROTO_FRAGMENT 44\n#define "
+    "IPPROTO_RSVP     46\n#define IPPROTO_GRE      47\n#define IPPROTO_ESP      50\n#define IPPROTO_AH       51\n#define IPPROTO_ICMPV6   58\n#define IPPROTO_NONE     59\n#define IPPROTO_DSTOPTS  60\n#define IPPR"
+    "OTO_ENCAP    98\n#define IPPROTO_PIM      103\n#define IPPROTO_SCTP     132\n#define IPPROTO_RAW      255\n#define IPPROTO_MAX      256\n\n#define IPPORT_RESERVED     1024\n#define IPPORT_USERRESERVED 5000\n\n"
+    "struct in_addr {\n  in_addr_t s_addr;\n};\n\nstruct sockaddr_in {\n  uint8_t sin_len;\n  sa_family_t sin_family;\n  in_port_t sin_port;\n  struct in_addr sin_addr;\n  char sin_zero[8];\n};\n\n#define INET_ADDRSTR"
+    "LEN 16\n\n#define INADDR_ANY             ((uint32_t)0x00000000)\n#define INADDR_LOOPBACK        ((uint32_t)0x7f000001)\n#define INADDR_BROADCAST       ((uint32_t)0xffffffff)\n#define INADDR_NONE           "
+    " 0xffffffff\n#define INADDR_UNSPEC_GROUP    ((uint32_t)0xe0000000)\n#define INADDR_ALLHOSTS_GROUP  ((uint32_t)0xe0000001)\n#define INADDR_ALLRTRS_GROUP   ((uint32_t)0xe0000002)\n#define INADDR_MAX_LOCAL_G"
+    "ROUP ((uint32_t)0xe00000ff)\n#define IN_LOOPBACKNET         127\n\n#define IN_CLASSA_NET    0xff000000\n#define IN_CLASSA_NSHIFT 24\n#define IN_CLASSA_HOST   0x00ffffff\n#define IN_CLASSB_NET    0xffff0000\n"
+    "#define IN_CLASSB_NSHIFT 16\n#define IN_CLASSB_HOST   0x0000ffff\n#define IN_CLASSC_NET    0xffffff00\n#define IN_CLASSC_NSHIFT 8\n#define IN_CLASSC_HOST   0x000000ff\n\n#define IN_CLASSA(address)    ((uint"
+    "32_t)(address) >> 31 == 0)\n#define IN_CLASSB(address)    ((uint32_t)(address) >> 30 == 2)\n#define IN_CLASSC(address)    ((uint32_t)(address) >> 29 == 6)\n#define IN_CLASSD(address)    ((uint32_t)(addre"
+    "ss) >> 28 == 14)\n#define IN_MULTICAST(address) IN_CLASSD(address)\n#define IN_LOOPBACK(address)  ((uint32_t)(address) >> 24 == IN_LOOPBACKNET)\n\n#define IP_OPTIONS                1\n#define IP_HDRINCL   "
+    "             2\n#define IP_TOS                    3\n#define IP_TTL                    4\n#define IP_RECVOPTS               5\n#define IP_RECVRETOPTS            6\n#define IP_RECVDSTADDR            7\n#defi"
+    "ne IP_RETOPTS                8\n#define IP_MULTICAST_IF           9\n#define IP_MULTICAST_TTL          10\n#define IP_MULTICAST_LOOP         11\n#define IP_ADD_MEMBERSHIP         12\n#define IP_DROP_MEMBER"
+    "SHIP        13\n#define IP_PORTRANGE              19\n#define IP_RECVIF                 20\n#define IP_RECVTTL                24\n#define IP_BOUND_IF               25\n#define IP_PKTINFO                26\n"
+    "#define IP_RECVPKTINFO            IP_PKTINFO\n#define IP_RECVTOS                27\n#define IP_DONTFRAG               28\n#define IP_MULTICAST_IFINDEX      66\n#define IP_ADD_SOURCE_MEMBERSHIP  70\n#define"
+    " IP_DROP_SOURCE_MEMBERSHIP 71\n#define IP_BLOCK_SOURCE           72\n#define IP_UNBLOCK_SOURCE         73\n#define IP_DEFAULT_MULTICAST_TTL  1\n#define IP_DEFAULT_MULTICAST_LOOP 1\n#define IP_MAX_MEMBERSHI"
+    "PS        4095\n\n#define MCAST_JOIN_GROUP         80\n#define MCAST_LEAVE_GROUP        81\n#define MCAST_JOIN_SOURCE_GROUP  82\n#define MCAST_LEAVE_SOURCE_GROUP 83\n#define MCAST_BLOCK_SOURCE       84\n#def"
+    "ine MCAST_UNBLOCK_SOURCE     85\n\nstruct ip_mreq {\n  struct in_addr imr_multiaddr;\n  struct in_addr imr_interface;\n};\n\nstruct ip_mreqn {\n  struct in_addr imr_multiaddr;\n  struct in_addr imr_address;\n  "
+    "int imr_ifindex;\n};\n\nstruct ip_mreq_source {\n  struct in_addr imr_multiaddr;\n  struct in_addr imr_sourceaddr;\n  struct in_addr imr_interface;\n};\n\nstruct in_pktinfo {\n  unsigned int ipi_ifindex;\n  stru"
+    "ct in_addr ipi_spec_dst;\n  struct in_addr ipi_addr;\n};\n\n#pragma pack(push, 4)\nstruct group_req {\n  uint32_t gr_interface;\n  struct sockaddr_storage gr_group;\n};\n\nstruct group_source_req {\n  uint32_t g"
+    "sr_interface;\n  struct sockaddr_storage gsr_group;\n  struct sockaddr_storage gsr_source;\n};\n#pragma pack(pop)\n\ntypedef struct in6_addr {\n  union {\n    uint8_t __u6_addr8[16];\n    uint16_t __u6_addr16["
+    "8];\n    uint32_t __u6_addr32[4];\n  } __u6_addr;\n} in6_addr_t;\n\n#define s6_addr __u6_addr.__u6_addr8\n\nstruct sockaddr_in6 {\n  uint8_t sin6_len;\n  sa_family_t sin6_family;\n  in_port_t sin6_port;\n  uint3"
+    "2_t sin6_flowinfo;\n  struct in6_addr sin6_addr;\n  uint32_t sin6_scope_id;\n};\n\n#define SIN6_LEN\n#define INET6_ADDRSTRLEN 46\n\n#define IN6ADDR_ANY_INIT      {{{0}}}\n#define IN6ADDR_LOOPBACK_INIT {{{0, 0,"
+    " 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}}\n\nextern const struct in6_addr in6addr_any;\nextern const struct in6_addr in6addr_loopback;\nextern const struct in6_addr in6addr_nodelocal_allnodes;\nextern c"
+    "onst struct in6_addr in6addr_linklocal_allnodes;\nextern const struct in6_addr in6addr_linklocal_allrouters;\n\n#define _WCC_IN6_WORD(address, index) ((address)->__u6_addr.__u6_addr32[index])\n#define _WC"
+    "C_IN6_STARTS_WITH_ZEROS(address) \\\n  (_WCC_IN6_WORD(address, 0) == 0 && _WCC_IN6_WORD(address, 1) == 0)\n#define _WCC_IN6_MULTICAST_SCOPE_IS(address, scope) \\\n  (IN6_IS_ADDR_MULTICAST(address) && ((add"
+    "ress)->s6_addr[1] & 0x0f) == (scope))\n#define _WCC_IN6_MULTICAST_PREFIX_IS_UNICAST(address) (((address)->s6_addr[1] & 0xf0) == 0x30)\n\n#define IN6_ARE_ADDR_EQUAL(a, b) \\\n  (_WCC_IN6_WORD(a, 0) == _WCC_"
+    "IN6_WORD(b, 0) && _WCC_IN6_WORD(a, 1) == _WCC_IN6_WORD(b, 1) \\\n   && _WCC_IN6_WORD(a, 2) == _WCC_IN6_WORD(b, 2) && _WCC_IN6_WORD(a, 3) == _WCC_IN6_WORD(b, 3))\n#define IN6_IS_ADDR_UNSPECIFIED(address) "
+    "\\\n  (_WCC_IN6_STARTS_WITH_ZEROS(address) && _WCC_IN6_WORD(address, 2) == 0 && _WCC_IN6_WORD(address, 3) == 0)\n#define IN6_IS_ADDR_LOOPBACK(address) \\\n  (_WCC_IN6_STARTS_WITH_ZEROS(address) && _WCC_IN6"
+    "_WORD(address, 2) == 0 \\\n   && _WCC_IN6_WORD(address, 3) == ntohl(1))\n#define IN6_IS_ADDR_V4COMPAT(address) \\\n  (_WCC_IN6_STARTS_WITH_ZEROS(address) && _WCC_IN6_WORD(address, 2) == 0 \\\n   && _WCC_IN6_"
+    "WORD(address, 3) != 0 && _WCC_IN6_WORD(address, 3) != ntohl(1))\n#define IN6_IS_ADDR_V4MAPPED(address) \\\n  (_WCC_IN6_STARTS_WITH_ZEROS(address) && _WCC_IN6_WORD(address, 2) == ntohl(0x0000ffff))\n#defin"
+    "e IN6_IS_ADDR_MULTICAST(address) ((address)->s6_addr[0] == 0xff)\n#define IN6_IS_ADDR_LINKLOCAL(address) \\\n  ((address)->s6_addr[0] == 0xfe && ((address)->s6_addr[1] & 0xc0) == 0x80)\n#define IN6_IS_ADD"
+    "R_SITELOCAL(address) \\\n  ((address)->s6_addr[0] == 0xfe && ((address)->s6_addr[1] & 0xc0) == 0xc0)\n#define IN6_IS_ADDR_UNIQUE_LOCAL(address) (((address)->s6_addr[0] & 0xfe) == 0xfc)\n#define IN6_IS_ADD"
+    "R_MC_NODELOCAL(address) _WCC_IN6_MULTICAST_SCOPE_IS(address, 0x1)\n#define IN6_IS_ADDR_MC_LINKLOCAL(address) \\\n  (_WCC_IN6_MULTICAST_SCOPE_IS(address, 0x2) && !_WCC_IN6_MULTICAST_PREFIX_IS_UNICAST(addr"
+    "ess))\n#define IN6_IS_ADDR_MC_SITELOCAL(address) _WCC_IN6_MULTICAST_SCOPE_IS(address, 0x5)\n#define IN6_IS_ADDR_MC_ORGLOCAL(address)  _WCC_IN6_MULTICAST_SCOPE_IS(address, 0x8)\n#define IN6_IS_ADDR_MC_GLO"
+    "BAL(address)    _WCC_IN6_MULTICAST_SCOPE_IS(address, 0xe)\n\n#define IPV6_UNICAST_HOPS   4\n#define IPV6_MULTICAST_IF   9\n#define IPV6_MULTICAST_HOPS 10\n#define IPV6_MULTICAST_LOOP 11\n#define IPV6_JOIN_G"
+    "ROUP     12\n#define IPV6_LEAVE_GROUP    13\n#define IPV6_PORTRANGE      14\n#define IPV6_CHECKSUM       26\n#define IPV6_V6ONLY         27\n#define IPV6_BINDV6ONLY     IPV6_V6ONLY\n#define IPV6_RECVTCLASS "
+    "    35\n#define IPV6_TCLASS         36\n#define IPV6_BOUND_IF       125\n\n#if defined(__APPLE_USE_RFC_3542)\n#define IPV6_RECVHOPLIMIT 37\n#define IPV6_RECVRTHDR    38\n#define IPV6_RECVHOPOPTS  39\n#define "
+    "IPV6_RECVDSTOPTS  40\n#define IPV6_USE_MIN_MTU  42\n#define IPV6_RECVPATHMTU  43\n#define IPV6_PATHMTU      44\n#define IPV6_PKTINFO      46\n#define IPV6_HOPLIMIT     47\n#define IPV6_NEXTHOP      48\n#defi"
+    "ne IPV6_HOPOPTS      49\n#define IPV6_DSTOPTS      50\n#define IPV6_RTHDR        51\n#define IPV6_RTHDRDSTOPTS 57\n#define IPV6_RECVPKTINFO  61\n#define IPV6_DONTFRAG     62\n#endif\n\nstruct ipv6_mreq {\n  st"
+    "ruct in6_addr ipv6mr_multiaddr;\n  unsigned int ipv6mr_interface;\n};\n\nstruct in6_pktinfo {\n  struct in6_addr ipi6_addr;\n  unsigned int ipi6_ifindex;\n};\n\nstruct ip6_mtuinfo {\n  struct sockaddr_in6 ip6m_"
+    "addr;\n  uint32_t ip6m_mtu;\n};\n\nint bindresvport(int fd, struct sockaddr_in *address);\nint bindresvport_sa(int fd, struct sockaddr *address);\n\n#endif\n";
+
+// own/sys/darwin-arm64/netinet/tcp.h
+static const char libc_files_text_376[] = "#ifndef _WCC_DARWIN_NETINET_TCP_H\n#define _WCC_DARWIN_NETINET_TCP_H\n\n#include <sys/types.h>\n\n#define TCP_NODELAY           0x01\n#define TCP_MAXSEG            0x02\n#define TCP_NOPUSH            0x04\n#d"
+    "efine TCP_NOOPT             0x08\n#define TCP_KEEPALIVE         0x10\n#define TCP_CONNECTIONTIMEOUT 0x20\n#define TCP_RXT_CONNDROPTIME  0x80\n#define TCP_RXT_FINDROP       0x100\n#define TCP_KEEPINTVL     "
+    "    0x101\n#define TCP_KEEPCNT           0x102\n#define TCP_SENDMOREACKS      0x103\n#define TCP_ENABLE_ECN        0x104\n#define TCP_FASTOPEN          0x105\n#define TCP_CONNECTION_INFO   0x106\n#define TC"
+    "P_NOTSENT_LOWAT     0x201\n\n#define TCP_MSS          512\n#define TCP_MAXWIN       65535\n#define TCP_MAX_WINSHIFT 14\n\n#define TH_FIN  0x01\n#define TH_SYN  0x02\n#define TH_RST  0x04\n#define TH_PUSH 0x08\n"
+    "#define TH_ACK  0x10\n#define TH_URG  0x20\n#define TH_ECE  0x40\n#define TH_CWR  0x80\n\ntypedef uint32_t tcp_seq;\n\nstruct tcphdr {\n  unsigned short th_sport;\n  unsigned short th_dport;\n  tcp_seq th_seq;\n"
+    "  tcp_seq th_ack;\n  unsigned int th_x2 : 4;\n  unsigned int th_off : 4;\n  unsigned char th_flags;\n  unsigned short th_win;\n  unsigned short th_sum;\n  unsigned short th_urp;\n};\n\n#define TCPCI_OPT_TIMEST"
+    "AMPS 0x00000001\n#define TCPCI_OPT_SACK       0x00000002\n#define TCPCI_OPT_WSCALE     0x00000004\n#define TCPCI_OPT_ECN        0x00000008\n\n#define TCPCI_FLAG_LOSSRECOVERY        0x00000001\n#define TCPCI"
+    "_FLAG_REORDERING_DETECTED 0x00000002\n\nstruct tcp_connection_info {\n  uint8_t tcpi_state;\n  uint8_t tcpi_snd_wscale;\n  uint8_t tcpi_rcv_wscale;\n  uint8_t __pad1;\n  uint32_t tcpi_options;\n  uint32_t tcp"
+    "i_flags;\n  uint32_t tcpi_rto;\n  uint32_t tcpi_maxseg;\n  uint32_t tcpi_snd_ssthresh;\n  uint32_t tcpi_snd_cwnd;\n  uint32_t tcpi_snd_wnd;\n  uint32_t tcpi_snd_sbbytes;\n  uint32_t tcpi_rcv_wnd;\n  uint32_t "
+    "tcpi_rttcur;\n  uint32_t tcpi_srtt;\n  uint32_t tcpi_rttvar;\n  uint32_t tcpi_tfo_cookie_req : 1;\n  uint32_t tcpi_tfo_cookie_rcv : 1;\n  uint32_t tcpi_tfo_syn_loss : 1;\n  uint32_t tcpi_tfo_syn_data_sent :"
+    " 1;\n  uint32_t tcpi_tfo_syn_data_acked : 1;\n  uint32_t tcpi_tfo_syn_data_rcv : 1;\n  uint32_t tcpi_tfo_cookie_req_rcv : 1;\n  uint32_t tcpi_tfo_cookie_sent : 1;\n  uint32_t tcpi_tfo_cookie_invalid : 1;\n "
+    " uint32_t tcpi_tfo_cookie_wrong : 1;\n  uint32_t tcpi_tfo_no_cookie_rcv : 1;\n  uint32_t tcpi_tfo_heuristics_disable : 1;\n  uint32_t tcpi_tfo_send_blackhole : 1;\n  uint32_t tcpi_tfo_recv_blackhole : 1;\n"
+    "  uint32_t tcpi_tfo_onebyte_proxy : 1;\n  uint32_t __pad2 : 17;\n  uint64_t tcpi_txpackets;\n  uint64_t tcpi_txbytes;\n  uint64_t tcpi_txretransmitbytes;\n  uint64_t tcpi_rxpackets;\n  uint64_t tcpi_rxbytes"
+    ";\n  uint64_t tcpi_rxoutoforderbytes;\n  uint64_t tcpi_txretransmitpackets;\n};\n\n#endif\n";
 
 // own/sys/darwin-arm64/poll.h
-static const char libc_files_text_360[] = "#ifndef _WCC_DARWIN_POLL_H\n#define _WCC_DARWIN_POLL_H\n\ntypedef unsigned int nfds_t;\n\nstruct pollfd {\n  int fd;\n  short events;\n  short revents;\n};\n\n#define POLLIN     0x0001\n#define POLLPRI    0x0002\n"
+static const char libc_files_text_377[] = "#ifndef _WCC_DARWIN_POLL_H\n#define _WCC_DARWIN_POLL_H\n\ntypedef unsigned int nfds_t;\n\nstruct pollfd {\n  int fd;\n  short events;\n  short revents;\n};\n\n#define POLLIN     0x0001\n#define POLLPRI    0x0002\n"
     "#define POLLOUT    0x0004\n#define POLLERR    0x0008\n#define POLLHUP    0x0010\n#define POLLNVAL   0x0020\n#define POLLRDNORM 0x0040\n#define POLLRDBAND 0x0080\n#define POLLWRNORM POLLOUT\n#define POLLWRBAN"
     "D 0x0100\n\nint poll(struct pollfd *fds, nfds_t count, int timeout);\n\n#endif\n";
 
 // own/sys/darwin-arm64/pthread.h
-static const char libc_files_text_361[] = "#ifndef _WCC_DARWIN_PTHREAD_H\n#define _WCC_DARWIN_PTHREAD_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <sched.h>\n\ntypedef struct _opaque_pthread_t *pthread_t;\ntypedef unsigned long pthread_key"
+static const char libc_files_text_378[] = "#ifndef _WCC_DARWIN_PTHREAD_H\n#define _WCC_DARWIN_PTHREAD_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <sched.h>\n\ntypedef struct _opaque_pthread_t *pthread_t;\ntypedef unsigned long pthread_key"
     "_t;\n\ntypedef struct _opaque_pthread_attr_t {\n  long __sig;\n  char __opaque[56];\n} pthread_attr_t;\n\ntypedef struct _opaque_pthread_mutex_t {\n  long __sig;\n  char __opaque[56];\n} pthread_mutex_t;\n\ntyped"
     "ef struct _opaque_pthread_mutexattr_t {\n  long __sig;\n  char __opaque[8];\n} pthread_mutexattr_t;\n\ntypedef struct _opaque_pthread_cond_t {\n  long __sig;\n  char __opaque[40];\n} pthread_cond_t;\n\ntypedef "
     "struct _opaque_pthread_condattr_t {\n  long __sig;\n  char __opaque[8];\n} pthread_condattr_t;\n\ntypedef struct _opaque_pthread_rwlock_t {\n  long __sig;\n  char __opaque[192];\n} pthread_rwlock_t;\n\ntypedef "
@@ -5722,17 +5906,46 @@ static const char libc_files_text_361[] = "#ifndef _WCC_DARWIN_PTHREAD_H\n#defin
     "r *name);\nint pthread_main_np(void);\nint pthread_threadid_np(pthread_t thread, unsigned long long *id);\nsize_t pthread_get_stacksize_np(pthread_t thread);\nvoid *pthread_get_stackaddr_np(pthread_t thre"
     "ad);\n\n#endif\n";
 
+// own/sys/darwin-arm64/pwd.h
+static const char libc_files_text_379[] = "#ifndef _WCC_DARWIN_PWD_H\n#define _WCC_DARWIN_PWD_H\n\n#include <sys/types.h>\n\nstruct passwd {\n  char *pw_name;\n  char *pw_passwd;\n  uid_t pw_uid;\n  gid_t pw_gid;\n  time_t pw_change;\n  char *pw_class;\n "
+    " char *pw_gecos;\n  char *pw_dir;\n  char *pw_shell;\n  time_t pw_expire;\n};\n\nstruct passwd *getpwuid(uid_t uid);\nstruct passwd *getpwnam(const char *name);\nint getpwuid_r(uid_t uid, struct passwd *entry"
+    ", char *buf, size_t size, struct passwd **result);\nint getpwnam_r(const char *name, struct passwd *entry, char *buf, size_t size, struct passwd **result);\nstruct passwd *getpwent(void);\nvoid setpwent("
+    "void);\nvoid endpwent(void);\n\n#endif\n";
+
+// own/sys/darwin-arm64/regex.h
+static const char libc_files_text_380[] = "#ifndef _WCC_DARWIN_REGEX_H\n#define _WCC_DARWIN_REGEX_H\n\n#include <sys/types.h>\n\ntypedef off_t regoff_t;\n\ntypedef struct {\n  int re_magic;\n  size_t re_nsub;\n  const char *re_endp;\n  struct re_guts *re"
+    "_g;\n} regex_t;\n\ntypedef struct {\n  regoff_t rm_so;\n  regoff_t rm_eo;\n} regmatch_t;\n\n#define REG_BASIC    0000\n#define REG_EXTENDED 0001\n#define REG_ICASE    0002\n#define REG_NOSUB    0004\n#define REG_"
+    "NEWLINE  0010\n#define REG_NOSPEC   0020\n#define REG_LITERAL  REG_NOSPEC\n#define REG_PEND     0040\n#define REG_MINIMAL  0100\n#define REG_UNGREEDY REG_MINIMAL\n#define REG_ENHANCED 0400\n\n#define REG_NOTB"
+    "OL   00001\n#define REG_NOTEOL   00002\n#define REG_STARTEND 00004\n\n#define REG_ENOSYS   (-1)\n#define REG_NOMATCH  1\n#define REG_BADPAT   2\n#define REG_ECOLLATE 3\n#define REG_ECTYPE   4\n#define REG_EESC"
+    "APE  5\n#define REG_ESUBREG  6\n#define REG_EBRACK   7\n#define REG_EPAREN   8\n#define REG_EBRACE   9\n#define REG_BADBR    10\n#define REG_ERANGE   11\n#define REG_ESPACE   12\n#define REG_BADRPT   13\n#defi"
+    "ne REG_EMPTY    14\n#define REG_ASSERT   15\n#define REG_INVARG   16\n#define REG_ILLSEQ   17\n\nint regcomp(regex_t *restrict regex, const char *restrict pattern, int flags);\nint regexec(const regex_t *re"
+    "strict regex, const char *restrict text, size_t count,\n            regmatch_t matches[restrict], int flags);\nsize_t regerror(int error, const regex_t *restrict regex, char *restrict buf, size_t size);"
+    "\nvoid regfree(regex_t *regex);\n\n#endif\n";
+
 // own/sys/darwin-arm64/sched.h
-static const char libc_files_text_362[] = "#ifndef _WCC_DARWIN_SCHED_H\n#define _WCC_DARWIN_SCHED_H\n\n#define SCHED_OTHER 1\n#define SCHED_RR    2\n#define SCHED_FIFO  4\n\nstruct sched_param {\n  int sched_priority;\n  char __opaque[4];\n};\n\nint sched"
+static const char libc_files_text_381[] = "#ifndef _WCC_DARWIN_SCHED_H\n#define _WCC_DARWIN_SCHED_H\n\n#define SCHED_OTHER 1\n#define SCHED_RR    2\n#define SCHED_FIFO  4\n\nstruct sched_param {\n  int sched_priority;\n  char __opaque[4];\n};\n\nint sched"
     "_yield(void);\nint sched_get_priority_min(int policy);\nint sched_get_priority_max(int policy);\n\n#endif\n";
 
+// own/sys/darwin-arm64/search.h
+static const char libc_files_text_382[] = "#ifndef _WCC_DARWIN_SEARCH_H\n#define _WCC_DARWIN_SEARCH_H\n\n#include <stddef.h>\n\ntypedef struct entry {\n  char *key;\n  void *data;\n} ENTRY;\n\ntypedef enum { FIND, ENTER } ACTION;\ntypedef enum { preorder"
+    ", postorder, endorder, leaf } VISIT;\n\nint hcreate(size_t count);\nvoid hdestroy(void);\nENTRY *hsearch(ENTRY item, ACTION action);\n\nvoid *tsearch(const void *key, void **root, int (*compare)(const void "
+    "*, const void *));\nvoid *tfind(const void *key, void *const *root, int (*compare)(const void *, const void *));\nvoid *tdelete(const void *restrict key, void **restrict root,\n              int (*compar"
+    "e)(const void *, const void *));\nvoid twalk(const void *root, void (*visit)(const void *, VISIT, int));\n\nvoid *lfind(const void *key, const void *base, size_t *count, size_t size,\n            int (*co"
+    "mpare)(const void *, const void *));\nvoid *lsearch(const void *key, void *base, size_t *count, size_t size,\n              int (*compare)(const void *, const void *));\n\nvoid insque(void *element, void "
+    "*after);\nvoid remque(void *element);\n\n#endif\n";
+
+// own/sys/darwin-arm64/semaphore.h
+static const char libc_files_text_383[] = "#ifndef _WCC_DARWIN_SEMAPHORE_H\n#define _WCC_DARWIN_SEMAPHORE_H\n\n#include <sys/types.h>\n\ntypedef int sem_t;\n\n#define SEM_VALUE_MAX 32767\n#define SEM_FAILED    ((sem_t *)-1)\n\nsem_t *sem_open(const char"
+    " *name, int flags, ...);\nint sem_close(sem_t *semaphore);\nint sem_unlink(const char *name);\nint sem_wait(sem_t *semaphore);\nint sem_trywait(sem_t *semaphore);\nint sem_post(sem_t *semaphore);\nint sem_i"
+    "nit(sem_t *semaphore, int shared, unsigned int value);\nint sem_destroy(sem_t *semaphore);\nint sem_getvalue(sem_t *restrict semaphore, int *restrict value);\n\n#endif\n";
+
 // own/sys/darwin-arm64/setjmp.h
-static const char libc_files_text_363[] = "#ifndef _WCC_DARWIN_SETJMP_H\n#define _WCC_DARWIN_SETJMP_H\n\n#if defined(__aarch64__)\ntypedef int jmp_buf[48];\ntypedef int sigjmp_buf[49];\n#else\ntypedef int jmp_buf[37];\ntypedef int sigjmp_buf[38];\n#end"
+static const char libc_files_text_384[] = "#ifndef _WCC_DARWIN_SETJMP_H\n#define _WCC_DARWIN_SETJMP_H\n\n#if defined(__aarch64__)\ntypedef int jmp_buf[48];\ntypedef int sigjmp_buf[49];\n#else\ntypedef int jmp_buf[37];\ntypedef int sigjmp_buf[38];\n#end"
     "if\n\nint setjmp(jmp_buf env);\n_Noreturn void longjmp(jmp_buf env, int value);\nint _setjmp(jmp_buf env);\n_Noreturn void _longjmp(jmp_buf env, int value);\nint sigsetjmp(sigjmp_buf env, int save_mask);\n_N"
     "oreturn void siglongjmp(sigjmp_buf env, int value);\n\n#endif\n";
 
 // own/sys/darwin-arm64/signal.h
-static const char libc_files_text_364[] = "#ifndef _WCC_DARWIN_SIGNAL_H\n#define _WCC_DARWIN_SIGNAL_H\n\n#include <sys/types.h>\n\ntypedef int sig_atomic_t;\ntypedef unsigned int sigset_t;\ntypedef void (*sig_t)(int);\ntypedef struct _opaque_pthread_t"
+static const char libc_files_text_385[] = "#ifndef _WCC_DARWIN_SIGNAL_H\n#define _WCC_DARWIN_SIGNAL_H\n\n#include <sys/types.h>\n\ntypedef int sig_atomic_t;\ntypedef unsigned int sigset_t;\ntypedef void (*sig_t)(int);\ntypedef struct _opaque_pthread_t"
     " *pthread_t;\n\n#define SIGHUP    1\n#define SIGINT    2\n#define SIGQUIT   3\n#define SIGILL    4\n#define SIGTRAP   5\n#define SIGABRT   6\n#define SIGIOT    SIGABRT\n#define SIGEMT    7\n#define SIGFPE    8\n"
     "#define SIGKILL   9\n#define SIGBUS    10\n#define SIGSEGV   11\n#define SIGSYS    12\n#define SIGPIPE   13\n#define SIGALRM   14\n#define SIGTERM   15\n#define SIGURG    16\n#define SIGSTOP   17\n#define SIGT"
     "STP   18\n#define SIGCONT   19\n#define SIGCHLD   20\n#define SIGTTIN   21\n#define SIGTTOU   22\n#define SIGIO     23\n#define SIGXCPU   24\n#define SIGXFSZ   25\n#define SIGVTALRM 26\n#define SIGPROF   27\n#d"
@@ -5751,8 +5964,24 @@ static const char libc_files_text_364[] = "#ifndef _WCC_DARWIN_SIGNAL_H\n#define
     "ict action, struct sigaction *restrict old);\nint sigaltstack(const stack_t *restrict stack, stack_t *restrict old);\nint siginterrupt(int sig, int flag);\nint pthread_kill(pthread_t thread, int sig);\nin"
     "t pthread_sigmask(int how, const sigset_t *set, sigset_t *old);\nvoid psignal(int sig, const char *message);\n\n#endif\n";
 
+// own/sys/darwin-arm64/spawn.h
+static const char libc_files_text_386[] = "#ifndef _WCC_DARWIN_SPAWN_H\n#define _WCC_DARWIN_SPAWN_H\n\n#include <sys/types.h>\n#include <signal.h>\n\ntypedef void *posix_spawnattr_t;\ntypedef void *posix_spawn_file_actions_t;\n\n#define POSIX_SPAWN_RES"
+    "ETIDS        0x0001\n#define POSIX_SPAWN_SETPGROUP       0x0002\n#define POSIX_SPAWN_SETSIGDEF       0x0004\n#define POSIX_SPAWN_SETSIGMASK      0x0008\n#define POSIX_SPAWN_SETEXEC         0x0040\n#define "
+    "POSIX_SPAWN_START_SUSPENDED 0x0080\n#define POSIX_SPAWN_SETSID          0x0400\n#define POSIX_SPAWN_CLOEXEC_DEFAULT 0x4000\n\nint posix_spawn(pid_t *restrict pid, const char *restrict path,\n              "
+    "  const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *restrict attributes,\n                char *const argv[restrict], char *const envp[restrict]);\nint posix_spawnp(pid_t *restrict pid"
+    ", const char *restrict file,\n                 const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *restrict attributes,\n                 char *const argv[restrict], char *const envp[res"
+    "trict]);\n\nint posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions);\nint posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions);\nint posix_spawn_file_actions_addopen(posix_"
+    "spawn_file_actions_t *restrict actions, int fd,\n                                     const char *restrict path, int flags, mode_t mode);\nint posix_spawn_file_actions_addclose(posix_spawn_file_actions_"
+    "t *actions, int fd);\nint posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int from, int to);\nint posix_spawn_file_actions_addinherit_np(posix_spawn_file_actions_t *actions, int fd"
+    ");\nint posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *restrict path);\nint posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *actions, int fd);\n\nin"
+    "t posix_spawnattr_init(posix_spawnattr_t *attributes);\nint posix_spawnattr_destroy(posix_spawnattr_t *attributes);\nint posix_spawnattr_getflags(const posix_spawnattr_t *restrict attributes, short *res"
+    "trict flags);\nint posix_spawnattr_setflags(posix_spawnattr_t *attributes, short flags);\nint posix_spawnattr_getpgroup(const posix_spawnattr_t *restrict attributes, pid_t *restrict group);\nint posix_sp"
+    "awnattr_setpgroup(posix_spawnattr_t *attributes, pid_t group);\nint posix_spawnattr_getsigmask(const posix_spawnattr_t *restrict attributes, sigset_t *restrict mask);\nint posix_spawnattr_setsigmask(pos"
+    "ix_spawnattr_t *restrict attributes, const sigset_t *restrict mask);\nint posix_spawnattr_getsigdefault(const posix_spawnattr_t *restrict attributes, sigset_t *restrict set);\nint posix_spawnattr_setsig"
+    "default(posix_spawnattr_t *restrict attributes, const sigset_t *restrict set);\n\n#endif\n";
+
 // own/sys/darwin-arm64/stdint.h
-static const char libc_files_text_365[] = "#ifndef _WCC_DARWIN_STDINT_H\n#define _WCC_DARWIN_STDINT_H\n\ntypedef signed char int8_t;\ntypedef short int16_t;\ntypedef int int32_t;\ntypedef long long int64_t;\n\ntypedef unsigned char uint8_t;\ntypedef un"
+static const char libc_files_text_387[] = "#ifndef _WCC_DARWIN_STDINT_H\n#define _WCC_DARWIN_STDINT_H\n\ntypedef signed char int8_t;\ntypedef short int16_t;\ntypedef int int32_t;\ntypedef long long int64_t;\n\ntypedef unsigned char uint8_t;\ntypedef un"
     "signed short uint16_t;\ntypedef unsigned int uint32_t;\ntypedef unsigned long long uint64_t;\n\ntypedef int8_t int_least8_t;\ntypedef int16_t int_least16_t;\ntypedef int32_t int_least32_t;\ntypedef int64_t i"
     "nt_least64_t;\n\ntypedef uint8_t uint_least8_t;\ntypedef uint16_t uint_least16_t;\ntypedef uint32_t uint_least32_t;\ntypedef uint64_t uint_least64_t;\n\ntypedef int8_t int_fast8_t;\ntypedef int16_t int_fast16"
     "_t;\ntypedef int32_t int_fast32_t;\ntypedef int64_t int_fast64_t;\n\ntypedef uint8_t uint_fast8_t;\ntypedef uint16_t uint_fast16_t;\ntypedef uint32_t uint_fast32_t;\ntypedef uint64_t uint_fast64_t;\n\ntypedef "
@@ -5769,7 +5998,7 @@ static const char libc_files_text_365[] = "#ifndef _WCC_DARWIN_STDINT_H\n#define
     "c\n#define UINT16_C(c) c\n#define UINT32_C(c) c ## U\n#define UINT64_C(c) c ## ULL\n\n#define INTMAX_C(c)  c ## L\n#define UINTMAX_C(c) c ## UL\n\n#endif\n";
 
 // own/sys/darwin-arm64/stdio.h
-static const char libc_files_text_366[] = "#ifndef _WCC_DARWIN_STDIO_H\n#define _WCC_DARWIN_STDIO_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\ntypedef long ssize_t;\ntypedef long long off_t;\ntypedef long long fpos_t;\ntypedef struct __sFILE FILE;\n"
+static const char libc_files_text_388[] = "#ifndef _WCC_DARWIN_STDIO_H\n#define _WCC_DARWIN_STDIO_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\ntypedef long ssize_t;\ntypedef long long off_t;\ntypedef long long fpos_t;\ntypedef struct __sFILE FILE;\n"
     "\n#define EOF          (-1)\n#define BUFSIZ       1024\n#define FILENAME_MAX 1024\n#define FOPEN_MAX    20\n#define TMP_MAX      308915776\n#define L_tmpnam     1024\n#define L_ctermid    1024\n#define P_tmpd"
     "ir     \"/var/tmp/\"\n\n#define _IOFBF 0\n#define _IOLBF 1\n#define _IONBF 2\n\n#ifndef SEEK_SET\n#define SEEK_SET 0\n#define SEEK_CUR 1\n#define SEEK_END 2\n#endif\n\nextern FILE *__stdinp;\nextern FILE *__stdoutp;"
     "\nextern FILE *__stderrp;\n#define stdin  __stdinp\n#define stdout __stdoutp\n#define stderr __stderrp\n\nint remove(const char *path);\nint rename(const char *from, const char *to);\nint renameat(int fromfd,"
@@ -5794,7 +6023,7 @@ static const char libc_files_text_366[] = "#ifndef _WCC_DARWIN_STDIO_H\n#define 
     "estrict stream);\nssize_t getdelim(char **restrict line, size_t *restrict capacity, int delimiter, FILE *restrict stream);\n\n#endif\n";
 
 // own/sys/darwin-arm64/stdlib.h
-static const char libc_files_text_367[] = "#ifndef _WCC_DARWIN_STDLIB_H\n#define _WCC_DARWIN_STDLIB_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <alloca.h>\n\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n#define RAND_MAX 0x7fffffff\n#defin"
+static const char libc_files_text_389[] = "#ifndef _WCC_DARWIN_STDLIB_H\n#define _WCC_DARWIN_STDLIB_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <alloca.h>\n\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n#define RAND_MAX 0x7fffffff\n#defin"
     "e MB_CUR_MAX (___mb_cur_max())\n\ntypedef struct { int quot, rem; } div_t;\ntypedef struct { long quot, rem; } ldiv_t;\ntypedef struct { long long quot, rem; } lldiv_t;\n\nint ___mb_cur_max(void);\n\nvoid *ma"
     "lloc(size_t size);\nvoid *calloc(size_t count, size_t size);\nvoid *realloc(void *ptr, size_t size);\nvoid *aligned_alloc(size_t alignment, size_t size);\nint posix_memalign(void **memptr, size_t alignmen"
     "t, size_t size);\nvoid *reallocf(void *ptr, size_t size);\nvoid *valloc(size_t size);\nvoid free(void *ptr);\n\n_Noreturn void abort(void);\n_Noreturn void exit(int status);\n_Noreturn void quick_exit(int st"
@@ -5815,7 +6044,7 @@ static const char libc_files_text_367[] = "#ifndef _WCC_DARWIN_STDLIB_H\n#define
     "lags);\nint grantpt(int fd);\nint unlockpt(int fd);\nchar *ptsname(int fd);\n\n#endif\n";
 
 // own/sys/darwin-arm64/string.h
-static const char libc_files_text_368[] = "#ifndef _WCC_DARWIN_STRING_H\n#define _WCC_DARWIN_STRING_H\n\n#include <stddef.h>\n#include <strings.h>\n\nvoid *memcpy(void *restrict dest, const void *restrict src, size_t n);\nvoid *memmove(void *dest, co"
+static const char libc_files_text_390[] = "#ifndef _WCC_DARWIN_STRING_H\n#define _WCC_DARWIN_STRING_H\n\n#include <stddef.h>\n#include <strings.h>\n\nvoid *memcpy(void *restrict dest, const void *restrict src, size_t n);\nvoid *memmove(void *dest, co"
     "nst void *src, size_t n);\nvoid *memset(void *s, int c, size_t n);\nint memcmp(const void *s1, const void *s2, size_t n);\nint memset_s(void *s, size_t size, int c, size_t n);\nvoid *memchr(const void *s,"
     " int c, size_t n);\nvoid *memccpy(void *restrict dest, const void *restrict src, int c, size_t n);\nvoid *memmem(const void *haystack, size_t haystacklen,\n             const void *needle, size_t needlel"
     "en);\n\nchar *strcpy(char *restrict dest, const char *restrict src);\nchar *strncpy(char *restrict dest, const char *restrict src, size_t n);\nchar *stpcpy(char *restrict dest, const char *restrict src);\n"
@@ -5829,24 +6058,48 @@ static const char libc_files_text_368[] = "#ifndef _WCC_DARWIN_STRING_H\n#define
     "onst char *restrict src, size_t size);\n\n#endif\n";
 
 // own/sys/darwin-arm64/strings.h
-static const char libc_files_text_369[] = "#ifndef _WCC_DARWIN_STRINGS_H\n#define _WCC_DARWIN_STRINGS_H\n\n#include <stddef.h>\n\nint strcasecmp(const char *s1, const char *s2);\nint strncasecmp(const char *s1, const char *s2, size_t n);\nint ffs(int"
+static const char libc_files_text_391[] = "#ifndef _WCC_DARWIN_STRINGS_H\n#define _WCC_DARWIN_STRINGS_H\n\n#include <stddef.h>\n\nint strcasecmp(const char *s1, const char *s2);\nint strncasecmp(const char *s1, const char *s2, size_t n);\nint ffs(int"
     " i);\nint ffsl(long i);\nint ffsll(long long i);\nint fls(int i);\nint flsl(long i);\nint flsll(long long i);\nvoid bzero(void *s, size_t n);\nvoid bcopy(const void *src, void *dest, size_t n);\nint bcmp(cons"
     "t void *s1, const void *s2, size_t n);\nchar *index(const char *s, int c);\nchar *rindex(const char *s, int c);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/errno.h
-static const char libc_files_text_370[] = "#include <errno.h>\n";
+static const char libc_files_text_392[] = "#include <errno.h>\n";
+
+// own/sys/darwin-arm64/sys/event.h
+static const char libc_files_text_393[] = "#ifndef _WCC_DARWIN_SYS_EVENT_H\n#define _WCC_DARWIN_SYS_EVENT_H\n\n#include <sys/types.h>\n#include <bits/timespec.h>\n\n#define EVFILT_READ     (-1)\n#define EVFILT_WRITE    (-2)\n#define EVFILT_AIO      (-"
+    "3)\n#define EVFILT_VNODE    (-4)\n#define EVFILT_PROC     (-5)\n#define EVFILT_SIGNAL   (-6)\n#define EVFILT_TIMER    (-7)\n#define EVFILT_MACHPORT (-8)\n#define EVFILT_FS       (-9)\n#define EVFILT_USER    "
+    " (-10)\n#define EVFILT_EXCEPT   (-15)\n\n#define EV_ADD            0x0001\n#define EV_DELETE         0x0002\n#define EV_ENABLE         0x0004\n#define EV_DISABLE        0x0008\n#define EV_ONESHOT        0x00"
+    "10\n#define EV_CLEAR          0x0020\n#define EV_RECEIPT        0x0040\n#define EV_DISPATCH       0x0080\n#define EV_UDATA_SPECIFIC 0x0100\n#define EV_ERROR          0x4000\n#define EV_EOF            0x8000"
+    "\n\n#define NOTE_TRIGGER    0x01000000\n#define NOTE_FFNOP      0x00000000\n#define NOTE_FFAND      0x40000000\n#define NOTE_FFOR       0x80000000\n#define NOTE_FFCOPY     0xc0000000\n#define NOTE_FFCTRLMASK"
+    " 0xc0000000\n#define NOTE_FFLAGSMASK 0x00ffffff\n\n#define NOTE_LOWAT 0x00000001\n#define NOTE_OOB   0x00000002\n\n#define NOTE_DELETE  0x00000001\n#define NOTE_WRITE   0x00000002\n#define NOTE_EXTEND  0x0000"
+    "0004\n#define NOTE_ATTRIB  0x00000008\n#define NOTE_LINK    0x00000010\n#define NOTE_RENAME  0x00000020\n#define NOTE_REVOKE  0x00000040\n#define NOTE_FUNLOCK 0x00000100\n\n#define NOTE_EXIT       0x80000000"
+    "\n#define NOTE_FORK       0x40000000\n#define NOTE_EXEC       0x20000000\n#define NOTE_SIGNAL     0x08000000\n#define NOTE_EXITSTATUS 0x04000000\n\n#define NOTE_SECONDS    0x00000001\n#define NOTE_USECONDS  "
+    " 0x00000002\n#define NOTE_NSECONDS   0x00000004\n#define NOTE_ABSOLUTE   0x00000008\n#define NOTE_LEEWAY     0x00000010\n#define NOTE_CRITICAL   0x00000020\n#define NOTE_BACKGROUND 0x00000040\n\n#define KEVE"
+    "NT_FLAG_NONE         0x000000\n#define KEVENT_FLAG_IMMEDIATE    0x000001\n#define KEVENT_FLAG_ERROR_EVENTS 0x000002\n\n#pragma pack(push, 4)\nstruct kevent {\n  uintptr_t ident;\n  int16_t filter;\n  uint16_t"
+    " flags;\n  uint32_t fflags;\n  intptr_t data;\n  void *udata;\n};\n#pragma pack(pop)\n\nstruct kevent64_s {\n  uint64_t ident;\n  int16_t filter;\n  uint16_t flags;\n  uint32_t fflags;\n  int64_t data;\n  uint64_t"
+    " udata;\n  uint64_t ext[2];\n};\n\n#define EV_SET(event, identifier, event_filter, event_flags, filter_flags, filter_data, user_data) \\\n  ((void)(*(event) = (struct kevent){ \\\n      (identifier), (event_f"
+    "ilter), (event_flags), (filter_flags), (filter_data), (user_data)}))\n#define EV_SET64(event, identifier, event_filter, event_flags, filter_flags, filter_data, user_data, ext0, ext1) \\\n  ((void)(*(even"
+    "t) = (struct kevent64_s){ \\\n      (identifier), (event_filter), (event_flags), (filter_flags), (filter_data), (user_data), {(ext0), (ext1)}}))\n\nint kqueue(void);\nint kevent(int queue, const struct kev"
+    "ent *changes, int change_count, struct kevent *events,\n           int event_count, const struct timespec *timeout);\nint kevent64(int queue, const struct kevent64_s *changes, int change_count, struct k"
+    "event64_s *events,\n             int event_count, unsigned int flags, const struct timespec *timeout);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/fcntl.h
-static const char libc_files_text_371[] = "#include <fcntl.h>\n";
+static const char libc_files_text_394[] = "#include <fcntl.h>\n";
 
 // own/sys/darwin-arm64/sys/ioctl.h
-static const char libc_files_text_372[] = "#ifndef _WCC_DARWIN_SYS_IOCTL_H\n#define _WCC_DARWIN_SYS_IOCTL_H\n\nstruct winsize {\n  unsigned short ws_row;\n  unsigned short ws_col;\n  unsigned short ws_xpixel;\n  unsigned short ws_ypixel;\n};\n\n#define "
-    "FIOCLEX    0x20006601\n#define FIONCLEX   0x20006602\n#define FIONREAD   0x4004667fUL\n#define FIONBIO    0x8004667eUL\n#define FIOASYNC   0x8004667dUL\n#define TIOCSCTTY  0x20007461\n#define TIOCNOTTY  0x2"
-    "0007471\n#define TIOCGPGRP  0x40047477UL\n#define TIOCSPGRP  0x80047476UL\n#define TIOCOUTQ   0x40047473UL\n#define TIOCSTI    0x80017472UL\n#define TIOCGWINSZ 0x40087468UL\n#define TIOCSWINSZ 0x80087467UL\n"
-    "\nint ioctl(int fd, unsigned long request, ...);\n\n#endif\n";
+static const char libc_files_text_395[] = "#ifndef _WCC_DARWIN_SYS_IOCTL_H\n#define _WCC_DARWIN_SYS_IOCTL_H\n\n#include <sys/ttycom.h>\n\n#define FIOCLEX   0x20006601\n#define FIONCLEX  0x20006602\n#define FIONREAD  0x4004667fUL\n#define FIONBIO   0x8"
+    "004667eUL\n#define FIOASYNC  0x8004667dUL\n#define FIOSETOWN 0x8004667cUL\n#define FIOGETOWN 0x4004667bUL\n\n#define SIOCATMARK     0x40047307UL\n#define SIOCSPGRP      0x80047308UL\n#define SIOCGPGRP      0"
+    "x40047309UL\n#define SIOCSIFADDR    0x8020690cUL\n#define SIOCSIFFLAGS   0x80206910UL\n#define SIOCGIFFLAGS   0xc0206911UL\n#define SIOCSIFNETMASK 0x80206916UL\n#define SIOCGIFMETRIC  0xc0206917UL\n#define "
+    "SIOCGIFADDR    0xc0206921UL\n#define SIOCGIFDSTADDR 0xc0206922UL\n#define SIOCGIFBRDADDR 0xc0206923UL\n#define SIOCGIFCONF    0xc00c6924UL\n#define SIOCGIFNETMASK 0xc0206925UL\n#define SIOCADDMULTI   0x802"
+    "06931UL\n#define SIOCDELMULTI   0x80206932UL\n#define SIOCGIFMTU     0xc0206933UL\n#define SIOCSIFMTU     0x80206934UL\n\nint ioctl(int fd, unsigned long request, ...);\n\n#endif\n";
+
+// own/sys/darwin-arm64/sys/ipc.h
+static const char libc_files_text_396[] = "#ifndef _WCC_DARWIN_SYS_IPC_H\n#define _WCC_DARWIN_SYS_IPC_H\n\n#include <sys/types.h>\n\nstruct ipc_perm {\n  uid_t uid;\n  gid_t gid;\n  uid_t cuid;\n  gid_t cgid;\n  mode_t mode;\n  unsigned short _seq;\n  key"
+    "_t _key;\n};\n\n#define IPC_CREAT   001000\n#define IPC_EXCL    002000\n#define IPC_NOWAIT  004000\n#define IPC_PRIVATE ((key_t)0)\n#define IPC_RMID    0\n#define IPC_SET     1\n#define IPC_STAT    2\n\nkey_t ft"
+    "ok(const char *path, int project);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/mman.h
-static const char libc_files_text_373[] = "#ifndef _WCC_DARWIN_SYS_MMAN_H\n#define _WCC_DARWIN_SYS_MMAN_H\n\n#include <sys/types.h>\n\n#define PROT_NONE  0x00\n#define PROT_READ  0x01\n#define PROT_WRITE 0x02\n#define PROT_EXEC  0x04\n\n#define MAP_FILE"
+static const char libc_files_text_397[] = "#ifndef _WCC_DARWIN_SYS_MMAN_H\n#define _WCC_DARWIN_SYS_MMAN_H\n\n#include <sys/types.h>\n\n#define PROT_NONE  0x00\n#define PROT_READ  0x01\n#define PROT_WRITE 0x02\n#define PROT_EXEC  0x04\n\n#define MAP_FILE"
     "      0x0000\n#define MAP_SHARED    0x0001\n#define MAP_PRIVATE   0x0002\n#define MAP_FIXED     0x0010\n#define MAP_NORESERVE 0x0040\n#define MAP_NOCACHE   0x0400\n#define MAP_JIT       0x0800\n#define MAP_A"
     "NON      0x1000\n#define MAP_ANONYMOUS MAP_ANON\n#define MAP_FAILED    ((void *)-1)\n\n#define MS_ASYNC      0x0001\n#define MS_INVALIDATE 0x0002\n#define MS_SYNC       0x0010\n\n#define MADV_NORMAL     0\n#de"
     "fine MADV_RANDOM     1\n#define MADV_SEQUENTIAL 2\n#define MADV_WILLNEED   3\n#define MADV_DONTNEED   4\n#define MADV_FREE       5\n\n#define POSIX_MADV_NORMAL     0\n#define POSIX_MADV_RANDOM     1\n#define "
@@ -5855,34 +6108,87 @@ static const char libc_files_text_373[] = "#ifndef _WCC_DARWIN_SYS_MMAN_H\n#defi
     "ength, int advice);\nint mlock(const void *addr, size_t length);\nint munlock(const void *addr, size_t length);\nint shm_open(const char *name, int flags, ...);\nint shm_unlink(const char *name);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/param.h
-static const char libc_files_text_374[] = "#ifndef _WCC_DARWIN_SYS_PARAM_H\n#define _WCC_DARWIN_SYS_PARAM_H\n\n#include <limits.h>\n#include <sys/types.h>\n\n#define NBBY           8\n#define DEV_BSIZE      512\n#define MAXPATHLEN     PATH_MAX\n#define"
+static const char libc_files_text_398[] = "#ifndef _WCC_DARWIN_SYS_PARAM_H\n#define _WCC_DARWIN_SYS_PARAM_H\n\n#include <limits.h>\n#include <sys/types.h>\n\n#define NBBY           8\n#define DEV_BSIZE      512\n#define MAXPATHLEN     PATH_MAX\n#define"
     " MAXHOSTNAMELEN 256\n#define MAXSYMLINKS    32\n#define NOFILE         256\n\n#ifndef MIN\n#define MIN(a, b) ((a) < (b) ? (a) : (b))\n#endif\n#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#endif\n\n#de"
     "fine howmany(x, y) (((x) % (y)) == 0 ? (x) / (y) : (x) / (y) + 1)\n#define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))\n#define powerof2(x)   ((((x) - 1) & (x)) == 0)\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/poll.h
-static const char libc_files_text_375[] = "#include <poll.h>\n";
+static const char libc_files_text_399[] = "#include <poll.h>\n";
+
+// own/sys/darwin-arm64/sys/random.h
+static const char libc_files_text_400[] = "#ifndef _WCC_DARWIN_SYS_RANDOM_H\n#define _WCC_DARWIN_SYS_RANDOM_H\n\n#include <stddef.h>\n\nint getentropy(void *buf, size_t size);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/resource.h
-static const char libc_files_text_376[] = "#ifndef _WCC_DARWIN_SYS_RESOURCE_H\n#define _WCC_DARWIN_SYS_RESOURCE_H\n\n#include <sys/types.h>\n#include <bits/timeval.h>\n\ntypedef unsigned long long rlim_t;\n\n#define RLIM_INFINITY  ((rlim_t)0x7ffffffff"
+static const char libc_files_text_401[] = "#ifndef _WCC_DARWIN_SYS_RESOURCE_H\n#define _WCC_DARWIN_SYS_RESOURCE_H\n\n#include <sys/types.h>\n#include <bits/timeval.h>\n\ntypedef unsigned long long rlim_t;\n\n#define RLIM_INFINITY  ((rlim_t)0x7ffffffff"
     "fffffff)\n#define RLIM_SAVED_MAX RLIM_INFINITY\n#define RLIM_SAVED_CUR RLIM_INFINITY\n\nstruct rlimit {\n  rlim_t rlim_cur;\n  rlim_t rlim_max;\n};\n\nstruct rusage {\n  struct timeval ru_utime;\n  struct timeva"
     "l ru_stime;\n  long ru_maxrss;\n  long ru_ixrss;\n  long ru_idrss;\n  long ru_isrss;\n  long ru_minflt;\n  long ru_majflt;\n  long ru_nswap;\n  long ru_inblock;\n  long ru_oublock;\n  long ru_msgsnd;\n  long ru_"
-    "msgrcv;\n  long ru_nsignals;\n  long ru_nvcsw;\n  long ru_nivcsw;\n};\n\n#define RUSAGE_SELF     0\n#define RUSAGE_CHILDREN (-1)\n\n#define RLIMIT_CPU     0\n#define RLIMIT_FSIZE   1\n#define RLIMIT_DATA    2\n#d"
-    "efine RLIMIT_STACK   3\n#define RLIMIT_CORE    4\n#define RLIMIT_AS      5\n#define RLIMIT_RSS     RLIMIT_AS\n#define RLIMIT_MEMLOCK 6\n#define RLIMIT_NPROC   7\n#define RLIMIT_NOFILE  8\n#define RLIM_NLIMIT"
-    "S   9\n\n#define PRIO_PROCESS 0\n#define PRIO_PGRP    1\n#define PRIO_USER    2\n#define PRIO_MIN     (-20)\n#define PRIO_MAX     20\n\nint getrlimit(int resource, struct rlimit *limit);\nint setrlimit(int res"
-    "ource, const struct rlimit *limit);\nint getrusage(int who, struct rusage *usage);\nint getpriority(int which, id_t who);\nint setpriority(int which, id_t who, int priority);\n\n#endif\n";
+    "msgrcv;\n  long ru_nsignals;\n  long ru_nvcsw;\n  long ru_nivcsw;\n};\n\ntypedef void *rusage_info_t;\n\n#define RUSAGE_INFO_V4 4\n\nstruct rusage_info_v4 {\n  uint8_t ri_uuid[16];\n  uint64_t ri_user_time;\n  uin"
+    "t64_t ri_system_time;\n  uint64_t ri_pkg_idle_wkups;\n  uint64_t ri_interrupt_wkups;\n  uint64_t ri_pageins;\n  uint64_t ri_wired_size;\n  uint64_t ri_resident_size;\n  uint64_t ri_phys_footprint;\n  uint64_"
+    "t ri_proc_start_abstime;\n  uint64_t ri_proc_exit_abstime;\n  uint64_t ri_child_user_time;\n  uint64_t ri_child_system_time;\n  uint64_t ri_child_pkg_idle_wkups;\n  uint64_t ri_child_interrupt_wkups;\n  uin"
+    "t64_t ri_child_pageins;\n  uint64_t ri_child_elapsed_abstime;\n  uint64_t ri_diskio_bytesread;\n  uint64_t ri_diskio_byteswritten;\n  uint64_t ri_cpu_time_qos_default;\n  uint64_t ri_cpu_time_qos_maintenan"
+    "ce;\n  uint64_t ri_cpu_time_qos_background;\n  uint64_t ri_cpu_time_qos_utility;\n  uint64_t ri_cpu_time_qos_legacy;\n  uint64_t ri_cpu_time_qos_user_initiated;\n  uint64_t ri_cpu_time_qos_user_interactive"
+    ";\n  uint64_t ri_billed_system_time;\n  uint64_t ri_serviced_system_time;\n  uint64_t ri_logical_writes;\n  uint64_t ri_lifetime_max_phys_footprint;\n  uint64_t ri_instructions;\n  uint64_t ri_cycles;\n  uin"
+    "t64_t ri_billed_energy;\n  uint64_t ri_serviced_energy;\n  uint64_t ri_interval_max_phys_footprint;\n  uint64_t ri_runnable_time;\n};\n\n#define RUSAGE_SELF     0\n#define RUSAGE_CHILDREN (-1)\n\n#define RLIMI"
+    "T_CPU     0\n#define RLIMIT_FSIZE   1\n#define RLIMIT_DATA    2\n#define RLIMIT_STACK   3\n#define RLIMIT_CORE    4\n#define RLIMIT_AS      5\n#define RLIMIT_RSS     RLIMIT_AS\n#define RLIMIT_MEMLOCK 6\n#defi"
+    "ne RLIMIT_NPROC   7\n#define RLIMIT_NOFILE  8\n#define RLIM_NLIMITS   9\n\n#define PRIO_PROCESS 0\n#define PRIO_PGRP    1\n#define PRIO_USER    2\n#define PRIO_MIN     (-20)\n#define PRIO_MAX     20\n\nint getr"
+    "limit(int resource, struct rlimit *limit);\nint setrlimit(int resource, const struct rlimit *limit);\nint getrusage(int who, struct rusage *usage);\nint getpriority(int which, id_t who);\nint setpriority("
+    "int which, id_t who, int priority);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/select.h
-static const char libc_files_text_377[] = "#ifndef _WCC_DARWIN_SYS_SELECT_H\n#define _WCC_DARWIN_SYS_SELECT_H\n\n#include <bits/timespec.h>\n#include <bits/timeval.h>\n\n#define FD_SETSIZE 1024\n#define NFDBITS    32UL\n\ntypedef struct fd_set {\n  int "
+static const char libc_files_text_402[] = "#ifndef _WCC_DARWIN_SYS_SELECT_H\n#define _WCC_DARWIN_SYS_SELECT_H\n\n#include <bits/timespec.h>\n#include <bits/timeval.h>\n\n#define FD_SETSIZE 1024\n#define NFDBITS    32UL\n\ntypedef struct fd_set {\n  int "
     "fds_bits[FD_SETSIZE / NFDBITS];\n} fd_set;\n\n#define FD_ZERO(set)     ((void)__builtin_memset((set), 0, sizeof(*(set))))\n#define FD_SET(fd, set)  ((void)((set)->fds_bits[(fd) / NFDBITS] |= (int)(1U << ("
     "(fd) % NFDBITS))))\n#define FD_CLR(fd, set)  ((void)((set)->fds_bits[(fd) / NFDBITS] &= (int)~(1U << ((fd) % NFDBITS))))\n#define FD_ISSET(fd, set) ((int)((unsigned int)(set)->fds_bits[(fd) / NFDBITS] >"
     "> ((fd) % NFDBITS) & 1U))\n#define FD_COPY(from, to) ((void)(*(to) = *(from)))\n\n#if defined(__x86_64__)\n#define select select$1050\n#endif\n\nint select(int nfds, fd_set *restrict readfds, fd_set *restric"
     "t writefds,\n           fd_set *restrict exceptfds, struct timeval *restrict timeout);\n\n#endif\n";
 
+// own/sys/darwin-arm64/sys/sem.h
+static const char libc_files_text_403[] = "#ifndef _WCC_DARWIN_SYS_SEM_H\n#define _WCC_DARWIN_SYS_SEM_H\n\n#include <sys/ipc.h>\n\n#pragma pack(push, 4)\nstruct semid_ds {\n  struct ipc_perm sem_perm;\n  int32_t sem_base;\n  unsigned short sem_nsems;\n "
+    " time_t sem_otime;\n  int32_t sem_pad1;\n  time_t sem_ctime;\n  int32_t sem_pad2;\n  int32_t sem_pad3[4];\n};\n#pragma pack(pop)\n\nstruct sembuf {\n  unsigned short sem_num;\n  short sem_op;\n  short sem_flg;\n}"
+    ";\n\nunion semun {\n  int val;\n  struct semid_ds *buf;\n  unsigned short *array;\n};\n\n#define GETNCNT  3\n#define GETPID   4\n#define GETVAL   5\n#define GETALL   6\n#define GETZCNT  7\n#define SETVAL   8\n#defi"
+    "ne SETALL   9\n#define SEM_UNDO 010000\n#define SEM_A    0200\n#define SEM_R    0400\n\nint semget(key_t key, int count, int flags);\nint semop(int id, struct sembuf *operations, size_t count);\nint semctl(i"
+    "nt id, int number, int command, ...);\n\n#endif\n";
+
+// own/sys/darwin-arm64/sys/shm.h
+static const char libc_files_text_404[] = "#ifndef _WCC_DARWIN_SYS_SHM_H\n#define _WCC_DARWIN_SYS_SHM_H\n\n#include <sys/ipc.h>\n\ntypedef unsigned short shmatt_t;\n\n#define SHM_RDONLY 010000\n#define SHM_RND    020000\n#define SHM_R      000400\n#defi"
+    "ne SHM_W      000200\n#if defined(__aarch64__)\n#define SHMLBA 16384\n#else\n#define SHMLBA 4096\n#endif\n\n#pragma pack(push, 4)\nstruct shmid_ds {\n  struct ipc_perm shm_perm;\n  size_t shm_segsz;\n  pid_t shm"
+    "_lpid;\n  pid_t shm_cpid;\n  shmatt_t shm_nattch;\n  time_t shm_atime;\n  time_t shm_dtime;\n  time_t shm_ctime;\n  void *shm_internal;\n};\n#pragma pack(pop)\n\nint shmget(key_t key, size_t size, int flags);\nv"
+    "oid *shmat(int id, const void *address, int flags);\nint shmdt(const void *address);\nint shmctl(int id, int command, struct shmid_ds *buf);\n\n#endif\n";
+
 // own/sys/darwin-arm64/sys/signal.h
-static const char libc_files_text_378[] = "#include <signal.h>\n";
+static const char libc_files_text_405[] = "#include <signal.h>\n";
+
+// own/sys/darwin-arm64/sys/socket.h
+static const char libc_files_text_406[] = "#ifndef _WCC_DARWIN_SYS_SOCKET_H\n#define _WCC_DARWIN_SYS_SOCKET_H\n\n#include <sys/types.h>\n#include <sys/uio.h>\n\ntypedef unsigned char sa_family_t;\ntypedef uint32_t socklen_t;\n\n#define SOCK_STREAM     "
+    "1\n#define SOCK_DGRAM      2\n#define SOCK_RAW        3\n#define SOCK_RDM        4\n#define SOCK_SEQPACKET  5\n#define SOCK_MAXADDRLEN 255\n\n#define SOL_SOCKET 0xffff\n#define SOMAXCONN  128\n\n#define SO_DEBU"
+    "G               0x0001\n#define SO_ACCEPTCONN          0x0002\n#define SO_REUSEADDR           0x0004\n#define SO_KEEPALIVE           0x0008\n#define SO_DONTROUTE           0x0010\n#define SO_BROADCAST     "
+    "      0x0020\n#define SO_USELOOPBACK         0x0040\n#define SO_LINGER              0x0080\n#define SO_LINGER_SEC          0x1080\n#define SO_OOBINLINE           0x0100\n#define SO_REUSEPORT           0x02"
+    "00\n#define SO_TIMESTAMP           0x0400\n#define SO_TIMESTAMP_MONOTONIC 0x0800\n#define SO_SNDBUF              0x1001\n#define SO_RCVBUF              0x1002\n#define SO_SNDLOWAT            0x1003\n#define"
+    " SO_RCVLOWAT            0x1004\n#define SO_SNDTIMEO            0x1005\n#define SO_RCVTIMEO            0x1006\n#define SO_ERROR               0x1007\n#define SO_TYPE                0x1008\n#define SO_NREAD "
+    "              0x1020\n#define SO_NOSIGPIPE           0x1022\n#define SO_NWRITE              0x1024\n#define SO_REUSESHAREUID       0x1025\n#define SO_RANDOMPORT          0x1082\n\n#define AF_UNSPEC    0\n#de"
+    "fine AF_UNIX      1\n#define AF_LOCAL     AF_UNIX\n#define AF_INET      2\n#define AF_SNA       11\n#define AF_APPLETALK 16\n#define AF_ROUTE     17\n#define AF_LINK      18\n#define AF_IPX       23\n#define "
+    "AF_INET6     30\n#define AF_SYSTEM    32\n#define AF_PPP       34\n#define AF_UTUN      38\n#define AF_VSOCK     40\n\n#define PF_UNSPEC    AF_UNSPEC\n#define PF_UNIX      AF_UNIX\n#define PF_LOCAL     AF_LOC"
+    "AL\n#define PF_INET      AF_INET\n#define PF_SNA       AF_SNA\n#define PF_APPLETALK AF_APPLETALK\n#define PF_ROUTE     AF_ROUTE\n#define PF_LINK      AF_LINK\n#define PF_IPX       AF_IPX\n#define PF_INET6   "
+    "  AF_INET6\n#define PF_SYSTEM    AF_SYSTEM\n#define PF_PPP       AF_PPP\n#define PF_UTUN      AF_UTUN\n#define PF_VSOCK     AF_VSOCK\n\n#define MSG_OOB       0x1\n#define MSG_PEEK      0x2\n#define MSG_DONTRO"
+    "UTE 0x4\n#define MSG_EOR       0x8\n#define MSG_TRUNC     0x10\n#define MSG_CTRUNC    0x20\n#define MSG_WAITALL   0x40\n#define MSG_DONTWAIT  0x80\n#define MSG_EOF       0x100\n#define MSG_NOSIGNAL  0x80000\n"
+    "\n#define SHUT_RD   0\n#define SHUT_WR   1\n#define SHUT_RDWR 2\n\n#define SCM_RIGHTS              0x01\n#define SCM_TIMESTAMP           0x02\n#define SCM_CREDS               0x03\n#define SCM_TIMESTAMP_MONOT"
+    "ONIC 0x04\n\nstruct linger {\n  int l_onoff;\n  int l_linger;\n};\n\nstruct sockaddr {\n  uint8_t sa_len;\n  sa_family_t sa_family;\n  char sa_data[14];\n};\n\nstruct sockaddr_storage {\n  uint8_t ss_len;\n  sa_fami"
+    "ly_t ss_family;\n  char __ss_pad1[6];\n  int64_t __ss_align;\n  char __ss_pad2[112];\n};\n\nstruct msghdr {\n  void *msg_name;\n  socklen_t msg_namelen;\n  struct iovec *msg_iov;\n  int msg_iovlen;\n  void *msg_"
+    "control;\n  socklen_t msg_controllen;\n  int msg_flags;\n};\n\nstruct cmsghdr {\n  socklen_t cmsg_len;\n  int cmsg_level;\n  int cmsg_type;\n};\n\nstruct sf_hdtr {\n  struct iovec *headers;\n  int hdr_cnt;\n  struc"
+    "t iovec *trailers;\n  int trl_cnt;\n};\n\n#define _WCC_CMSG_ALIGN(size) (((size_t)(size) + 3) & ~(size_t)3)\n#define _WCC_CMSG_END(header) ((char *)(header)->msg_control + (header)->msg_controllen)\n#define"
+    " _WCC_CMSG_AFTER(cmsg) ((char *)(cmsg) + _WCC_CMSG_ALIGN((cmsg)->cmsg_len))\n\n#define CMSG_LEN(size)   (_WCC_CMSG_ALIGN(sizeof(struct cmsghdr)) + (size))\n#define CMSG_SPACE(size) (_WCC_CMSG_ALIGN(sizeo"
+    "f(struct cmsghdr)) + _WCC_CMSG_ALIGN(size))\n#define CMSG_DATA(cmsg)  ((unsigned char *)(cmsg) + _WCC_CMSG_ALIGN(sizeof(struct cmsghdr)))\n#define CMSG_FIRSTHDR(header) \\\n  ((header)->msg_controllen < s"
+    "izeof(struct cmsghdr) ? (struct cmsghdr *)0 : (struct cmsghdr *)(header)->msg_control)\n#define CMSG_NXTHDR(header, cmsg) \\\n  ((cmsg) == (struct cmsghdr *)0 ? CMSG_FIRSTHDR(header) \\\n   : _WCC_CMSG_AFT"
+    "ER(cmsg) + sizeof(struct cmsghdr) > _WCC_CMSG_END(header) ? (struct cmsghdr *)0 \\\n   : (struct cmsghdr *)_WCC_CMSG_AFTER(cmsg))\n\nint socket(int domain, int type, int protocol);\nint socketpair(int doma"
+    "in, int type, int protocol, int *fds);\nint bind(int fd, const struct sockaddr *address, socklen_t size);\nint listen(int fd, int backlog);\nint accept(int fd, struct sockaddr *restrict address, socklen_"
+    "t *restrict size);\nint connect(int fd, const struct sockaddr *address, socklen_t size);\nint shutdown(int fd, int how);\nint sockatmark(int fd);\nint getpeername(int fd, struct sockaddr *restrict address"
+    ", socklen_t *restrict size);\nint getsockname(int fd, struct sockaddr *restrict address, socklen_t *restrict size);\nint getsockopt(int fd, int level, int option, void *restrict value, socklen_t *restri"
+    "ct size);\nint setsockopt(int fd, int level, int option, const void *value, socklen_t size);\nssize_t recv(int fd, void *buf, size_t size, int flags);\nssize_t recvfrom(int fd, void *buf, size_t size, in"
+    "t flags, struct sockaddr *restrict address,\n                 socklen_t *restrict address_size);\nssize_t recvmsg(int fd, struct msghdr *message, int flags);\nssize_t send(int fd, const void *buf, size_t"
+    " size, int flags);\nssize_t sendto(int fd, const void *buf, size_t size, int flags, const struct sockaddr *address,\n               socklen_t address_size);\nssize_t sendmsg(int fd, const struct msghdr *"
+    "message, int flags);\nint sendfile(int file, int socket, off_t offset, off_t *size, struct sf_hdtr *around, int flags);\n\n#endif\n";
 
 // own/sys/darwin-arm64/sys/stat.h
-static const char libc_files_text_379[] = "#ifndef _WCC_DARWIN_SYS_STAT_H\n#define _WCC_DARWIN_SYS_STAT_H\n\n#include <sys/types.h>\n#include <bits/timespec.h>\n\n#if defined(__x86_64__)\n#define stat stat$INODE64\n#define fstat fstat$INODE64\n#define "
+static const char libc_files_text_407[] = "#ifndef _WCC_DARWIN_SYS_STAT_H\n#define _WCC_DARWIN_SYS_STAT_H\n\n#include <sys/types.h>\n#include <bits/timespec.h>\n\n#if defined(__x86_64__)\n#define stat stat$INODE64\n#define fstat fstat$INODE64\n#define "
     "lstat lstat$INODE64\n#define fstatat fstatat$INODE64\n#endif\n\nstruct stat {\n  dev_t st_dev;\n  mode_t st_mode;\n  nlink_t st_nlink;\n  ino_t st_ino;\n  uid_t st_uid;\n  gid_t st_gid;\n  dev_t st_rdev;\n  struc"
     "t timespec st_atimespec;\n  struct timespec st_mtimespec;\n  struct timespec st_ctimespec;\n  struct timespec st_birthtimespec;\n  off_t st_size;\n  blkcnt_t st_blocks;\n  blksize_t st_blksize;\n  uint32_t s"
     "t_flags;\n  uint32_t st_gen;\n  int32_t st_lspare;\n  int64_t st_qspare[2];\n};\n\n#define st_atime     st_atimespec.tv_sec\n#define st_mtime     st_mtimespec.tv_sec\n#define st_ctime     st_ctimespec.tv_sec\n"
@@ -5897,15 +6203,41 @@ static const char libc_files_text_379[] = "#ifndef _WCC_DARWIN_SYS_STAT_H\n#defi
     "t mkfifo(const char *path, mode_t mode);\nint mknod(const char *path, mode_t mode, dev_t device);\nmode_t umask(mode_t mask);\nint utimensat(int dirfd, const char *path, const struct timespec times[2], i"
     "nt flags);\nint futimens(int fd, const struct timespec times[2]);\n\n#endif\n";
 
+// own/sys/darwin-arm64/sys/statvfs.h
+static const char libc_files_text_408[] = "#ifndef _WCC_DARWIN_SYS_STATVFS_H\n#define _WCC_DARWIN_SYS_STATVFS_H\n\n#include <sys/types.h>\n\nstruct statvfs {\n  unsigned long f_bsize;\n  unsigned long f_frsize;\n  fsblkcnt_t f_blocks;\n  fsblkcnt_t f_b"
+    "free;\n  fsblkcnt_t f_bavail;\n  fsfilcnt_t f_files;\n  fsfilcnt_t f_ffree;\n  fsfilcnt_t f_favail;\n  unsigned long f_fsid;\n  unsigned long f_flag;\n  unsigned long f_namemax;\n};\n\n#define ST_RDONLY 0x00000"
+    "001\n#define ST_NOSUID 0x00000002\n\nint statvfs(const char *restrict path, struct statvfs *restrict buf);\nint fstatvfs(int fd, struct statvfs *buf);\n\n#endif\n";
+
+// own/sys/darwin-arm64/sys/syslog.h
+static const char libc_files_text_409[] = "#include <syslog.h>\n";
+
+// own/sys/darwin-arm64/sys/termios.h
+static const char libc_files_text_410[] = "#include <termios.h>\n";
+
 // own/sys/darwin-arm64/sys/time.h
-static const char libc_files_text_380[] = "#ifndef _WCC_DARWIN_SYS_TIME_H\n#define _WCC_DARWIN_SYS_TIME_H\n\n#include <sys/types.h>\n#include <time.h>\n\nstruct timezone {\n  int tz_minuteswest;\n  int tz_dsttime;\n};\n\nstruct itimerval {\n  struct timev"
+static const char libc_files_text_411[] = "#ifndef _WCC_DARWIN_SYS_TIME_H\n#define _WCC_DARWIN_SYS_TIME_H\n\n#include <sys/types.h>\n#include <time.h>\n\nstruct timezone {\n  int tz_minuteswest;\n  int tz_dsttime;\n};\n\nstruct itimerval {\n  struct timev"
     "al it_interval;\n  struct timeval it_value;\n};\n\n#define ITIMER_REAL    0\n#define ITIMER_VIRTUAL 1\n#define ITIMER_PROF    2\n\n#define timerclear(tv)        ((tv)->tv_sec = (tv)->tv_usec = 0)\n#define time"
     "risset(tv)        ((tv)->tv_sec || (tv)->tv_usec)\n#define timercmp(a, b, op)    ((a)->tv_sec == (b)->tv_sec ? (a)->tv_usec op (b)->tv_usec : (a)->tv_sec op (b)->tv_sec)\n\nint gettimeofday(struct timeva"
     "l *restrict tv, void *restrict tz);\nint settimeofday(const struct timeval *tv, const struct timezone *tz);\nint getitimer(int which, struct itimerval *value);\nint setitimer(int which, const struct itim"
     "erval *restrict value, struct itimerval *restrict old);\nint utimes(const char *path, const struct timeval *times);\nint futimes(int fd, const struct timeval *times);\n\n#endif\n";
 
+// own/sys/darwin-arm64/sys/times.h
+static const char libc_files_text_412[] = "#ifndef _WCC_DARWIN_SYS_TIMES_H\n#define _WCC_DARWIN_SYS_TIMES_H\n\n#include <sys/types.h>\n\nstruct tms {\n  clock_t tms_utime;\n  clock_t tms_stime;\n  clock_t tms_cutime;\n  clock_t tms_cstime;\n};\n\nclock_t "
+    "times(struct tms *times);\n\n#endif\n";
+
+// own/sys/darwin-arm64/sys/ttycom.h
+static const char libc_files_text_413[] = "#ifndef _WCC_DARWIN_SYS_TTYCOM_H\n#define _WCC_DARWIN_SYS_TTYCOM_H\n\nstruct winsize {\n  unsigned short ws_row;\n  unsigned short ws_col;\n  unsigned short ws_xpixel;\n  unsigned short ws_ypixel;\n};\n\n#defin"
+    "e TIOCEXCL   0x2000740d\n#define TIOCNXCL   0x2000740e\n#define TIOCFLUSH  0x80047410UL\n#define TIOCGETA   0x40487413UL\n#define TIOCSETA   0x80487414UL\n#define TIOCSETAW  0x80487415UL\n#define TIOCSETAF "
+    " 0x80487416UL\n#define TIOCGETD   0x4004741aUL\n#define TIOCSETD   0x8004741bUL\n#define TIOCDRAIN  0x2000745e\n#define TIOCEXT    0x80047460UL\n#define TIOCSCTTY  0x20007461\n#define TIOCCONS   0x80047462U"
+    "L\n#define TIOCSWINSZ 0x80087467UL\n#define TIOCGWINSZ 0x40087468UL\n#define TIOCMGET   0x4004746aUL\n#define TIOCMBIC   0x8004746bUL\n#define TIOCMBIS   0x8004746cUL\n#define TIOCMSET   0x8004746dUL\n#defin"
+    "e TIOCSTART  0x2000746e\n#define TIOCSTOP   0x2000746f\n#define TIOCPKT    0x80047470UL\n#define TIOCNOTTY  0x20007471\n#define TIOCSTI    0x80017472UL\n#define TIOCOUTQ   0x40047473UL\n#define TIOCSPGRP  0"
+    "x80047476UL\n#define TIOCGPGRP  0x40047477UL\n#define TIOCCDTR   0x20007478\n#define TIOCSDTR   0x20007479\n#define TIOCCBRK   0x2000747a\n#define TIOCSBRK   0x2000747b\n\n#define TIOCM_LE  0001\n#define TIOC"
+    "M_DTR 0002\n#define TIOCM_RTS 0004\n#define TIOCM_ST  0010\n#define TIOCM_SR  0020\n#define TIOCM_CTS 0040\n#define TIOCM_CAR 0100\n#define TIOCM_CD  TIOCM_CAR\n#define TIOCM_RNG 0200\n#define TIOCM_RI  TIOCM"
+    "_RNG\n#define TIOCM_DSR 0400\n\n#define TIOCPKT_DATA       0x00\n#define TIOCPKT_FLUSHREAD  0x01\n#define TIOCPKT_FLUSHWRITE 0x02\n#define TIOCPKT_STOP       0x04\n#define TIOCPKT_START      0x08\n#define TIO"
+    "CPKT_NOSTOP     0x10\n#define TIOCPKT_DOSTOP     0x20\n#define TIOCPKT_IOCTL      0x40\n\n#endif\n";
+
 // own/sys/darwin-arm64/sys/types.h
-static const char libc_files_text_381[] = "#ifndef _WCC_DARWIN_SYS_TYPES_H\n#define _WCC_DARWIN_SYS_TYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <machine/endian.h>\n\ntypedef long ssize_t;\ntypedef long long off_t;\ntypedef long time_t"
+static const char libc_files_text_414[] = "#ifndef _WCC_DARWIN_SYS_TYPES_H\n#define _WCC_DARWIN_SYS_TYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <machine/endian.h>\n\ntypedef long ssize_t;\ntypedef long long off_t;\ntypedef long time_t"
     ";\ntypedef unsigned long clock_t;\n\ntypedef int pid_t;\ntypedef unsigned int uid_t;\ntypedef unsigned int gid_t;\ntypedef unsigned int id_t;\ntypedef int key_t;\ntypedef unsigned short mode_t;\ntypedef unsign"
     "ed short nlink_t;\ntypedef int dev_t;\ntypedef unsigned long long ino_t;\ntypedef int blksize_t;\ntypedef long long blkcnt_t;\ntypedef unsigned int fsblkcnt_t;\ntypedef unsigned int fsfilcnt_t;\ntypedef int "
     "suseconds_t;\ntypedef unsigned int useconds_t;\ntypedef int daddr_t;\ntypedef char *caddr_t;\n\ntypedef unsigned char u_char;\ntypedef unsigned short u_short;\ntypedef unsigned int u_int;\ntypedef unsigned lo"
@@ -5913,21 +6245,88 @@ static const char libc_files_text_381[] = "#ifndef _WCC_DARWIN_SYS_TYPES_H\n#def
     "4_t;\ntypedef long long quad_t;\ntypedef unsigned long long u_quad_t;\n\n#define major(device)       ((int)(((unsigned int)(device) >> 24) & 0xff))\n#define minor(device)       ((int)((device) & 0xffffff))"
     "\n#define makedev(high, low)  ((dev_t)(((high) << 24) | (low)))\n\n#include <sys/select.h>\n\n#endif\n";
 
+// own/sys/darwin-arm64/sys/ucontext.h
+static const char libc_files_text_415[] = "#ifndef _WCC_DARWIN_SYS_UCONTEXT_H\n#define _WCC_DARWIN_SYS_UCONTEXT_H\n\n#include <signal.h>\n\n#if defined(__aarch64__)\nstruct __darwin_arm_exception_state64 {\n  uint64_t __far;\n  uint32_t __esr;\n  uint3"
+    "2_t __exception;\n};\n\nstruct __darwin_arm_thread_state64 {\n  uint64_t __x[29];\n  uint64_t __fp;\n  uint64_t __lr;\n  uint64_t __sp;\n  uint64_t __pc;\n  uint32_t __cpsr;\n  uint32_t __pad;\n};\n\nstruct __darw"
+    "in_arm_neon_state64 {\n  __uint128_t __v[32];\n  uint32_t __fpsr;\n  uint32_t __fpcr;\n};\n\nstruct __darwin_mcontext64 {\n  struct __darwin_arm_exception_state64 __es;\n  struct __darwin_arm_thread_state64 _"
+    "_ss;\n  struct __darwin_arm_neon_state64 __ns;\n};\n\n#define __darwin_arm_thread_state64_get_pc(state) ((uintptr_t)(state).__pc)\n#define __darwin_arm_thread_state64_get_lr(state) ((uintptr_t)(state).__lr"
+    ")\n#define __darwin_arm_thread_state64_get_sp(state) ((uintptr_t)(state).__sp)\n#define __darwin_arm_thread_state64_get_fp(state) ((uintptr_t)(state).__fp)\n#define __darwin_arm_thread_state64_set_pc_fpt"
+    "r(state, function) ((void)((state).__pc = (uintptr_t)(function)))\n#define __darwin_arm_thread_state64_set_lr_fptr(state, function) ((void)((state).__lr = (uintptr_t)(function)))\n#define __darwin_arm_t"
+    "hread_state64_set_sp(state, address)       ((void)((state).__sp = (uintptr_t)(address)))\n#define __darwin_arm_thread_state64_set_fp(state, address)       ((void)((state).__fp = (uintptr_t)(address)))\n"
+    "#else\nstruct __darwin_x86_exception_state64 {\n  uint16_t __trapno;\n  uint16_t __cpu;\n  uint32_t __err;\n  uint64_t __faultvaddr;\n};\n\nstruct __darwin_x86_thread_state64 {\n  uint64_t __rax;\n  uint64_t __"
+    "rbx;\n  uint64_t __rcx;\n  uint64_t __rdx;\n  uint64_t __rdi;\n  uint64_t __rsi;\n  uint64_t __rbp;\n  uint64_t __rsp;\n  uint64_t __r8;\n  uint64_t __r9;\n  uint64_t __r10;\n  uint64_t __r11;\n  uint64_t __r12;"
+    "\n  uint64_t __r13;\n  uint64_t __r14;\n  uint64_t __r15;\n  uint64_t __rip;\n  uint64_t __rflags;\n  uint64_t __cs;\n  uint64_t __fs;\n  uint64_t __gs;\n};\n\nstruct __darwin_mmst_reg {\n  char __mmst_reg[10];\n "
+    " char __mmst_rsrv[6];\n};\n\nstruct __darwin_xmm_reg {\n  char __xmm_reg[16];\n};\n\nstruct __darwin_x86_float_state64 {\n  int __fpu_reserved[2];\n  uint16_t __fpu_fcw;\n  uint16_t __fpu_fsw;\n  uint8_t __fpu_f"
+    "tw;\n  uint8_t __fpu_rsrv1;\n  uint16_t __fpu_fop;\n  uint32_t __fpu_ip;\n  uint16_t __fpu_cs;\n  uint16_t __fpu_rsrv2;\n  uint32_t __fpu_dp;\n  uint16_t __fpu_ds;\n  uint16_t __fpu_rsrv3;\n  uint32_t __fpu_mx"
+    "csr;\n  uint32_t __fpu_mxcsrmask;\n  struct __darwin_mmst_reg __fpu_stmm0;\n  struct __darwin_mmst_reg __fpu_stmm1;\n  struct __darwin_mmst_reg __fpu_stmm2;\n  struct __darwin_mmst_reg __fpu_stmm3;\n  struc"
+    "t __darwin_mmst_reg __fpu_stmm4;\n  struct __darwin_mmst_reg __fpu_stmm5;\n  struct __darwin_mmst_reg __fpu_stmm6;\n  struct __darwin_mmst_reg __fpu_stmm7;\n  struct __darwin_xmm_reg __fpu_xmm0;\n  struct "
+    "__darwin_xmm_reg __fpu_xmm1;\n  struct __darwin_xmm_reg __fpu_xmm2;\n  struct __darwin_xmm_reg __fpu_xmm3;\n  struct __darwin_xmm_reg __fpu_xmm4;\n  struct __darwin_xmm_reg __fpu_xmm5;\n  struct __darwin_x"
+    "mm_reg __fpu_xmm6;\n  struct __darwin_xmm_reg __fpu_xmm7;\n  struct __darwin_xmm_reg __fpu_xmm8;\n  struct __darwin_xmm_reg __fpu_xmm9;\n  struct __darwin_xmm_reg __fpu_xmm10;\n  struct __darwin_xmm_reg __"
+    "fpu_xmm11;\n  struct __darwin_xmm_reg __fpu_xmm12;\n  struct __darwin_xmm_reg __fpu_xmm13;\n  struct __darwin_xmm_reg __fpu_xmm14;\n  struct __darwin_xmm_reg __fpu_xmm15;\n  char __fpu_rsrv4[96];\n  int __f"
+    "pu_reserved1;\n};\n\nstruct __darwin_mcontext64 {\n  struct __darwin_x86_exception_state64 __es;\n  struct __darwin_x86_thread_state64 __ss;\n  struct __darwin_x86_float_state64 __fs;\n};\n#endif\n\ntypedef str"
+    "uct __darwin_mcontext64 *mcontext_t;\n\ntypedef struct __darwin_ucontext {\n  int uc_onstack;\n  sigset_t uc_sigmask;\n  stack_t uc_stack;\n  struct __darwin_ucontext *uc_link;\n  size_t uc_mcsize;\n  struct "
+    "__darwin_mcontext64 *uc_mcontext;\n} ucontext_t;\n\n#endif\n";
+
 // own/sys/darwin-arm64/sys/uio.h
-static const char libc_files_text_382[] = "#ifndef _WCC_DARWIN_SYS_UIO_H\n#define _WCC_DARWIN_SYS_UIO_H\n\n#include <sys/types.h>\n\nstruct iovec {\n  void *iov_base;\n  size_t iov_len;\n};\n\nssize_t readv(int fd, const struct iovec *iov, int count);\ns"
+static const char libc_files_text_416[] = "#ifndef _WCC_DARWIN_SYS_UIO_H\n#define _WCC_DARWIN_SYS_UIO_H\n\n#include <sys/types.h>\n\nstruct iovec {\n  void *iov_base;\n  size_t iov_len;\n};\n\nssize_t readv(int fd, const struct iovec *iov, int count);\ns"
     "size_t writev(int fd, const struct iovec *iov, int count);\nssize_t preadv(int fd, const struct iovec *iov, int count, off_t offset);\nssize_t pwritev(int fd, const struct iovec *iov, int count, off_t o"
     "ffset);\n\n#endif\n";
 
+// own/sys/darwin-arm64/sys/un.h
+static const char libc_files_text_417[] = "#ifndef _WCC_DARWIN_SYS_UN_H\n#define _WCC_DARWIN_SYS_UN_H\n\ntypedef unsigned char sa_family_t;\n\nstruct sockaddr_un {\n  unsigned char sun_len;\n  sa_family_t sun_family;\n  char sun_path[104];\n};\n\n#define"
+    " SOL_LOCAL      0\n#define LOCAL_PEERCRED 0x001\n#define LOCAL_PEERPID  0x002\n#define LOCAL_PEEREPID 0x003\n\n#define SUN_LEN(address) (sizeof(*(address)) - sizeof((address)->sun_path) + strlen((address)-"
+    ">sun_path))\n\n#endif\n";
+
+// own/sys/darwin-arm64/sys/utsname.h
+static const char libc_files_text_418[] = "#ifndef _WCC_DARWIN_SYS_UTSNAME_H\n#define _WCC_DARWIN_SYS_UTSNAME_H\n\n#define _SYS_NAMELEN 256\n\nstruct utsname {\n  char sysname[_SYS_NAMELEN];\n  char nodename[_SYS_NAMELEN];\n  char release[_SYS_NAMELEN"
+    "];\n  char version[_SYS_NAMELEN];\n  char machine[_SYS_NAMELEN];\n};\n\nint uname(struct utsname *name);\n\n#endif\n";
+
 // own/sys/darwin-arm64/sys/wait.h
-static const char libc_files_text_383[] = "#ifndef _WCC_DARWIN_SYS_WAIT_H\n#define _WCC_DARWIN_SYS_WAIT_H\n\n#include <sys/types.h>\n#include <signal.h>\n#include <sys/resource.h>\n\ntypedef enum { P_ALL, P_PID, P_PGID } idtype_t;\n\n#define WNOHANG   "
+static const char libc_files_text_419[] = "#ifndef _WCC_DARWIN_SYS_WAIT_H\n#define _WCC_DARWIN_SYS_WAIT_H\n\n#include <sys/types.h>\n#include <signal.h>\n#include <sys/resource.h>\n\ntypedef enum { P_ALL, P_PID, P_PGID } idtype_t;\n\n#define WNOHANG   "
     " 0x01\n#define WUNTRACED  0x02\n#define WEXITED    0x04\n#define WSTOPPED   0x08\n#define WCONTINUED 0x10\n#define WNOWAIT    0x20\n#define WCOREFLAG  0x80\n\n#define _WCC_WSTATUS(s) ((s) & 0x7f)\n\n#define WEX"
     "ITSTATUS(s)  (((s) >> 8) & 0xff)\n#define WSTOPSIG(s)     ((int)((unsigned int)(s) >> 8))\n#define WTERMSIG(s)     _WCC_WSTATUS(s)\n#define WIFEXITED(s)    (_WCC_WSTATUS(s) == 0)\n#define WIFCONTINUED(s) "
     "(_WCC_WSTATUS(s) == 0x7f && WSTOPSIG(s) == SIGCONT)\n#define WIFSTOPPED(s)   (_WCC_WSTATUS(s) == 0x7f && WSTOPSIG(s) != SIGCONT)\n#define WIFSIGNALED(s)  (_WCC_WSTATUS(s) != 0x7f && _WCC_WSTATUS(s) != 0"
     ")\n#define WCOREDUMP(s)    ((s) & WCOREFLAG)\n\npid_t wait(int *status);\npid_t waitpid(pid_t pid, int *status, int options);\nint waitid(idtype_t type, id_t id, siginfo_t *info, int options);\npid_t wait3("
     "int *status, int options, struct rusage *usage);\npid_t wait4(pid_t pid, int *status, int options, struct rusage *usage);\n\n#endif\n";
 
+// own/sys/darwin-arm64/syslog.h
+static const char libc_files_text_420[] = "#ifndef _WCC_DARWIN_SYSLOG_H\n#define _WCC_DARWIN_SYSLOG_H\n\n#include <stdarg.h>\n\n#define LOG_EMERG   0\n#define LOG_ALERT   1\n#define LOG_CRIT    2\n#define LOG_ERR     3\n#define LOG_WARNING 4\n#define LO"
+    "G_NOTICE  5\n#define LOG_INFO    6\n#define LOG_DEBUG   7\n\n#define LOG_KERN     (0 << 3)\n#define LOG_USER     (1 << 3)\n#define LOG_MAIL     (2 << 3)\n#define LOG_DAEMON   (3 << 3)\n#define LOG_AUTH     (4"
+    " << 3)\n#define LOG_SYSLOG   (5 << 3)\n#define LOG_LPR      (6 << 3)\n#define LOG_NEWS     (7 << 3)\n#define LOG_UUCP     (8 << 3)\n#define LOG_CRON     (9 << 3)\n#define LOG_AUTHPRIV (10 << 3)\n#define LOG_"
+    "FTP      (11 << 3)\n#define LOG_LOCAL0   (16 << 3)\n#define LOG_LOCAL1   (17 << 3)\n#define LOG_LOCAL2   (18 << 3)\n#define LOG_LOCAL3   (19 << 3)\n#define LOG_LOCAL4   (20 << 3)\n#define LOG_LOCAL5   (21 <"
+    "< 3)\n#define LOG_LOCAL6   (22 << 3)\n#define LOG_LOCAL7   (23 << 3)\n\n#define LOG_PRIMASK 0x07\n#define LOG_FACMASK 0x03f8\n\n#define LOG_PRI(priority)               ((priority) & LOG_PRIMASK)\n#define LOG_"
+    "FAC(priority)               (((priority) & LOG_FACMASK) >> 3)\n#define LOG_MAKEPRI(facility, priority) ((facility) | (priority))\n#define LOG_MASK(priority)              (1 << (priority))\n#define LOG_UP"
+    "TO(priority)              ((1 << ((priority) + 1)) - 1)\n\n#define LOG_PID    0x01\n#define LOG_CONS   0x02\n#define LOG_ODELAY 0x04\n#define LOG_NDELAY 0x08\n#define LOG_NOWAIT 0x10\n#define LOG_PERROR 0x20"
+    "\n\n#define syslog syslog$DARWIN_EXTSN\n\nvoid openlog(const char *name, int options, int facility);\nvoid syslog(int priority, const char *format, ...);\nvoid vsyslog(int priority, const char *format, va_l"
+    "ist args);\nint setlogmask(int mask);\nvoid closelog(void);\n\n#endif\n";
+
+// own/sys/darwin-arm64/termios.h
+static const char libc_files_text_421[] = "#ifndef _WCC_DARWIN_TERMIOS_H\n#define _WCC_DARWIN_TERMIOS_H\n\n#include <sys/types.h>\n#include <sys/ttycom.h>\n\ntypedef unsigned long tcflag_t;\ntypedef unsigned char cc_t;\ntypedef unsigned long speed_t;\n"
+    "\n#define NCCS 20\n\nstruct termios {\n  tcflag_t c_iflag;\n  tcflag_t c_oflag;\n  tcflag_t c_cflag;\n  tcflag_t c_lflag;\n  cc_t c_cc[NCCS];\n  speed_t c_ispeed;\n  speed_t c_ospeed;\n};\n\n#define _POSIX_VDISABL"
+    "E ((unsigned char)'\\377')\n\n#define VEOF     0\n#define VEOL     1\n#define VEOL2    2\n#define VERASE   3\n#define VWERASE  4\n#define VKILL    5\n#define VREPRINT 6\n#define VINTR    8\n#define VQUIT    9\n#d"
+    "efine VSUSP    10\n#define VDSUSP   11\n#define VSTART   12\n#define VSTOP    13\n#define VLNEXT   14\n#define VDISCARD 15\n#define VMIN     16\n#define VTIME    17\n#define VSTATUS  18\n\n#define IGNBRK  0x000"
+    "00001\n#define BRKINT  0x00000002\n#define IGNPAR  0x00000004\n#define PARMRK  0x00000008\n#define INPCK   0x00000010\n#define ISTRIP  0x00000020\n#define INLCR   0x00000040\n#define IGNCR   0x00000080\n#defi"
+    "ne ICRNL   0x00000100\n#define IXON    0x00000200\n#define IXOFF   0x00000400\n#define IXANY   0x00000800\n#define IMAXBEL 0x00002000\n#define IUTF8   0x00004000\n\n#define OPOST  0x00000001\n#define ONLCR  0"
+    "x00000002\n#define OXTABS 0x00000004\n#define ONOEOT 0x00000008\n#define OCRNL  0x00000010\n#define ONOCR  0x00000020\n#define ONLRET 0x00000040\n#define OFILL  0x00000080\n#define OFDEL  0x00020000\n\n#define"
+    " NLDLY  0x00000300\n#define NL0    0x00000000\n#define NL1    0x00000100\n#define NL2    0x00000200\n#define NL3    0x00000300\n#define TABDLY 0x00000c04\n#define TAB0   0x00000000\n#define TAB1   0x00000400"
+    "\n#define TAB2   0x00000800\n#define TAB3   0x00000004\n#define CRDLY  0x00003000\n#define CR0    0x00000000\n#define CR1    0x00001000\n#define CR2    0x00002000\n#define CR3    0x00003000\n#define FFDLY  0x"
+    "00004000\n#define FF0    0x00000000\n#define FF1    0x00004000\n#define BSDLY  0x00008000\n#define BS0    0x00000000\n#define BS1    0x00008000\n#define VTDLY  0x00010000\n#define VT0    0x00000000\n#define V"
+    "T1    0x00010000\n\n#define CIGNORE    0x00000001\n#define CSIZE      0x00000300\n#define CS5        0x00000000\n#define CS6        0x00000100\n#define CS7        0x00000200\n#define CS8        0x00000300\n#d"
+    "efine CSTOPB     0x00000400\n#define CREAD      0x00000800\n#define PARENB     0x00001000\n#define PARODD     0x00002000\n#define HUPCL      0x00004000\n#define CLOCAL     0x00008000\n#define CCTS_OFLOW 0x0"
+    "0010000\n#define CRTS_IFLOW 0x00020000\n#define CRTSCTS    (CCTS_OFLOW | CRTS_IFLOW)\n#define CDTR_IFLOW 0x00040000\n#define CDSR_OFLOW 0x00080000\n#define CCAR_OFLOW 0x00100000\n#define MDMBUF     0x001000"
+    "00\n\n#define ECHOKE     0x00000001\n#define ECHOE      0x00000002\n#define ECHOK      0x00000004\n#define ECHO       0x00000008\n#define ECHONL     0x00000010\n#define ECHOPRT    0x00000020\n#define ECHOCTL "
+    "   0x00000040\n#define ISIG       0x00000080\n#define ICANON     0x00000100\n#define ALTWERASE  0x00000200\n#define IEXTEN     0x00000400\n#define EXTPROC    0x00000800\n#define TOSTOP     0x00400000\n#defin"
+    "e FLUSHO     0x00800000\n#define NOKERNINFO 0x02000000\n#define PENDIN     0x20000000\n#define NOFLSH     0x80000000\n\n#define TCSANOW   0\n#define TCSADRAIN 1\n#define TCSAFLUSH 2\n#define TCSASOFT  0x10\n\n#"
+    "define TCIFLUSH  1\n#define TCOFLUSH  2\n#define TCIOFLUSH 3\n#define TCOOFF    1\n#define TCOON     2\n#define TCIOFF    3\n#define TCION     4\n\n#define B0      0\n#define B50     50\n#define B75     75\n#def"
+    "ine B110    110\n#define B134    134\n#define B150    150\n#define B200    200\n#define B300    300\n#define B600    600\n#define B1200   1200\n#define B1800   1800\n#define B2400   2400\n#define B4800   4800\n"
+    "#define B7200   7200\n#define B9600   9600\n#define B14400  14400\n#define B19200  19200\n#define B28800  28800\n#define B38400  38400\n#define B57600  57600\n#define B76800  76800\n#define B115200 115200\n#de"
+    "fine B230400 230400\n#define EXTA    19200\n#define EXTB    38400\n\nint tcgetattr(int fd, struct termios *settings);\nint tcsetattr(int fd, int when, const struct termios *settings);\nint tcdrain(int fd);\n"
+    "int tcflow(int fd, int action);\nint tcflush(int fd, int queue);\nint tcsendbreak(int fd, int duration);\npid_t tcgetsid(int fd);\nspeed_t cfgetispeed(const struct termios *settings);\nspeed_t cfgetospeed("
+    "const struct termios *settings);\nint cfsetispeed(struct termios *settings, speed_t speed);\nint cfsetospeed(struct termios *settings, speed_t speed);\nint cfsetspeed(struct termios *settings, speed_t sp"
+    "eed);\nvoid cfmakeraw(struct termios *settings);\n\n#endif\n";
+
 // own/sys/darwin-arm64/time.h
-static const char libc_files_text_384[] = "#ifndef _WCC_DARWIN_TIME_H\n#define _WCC_DARWIN_TIME_H\n\n#include <stddef.h>\n#include <bits/timespec.h>\n\ntypedef unsigned long clock_t;\n\nstruct tm {\n  int tm_sec;\n  int tm_min;\n  int tm_hour;\n  int tm_m"
+static const char libc_files_text_422[] = "#ifndef _WCC_DARWIN_TIME_H\n#define _WCC_DARWIN_TIME_H\n\n#include <stddef.h>\n#include <bits/timespec.h>\n\ntypedef unsigned long clock_t;\n\nstruct tm {\n  int tm_sec;\n  int tm_min;\n  int tm_hour;\n  int tm_m"
     "day;\n  int tm_mon;\n  int tm_year;\n  int tm_wday;\n  int tm_yday;\n  int tm_isdst;\n  long tm_gmtoff;\n  char *tm_zone;\n};\n\n#define CLOCKS_PER_SEC ((clock_t)1000000)\n\ntypedef enum {\n  _CLOCK_REALTIME = 0,\n"
     "  _CLOCK_MONOTONIC_RAW = 4,\n  _CLOCK_MONOTONIC_RAW_APPROX = 5,\n  _CLOCK_MONOTONIC = 6,\n  _CLOCK_UPTIME_RAW = 8,\n  _CLOCK_UPTIME_RAW_APPROX = 9,\n  _CLOCK_PROCESS_CPUTIME_ID = 12,\n  _CLOCK_THREAD_CPUTIM"
     "E_ID = 16\n} clockid_t;\n\n#define CLOCK_REALTIME             _CLOCK_REALTIME\n#define CLOCK_MONOTONIC_RAW        _CLOCK_MONOTONIC_RAW\n#define CLOCK_MONOTONIC_RAW_APPROX _CLOCK_MONOTONIC_RAW_APPROX\n#defin"
@@ -5941,33 +6340,37 @@ static const char libc_files_text_384[] = "#ifndef _WCC_DARWIN_TIME_H\n#define _
     "id_t id, const struct timespec *ts);\nunsigned long long clock_gettime_nsec_np(clockid_t id);\nint nanosleep(const struct timespec *request, struct timespec *remain);\nvoid tzset(void);\n\n#endif\n";
 
 // own/sys/darwin-arm64/unistd.h
-static const char libc_files_text_385[] = "#ifndef _WCC_DARWIN_UNISTD_H\n#define _WCC_DARWIN_UNISTD_H\n\n#include <sys/types.h>\n\n#define STDIN_FILENO  0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n\n#define F_OK 0\n#define X_OK 1\n#define W_OK 2"
-    "\n#define R_OK 4\n\n#ifndef SEEK_SET\n#define SEEK_SET 0\n#define SEEK_CUR 1\n#define SEEK_END 2\n#endif\n\n#define F_ULOCK 0\n#define F_LOCK  1\n#define F_TLOCK 2\n#define F_TEST  3\n\n#define _POSIX_VERSION 20011"
-    "2L\n\n#define _SC_ARG_MAX           1\n#define _SC_CHILD_MAX         2\n#define _SC_CLK_TCK           3\n#define _SC_NGROUPS_MAX       4\n#define _SC_OPEN_MAX          5\n#define _SC_VERSION           8\n#def"
-    "ine _SC_LINE_MAX          15\n#define _SC_STREAM_MAX        26\n#define _SC_TZNAME_MAX        27\n#define _SC_PAGESIZE          29\n#define _SC_PAGE_SIZE         _SC_PAGESIZE\n#define _SC_IOV_MAX          "
-    " 56\n#define _SC_NPROCESSORS_CONF  57\n#define _SC_NPROCESSORS_ONLN  58\n#define _SC_GETGR_R_SIZE_MAX  70\n#define _SC_GETPW_R_SIZE_MAX  71\n#define _SC_HOST_NAME_MAX     72\n#define _SC_LOGIN_NAME_MAX    7"
-    "3\n#define _SC_MONOTONIC_CLOCK   74\n#define _SC_THREADS           96\n#define _SC_TTY_NAME_MAX      101\n#define _SC_SYMLOOP_MAX       120\n#define _SC_PHYS_PAGES        200\n\n#define _PC_LINK_MAX         "
-    "1\n#define _PC_MAX_CANON        2\n#define _PC_MAX_INPUT        3\n#define _PC_NAME_MAX         4\n#define _PC_PATH_MAX         5\n#define _PC_PIPE_BUF         6\n#define _PC_CHOWN_RESTRICTED 7\n#define _PC_"
-    "NO_TRUNC         8\n#define _PC_VDISABLE         9\n\nextern char **environ;\nextern char *optarg;\nextern int optind;\nextern int opterr;\nextern int optopt;\nextern int optreset;\n\nssize_t read(int fd, void "
-    "*buf, size_t count);\nssize_t write(int fd, const void *buf, size_t count);\nssize_t pread(int fd, void *buf, size_t count, off_t offset);\nssize_t pwrite(int fd, const void *buf, size_t count, off_t off"
-    "set);\nint close(int fd);\noff_t lseek(int fd, off_t offset, int whence);\nint ftruncate(int fd, off_t length);\nint truncate(const char *path, off_t length);\nint fsync(int fd);\nvoid sync(void);\nint lockf"
-    "(int fd, int function, off_t size);\n\nint pipe(int fds[2]);\nint dup(int fd);\nint dup2(int from, int to);\nint isatty(int fd);\nchar *ttyname(int fd);\nint ttyname_r(int fd, char *buf, size_t size);\n\nint a"
-    "ccess(const char *path, int mode);\nint faccessat(int dirfd, const char *path, int mode, int flags);\nint chdir(const char *path);\nint fchdir(int fd);\nint chroot(const char *path);\nchar *getcwd(char *bu"
-    "f, size_t size);\nint chown(const char *path, uid_t owner, gid_t group);\nint fchown(int fd, uid_t owner, gid_t group);\nint lchown(const char *path, uid_t owner, gid_t group);\n\nint unlink(const char *pa"
-    "th);\nint unlinkat(int dirfd, const char *path, int flags);\nint rmdir(const char *path);\nint link(const char *from, const char *to);\nint linkat(int fromfd, const char *from, int tofd, const char *to, i"
-    "nt flags);\nint symlink(const char *target, const char *path);\nint symlinkat(const char *target, int dirfd, const char *path);\nssize_t readlink(const char *restrict path, char *restrict buf, size_t siz"
-    "e);\nssize_t readlinkat(int dirfd, const char *path, char *buf, size_t size);\n\npid_t getpid(void);\npid_t getppid(void);\npid_t getpgrp(void);\npid_t getpgid(pid_t pid);\npid_t getsid(pid_t pid);\nint setpg"
-    "id(pid_t pid, pid_t group);\npid_t setsid(void);\npid_t tcgetpgrp(int fd);\nint tcsetpgrp(int fd, pid_t group);\nuid_t getuid(void);\nuid_t geteuid(void);\ngid_t getgid(void);\ngid_t getegid(void);\nint setui"
-    "d(uid_t uid);\nint seteuid(uid_t uid);\nint setgid(gid_t gid);\nint setegid(gid_t gid);\nint getgroups(int count, gid_t groups[]);\nchar *getlogin(void);\nint getlogin_r(char *buf, size_t size);\n\npid_t fork"
-    "(void);\nint execl(const char *path, const char *arg, ...);\nint execle(const char *path, const char *arg, ...);\nint execlp(const char *file, const char *arg, ...);\nint execv(const char *path, char *con"
-    "st argv[]);\nint execve(const char *path, char *const argv[], char *const envp[]);\nint execvp(const char *file, char *const argv[]);\n_Noreturn void _exit(int status);\n\nunsigned int alarm(unsigned int s"
-    "econds);\nunsigned int sleep(unsigned int seconds);\nint usleep(useconds_t microseconds);\nint pause(void);\nint nice(int increment);\n\nlong sysconf(int name);\nlong pathconf(const char *path, int name);\nlo"
-    "ng fpathconf(int fd, int name);\nsize_t confstr(int name, char *buf, size_t size);\nint gethostname(char *name, size_t size);\nint sethostname(const char *name, int size);\nint getpagesize(void);\nint getd"
-    "tablesize(void);\nint getentropy(void *buf, size_t size);\nint getopt(int argc, char *const argv[], const char *options);\nint mkstemp(char *template);\nchar *mkdtemp(char *template);\nchar *mktemp(char *t"
-    "emplate);\nvoid swab(const void *restrict from, void *restrict to, ssize_t count);\n\n#endif\n";
+static const char libc_files_text_423[] = "#ifndef _WCC_DARWIN_UNISTD_H\n#define _WCC_DARWIN_UNISTD_H\n\n#include <sys/types.h>\n\n#define STDIN_FILENO  0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n\n#define F_OK 0\n#define X_OK 1\n#define W_OK 2"
+    "\n#define R_OK 4\n\n#ifndef SEEK_SET\n#define SEEK_SET 0\n#define SEEK_CUR 1\n#define SEEK_END 2\n#endif\n\n#define F_ULOCK 0\n#define F_LOCK  1\n#define F_TLOCK 2\n#define F_TEST  3\n\n#define _POSIX_VERSION  2001"
+    "12L\n#define _POSIX_VDISABLE ((unsigned char)'\\377')\n\n#define _SC_ARG_MAX           1\n#define _SC_CHILD_MAX         2\n#define _SC_CLK_TCK           3\n#define _SC_NGROUPS_MAX       4\n#define _SC_OPEN_MA"
+    "X          5\n#define _SC_VERSION           8\n#define _SC_LINE_MAX          15\n#define _SC_STREAM_MAX        26\n#define _SC_TZNAME_MAX        27\n#define _SC_PAGESIZE          29\n#define _SC_PAGE_SIZE  "
+    "       _SC_PAGESIZE\n#define _SC_IOV_MAX           56\n#define _SC_NPROCESSORS_CONF  57\n#define _SC_NPROCESSORS_ONLN  58\n#define _SC_GETGR_R_SIZE_MAX  70\n#define _SC_GETPW_R_SIZE_MAX  71\n#define _SC_HOS"
+    "T_NAME_MAX     72\n#define _SC_LOGIN_NAME_MAX    73\n#define _SC_MONOTONIC_CLOCK   74\n#define _SC_THREADS           96\n#define _SC_TTY_NAME_MAX      101\n#define _SC_SYMLOOP_MAX       120\n#define _SC_PHY"
+    "S_PAGES        200\n\n#define _PC_LINK_MAX         1\n#define _PC_MAX_CANON        2\n#define _PC_MAX_INPUT        3\n#define _PC_NAME_MAX         4\n#define _PC_PATH_MAX         5\n#define _PC_PIPE_BUF     "
+    "    6\n#define _PC_CHOWN_RESTRICTED 7\n#define _PC_NO_TRUNC         8\n#define _PC_VDISABLE         9\n\nextern char **environ;\nextern char *optarg;\nextern int optind;\nextern int opterr;\nextern int optopt;"
+    "\nextern int optreset;\n\nssize_t read(int fd, void *buf, size_t count);\nssize_t write(int fd, const void *buf, size_t count);\nssize_t pread(int fd, void *buf, size_t count, off_t offset);\nssize_t pwrite"
+    "(int fd, const void *buf, size_t count, off_t offset);\nint close(int fd);\noff_t lseek(int fd, off_t offset, int whence);\nint ftruncate(int fd, off_t length);\nint truncate(const char *path, off_t lengt"
+    "h);\nint fsync(int fd);\nvoid sync(void);\nint lockf(int fd, int function, off_t size);\n\nint pipe(int fds[2]);\nint dup(int fd);\nint dup2(int from, int to);\nint isatty(int fd);\nchar *ttyname(int fd);\nint "
+    "ttyname_r(int fd, char *buf, size_t size);\n\nint access(const char *path, int mode);\nint faccessat(int dirfd, const char *path, int mode, int flags);\nint chdir(const char *path);\nint fchdir(int fd);\nin"
+    "t chroot(const char *path);\nchar *getcwd(char *buf, size_t size);\nint chown(const char *path, uid_t owner, gid_t group);\nint fchown(int fd, uid_t owner, gid_t group);\nint lchown(const char *path, uid_"
+    "t owner, gid_t group);\n\nint unlink(const char *path);\nint unlinkat(int dirfd, const char *path, int flags);\nint rmdir(const char *path);\nint link(const char *from, const char *to);\nint linkat(int from"
+    "fd, const char *from, int tofd, const char *to, int flags);\nint symlink(const char *target, const char *path);\nint symlinkat(const char *target, int dirfd, const char *path);\nssize_t readlink(const ch"
+    "ar *restrict path, char *restrict buf, size_t size);\nssize_t readlinkat(int dirfd, const char *path, char *buf, size_t size);\n\npid_t getpid(void);\npid_t getppid(void);\npid_t getpgrp(void);\npid_t getpg"
+    "id(pid_t pid);\npid_t getsid(pid_t pid);\nint setpgid(pid_t pid, pid_t group);\npid_t setsid(void);\npid_t tcgetpgrp(int fd);\nint tcsetpgrp(int fd, pid_t group);\nuid_t getuid(void);\nuid_t geteuid(void);\ng"
+    "id_t getgid(void);\ngid_t getegid(void);\nint setuid(uid_t uid);\nint seteuid(uid_t uid);\nint setgid(gid_t gid);\nint setegid(gid_t gid);\nint getgroups(int count, gid_t groups[]);\nchar *getlogin(void);\nin"
+    "t getlogin_r(char *buf, size_t size);\n\npid_t fork(void);\nint execl(const char *path, const char *arg, ...);\nint execle(const char *path, const char *arg, ...);\nint execlp(const char *file, const char "
+    "*arg, ...);\nint execv(const char *path, char *const argv[]);\nint execve(const char *path, char *const argv[], char *const envp[]);\nint execvp(const char *file, char *const argv[]);\n_Noreturn void _exi"
+    "t(int status);\n\nunsigned int alarm(unsigned int seconds);\nunsigned int sleep(unsigned int seconds);\nint usleep(useconds_t microseconds);\nint pause(void);\nint nice(int increment);\n\nlong sysconf(int nam"
+    "e);\nlong pathconf(const char *path, int name);\nlong fpathconf(int fd, int name);\nsize_t confstr(int name, char *buf, size_t size);\nint gethostname(char *name, size_t size);\nint sethostname(const char "
+    "*name, int size);\nint getpagesize(void);\nint getdtablesize(void);\nint getentropy(void *buf, size_t size);\nint getopt(int argc, char *const argv[], const char *options);\nint mkstemp(char *template);\nch"
+    "ar *mkdtemp(char *template);\nchar *mktemp(char *template);\nvoid swab(const void *restrict from, void *restrict to, ssize_t count);\n\n#endif\n";
+
+// own/sys/darwin-arm64/utime.h
+static const char libc_files_text_424[] = "#ifndef _WCC_DARWIN_UTIME_H\n#define _WCC_DARWIN_UTIME_H\n\n#include <sys/types.h>\n\nstruct utimbuf {\n  time_t actime;\n  time_t modtime;\n};\n\nint utime(const char *path, const struct utimbuf *times);\n\n#end"
+    "if\n";
 
 // own/sys/darwin-arm64/wchar.h
-static const char libc_files_text_386[] = "#ifndef _WCC_DARWIN_WCHAR_H\n#define _WCC_DARWIN_WCHAR_H\n\n#include <stddef.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <time.h>\n\ntypedef int wint_t;\n\ntypedef union {\n  char _"
+static const char libc_files_text_425[] = "#ifndef _WCC_DARWIN_WCHAR_H\n#define _WCC_DARWIN_WCHAR_H\n\n#include <stddef.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <time.h>\n\ntypedef int wint_t;\n\ntypedef union {\n  char _"
     "_mbstate8[128];\n  long long _mbstateL;\n} mbstate_t;\n\n#define WEOF ((wint_t)-1)\n\nsize_t wcslen(const wchar_t *s);\nsize_t wcsnlen(const wchar_t *s, size_t max);\nwchar_t *wcscpy(wchar_t *restrict dest, c"
     "onst wchar_t *restrict src);\nwchar_t *wcsncpy(wchar_t *restrict dest, const wchar_t *restrict src, size_t n);\nwchar_t *wcpcpy(wchar_t *restrict dest, const wchar_t *restrict src);\nwchar_t *wcpncpy(wch"
     "ar_t *restrict dest, const wchar_t *restrict src, size_t n);\nsize_t wcslcpy(wchar_t *dest, const wchar_t *src, size_t size);\nsize_t wcslcat(wchar_t *dest, const wchar_t *src, size_t size);\nwchar_t *wc"
@@ -5994,82 +6397,87 @@ static const char libc_files_text_386[] = "#ifndef _WCC_DARWIN_WCHAR_H\n#define 
     "estrict format, va_list ap);\n\n#endif\n";
 
 // own/sys/darwin-arm64/wctype.h
-static const char libc_files_text_387[] = "#ifndef _WCC_DARWIN_WCTYPE_H\n#define _WCC_DARWIN_WCTYPE_H\n\n#include <wchar.h>\n\ntypedef unsigned int wctype_t;\ntypedef int wctrans_t;\n\nint iswalnum(wint_t c);\nint iswalpha(wint_t c);\nint iswblank(wint_"
+static const char libc_files_text_426[] = "#ifndef _WCC_DARWIN_WCTYPE_H\n#define _WCC_DARWIN_WCTYPE_H\n\n#include <wchar.h>\n\ntypedef unsigned int wctype_t;\ntypedef int wctrans_t;\n\nint iswalnum(wint_t c);\nint iswalpha(wint_t c);\nint iswblank(wint_"
     "t c);\nint iswcntrl(wint_t c);\nint iswdigit(wint_t c);\nint iswgraph(wint_t c);\nint iswlower(wint_t c);\nint iswprint(wint_t c);\nint iswpunct(wint_t c);\nint iswspace(wint_t c);\nint iswupper(wint_t c);\nin"
     "t iswxdigit(wint_t c);\nwint_t towlower(wint_t c);\nwint_t towupper(wint_t c);\nwctype_t wctype(const char *name);\nint iswctype(wint_t c, wctype_t type);\nwctrans_t wctrans(const char *name);\nwint_t towct"
     "rans(wint_t c, wctrans_t mapping);\n\n#endif\n";
 
+// own/sys/darwin-arm64/wordexp.h
+static const char libc_files_text_427[] = "#ifndef _WCC_DARWIN_WORDEXP_H\n#define _WCC_DARWIN_WORDEXP_H\n\n#include <stddef.h>\n\ntypedef struct {\n  size_t we_wordc;\n  char **we_wordv;\n  size_t we_offs;\n} wordexp_t;\n\n#define WRDE_APPEND  0x01\n#defi"
+    "ne WRDE_DOOFFS  0x02\n#define WRDE_NOCMD   0x04\n#define WRDE_REUSE   0x08\n#define WRDE_SHOWERR 0x10\n#define WRDE_UNDEF   0x20\n\n#define WRDE_BADCHAR 1\n#define WRDE_BADVAL  2\n#define WRDE_CMDSUB  3\n#defi"
+    "ne WRDE_NOSPACE 4\n#define WRDE_NOSYS   5\n#define WRDE_SYNTAX  6\n\nint wordexp(const char *restrict words, wordexp_t *restrict result, int flags);\nvoid wordfree(wordexp_t *result);\n\n#endif\n";
+
 // own/sys/linux-arm64/bits/arch.h
-static const char libc_files_text_388[] = "#ifndef _WCC_LINUX_ARM64_BITS_ARCH_H\n#define _WCC_LINUX_ARM64_BITS_ARCH_H\n\ntypedef unsigned int __wcc_nlink_t;\ntypedef int __wcc_blksize_t;\n\n#endif\n";
+static const char libc_files_text_428[] = "#ifndef _WCC_LINUX_ARM64_BITS_ARCH_H\n#define _WCC_LINUX_ARM64_BITS_ARCH_H\n\ntypedef unsigned int __wcc_nlink_t;\ntypedef int __wcc_blksize_t;\n\n#endif\n";
 
 // own/sys/linux-arm64/bits/fcntl.h
-static const char libc_files_text_389[] = "#ifndef _WCC_LINUX_ARM64_BITS_FCNTL_H\n#define _WCC_LINUX_ARM64_BITS_FCNTL_H\n\n#define O_DIRECTORY 00040000\n#define O_NOFOLLOW  00100000\n#define O_DIRECT    00200000\n#define O_LARGEFILE 00400000\n\n#endif"
+static const char libc_files_text_429[] = "#ifndef _WCC_LINUX_ARM64_BITS_FCNTL_H\n#define _WCC_LINUX_ARM64_BITS_FCNTL_H\n\n#define O_DIRECTORY 00040000\n#define O_NOFOLLOW  00100000\n#define O_DIRECT    00200000\n#define O_LARGEFILE 00400000\n\n#endif"
     "\n";
 
 // own/sys/linux-arm64/bits/pthread.h
-static const char libc_files_text_390[] = "#ifndef _WCC_LINUX_ARM64_BITS_PTHREAD_H\n#define _WCC_LINUX_ARM64_BITS_PTHREAD_H\n\n// glibc aarch64 pthread object sizes (musl sizes are <= glibc sizes).\n#define __WCC_SIZEOF_PTHREAD_ATTR_T      64\n#def"
+static const char libc_files_text_430[] = "#ifndef _WCC_LINUX_ARM64_BITS_PTHREAD_H\n#define _WCC_LINUX_ARM64_BITS_PTHREAD_H\n\n// glibc aarch64 pthread object sizes (musl sizes are <= glibc sizes).\n#define __WCC_SIZEOF_PTHREAD_ATTR_T      64\n#def"
     "ine __WCC_SIZEOF_PTHREAD_MUTEX_T     48\n#define __WCC_SIZEOF_PTHREAD_MUTEXATTR_T  4\n#define __WCC_SIZEOF_PTHREAD_COND_T      48\n#define __WCC_SIZEOF_PTHREAD_CONDATTR_T   4\n#define __WCC_SIZEOF_PTHREAD"
     "_RWLOCK_T    56\n#define __WCC_SIZEOF_PTHREAD_RWLOCKATTR_T 8\n\n#endif\n";
 
 // own/sys/linux-arm64/bits/setjmp.h
-static const char libc_files_text_391[] = "#ifndef _WCC_LINUX_ARM64_BITS_SETJMP_H\n#define _WCC_LINUX_ARM64_BITS_SETJMP_H\n\n// glibc aarch64 jmp_buf: 22 longs (176B) + int/pad (8B) + sigset_t (128B) = 312 bytes, align 8.\n// musl aarch64 jmp_buf "
+static const char libc_files_text_431[] = "#ifndef _WCC_LINUX_ARM64_BITS_SETJMP_H\n#define _WCC_LINUX_ARM64_BITS_SETJMP_H\n\n// glibc aarch64 jmp_buf: 22 longs (176B) + int/pad (8B) + sigset_t (128B) = 312 bytes, align 8.\n// musl aarch64 jmp_buf "
     "is 176 bytes, so 312 bytes safely covers both.\ntypedef long __jmp_buf_storage[39];\n\n#endif\n";
 
 // own/sys/linux-arm64/bits/stat.h
-static const char libc_files_text_392[] = "#ifndef _WCC_LINUX_ARM64_BITS_STAT_H\n#define _WCC_LINUX_ARM64_BITS_STAT_H\n\n// Linux aarch64 (asm-generic) kernel / glibc / musl ABI layout: sizeof(struct stat) == 128, align == 8.\nstruct stat {\n  dev_"
+static const char libc_files_text_432[] = "#ifndef _WCC_LINUX_ARM64_BITS_STAT_H\n#define _WCC_LINUX_ARM64_BITS_STAT_H\n\n// Linux aarch64 (asm-generic) kernel / glibc / musl ABI layout: sizeof(struct stat) == 128, align == 8.\nstruct stat {\n  dev_"
     "t st_dev;\n  ino_t st_ino;\n  mode_t st_mode;\n  nlink_t st_nlink;\n  uid_t st_uid;\n  gid_t st_gid;\n  dev_t st_rdev;\n  unsigned long __pad1;\n  off_t st_size;\n  blksize_t st_blksize;\n  int __pad2;\n  blkcnt"
     "_t st_blocks;\n  struct timespec st_atim;\n  struct timespec st_mtim;\n  struct timespec st_ctim;\n  unsigned int __unused[2];\n};\n\n#endif\n";
 
 // own/sys/linux-x86_64/bits/arch.h
-static const char libc_files_text_393[] = "#ifndef _WCC_LINUX_X86_64_BITS_ARCH_H\n#define _WCC_LINUX_X86_64_BITS_ARCH_H\n\ntypedef unsigned long __wcc_nlink_t;\ntypedef long __wcc_blksize_t;\n\n#endif\n";
+static const char libc_files_text_433[] = "#ifndef _WCC_LINUX_X86_64_BITS_ARCH_H\n#define _WCC_LINUX_X86_64_BITS_ARCH_H\n\ntypedef unsigned long __wcc_nlink_t;\ntypedef long __wcc_blksize_t;\n\n#endif\n";
 
 // own/sys/linux-x86_64/bits/fcntl.h
-static const char libc_files_text_394[] = "#ifndef _WCC_LINUX_X86_64_BITS_FCNTL_H\n#define _WCC_LINUX_X86_64_BITS_FCNTL_H\n\n#define O_DIRECT    00040000\n#define O_LARGEFILE 00100000\n#define O_DIRECTORY 00200000\n#define O_NOFOLLOW  00400000\n\n#end"
+static const char libc_files_text_434[] = "#ifndef _WCC_LINUX_X86_64_BITS_FCNTL_H\n#define _WCC_LINUX_X86_64_BITS_FCNTL_H\n\n#define O_DIRECT    00040000\n#define O_LARGEFILE 00100000\n#define O_DIRECTORY 00200000\n#define O_NOFOLLOW  00400000\n\n#end"
     "if\n";
 
 // own/sys/linux-x86_64/bits/pthread.h
-static const char libc_files_text_395[] = "#ifndef _WCC_LINUX_X86_64_BITS_PTHREAD_H\n#define _WCC_LINUX_X86_64_BITS_PTHREAD_H\n\n// glibc x86_64 pthread object sizes (musl sizes are <= glibc sizes).\n#define __WCC_SIZEOF_PTHREAD_ATTR_T      56\n#de"
+static const char libc_files_text_435[] = "#ifndef _WCC_LINUX_X86_64_BITS_PTHREAD_H\n#define _WCC_LINUX_X86_64_BITS_PTHREAD_H\n\n// glibc x86_64 pthread object sizes (musl sizes are <= glibc sizes).\n#define __WCC_SIZEOF_PTHREAD_ATTR_T      56\n#de"
     "fine __WCC_SIZEOF_PTHREAD_MUTEX_T     40\n#define __WCC_SIZEOF_PTHREAD_MUTEXATTR_T  4\n#define __WCC_SIZEOF_PTHREAD_COND_T      48\n#define __WCC_SIZEOF_PTHREAD_CONDATTR_T   4\n#define __WCC_SIZEOF_PTHREA"
     "D_RWLOCK_T    56\n#define __WCC_SIZEOF_PTHREAD_RWLOCKATTR_T 8\n\n#endif\n";
 
 // own/sys/linux-x86_64/bits/setjmp.h
-static const char libc_files_text_396[] = "#ifndef _WCC_LINUX_X86_64_BITS_SETJMP_H\n#define _WCC_LINUX_X86_64_BITS_SETJMP_H\n\n// glibc x86_64 jmp_buf: 8 longs (64B) + int/pad (8B) + sigset_t (128B) = 200 bytes, align 8.\n// musl x86_64 jmp_buf is"
+static const char libc_files_text_436[] = "#ifndef _WCC_LINUX_X86_64_BITS_SETJMP_H\n#define _WCC_LINUX_X86_64_BITS_SETJMP_H\n\n// glibc x86_64 jmp_buf: 8 longs (64B) + int/pad (8B) + sigset_t (128B) = 200 bytes, align 8.\n// musl x86_64 jmp_buf is"
     " 64 bytes, so 200 bytes safely covers both.\ntypedef long __jmp_buf_storage[25];\n\n#endif\n";
 
 // own/sys/linux-x86_64/bits/stat.h
-static const char libc_files_text_397[] = "#ifndef _WCC_LINUX_X86_64_BITS_STAT_H\n#define _WCC_LINUX_X86_64_BITS_STAT_H\n\n// Linux x86_64 kernel / glibc / musl ABI layout: sizeof(struct stat) == 144, align == 8.\nstruct stat {\n  dev_t st_dev;\n  i"
+static const char libc_files_text_437[] = "#ifndef _WCC_LINUX_X86_64_BITS_STAT_H\n#define _WCC_LINUX_X86_64_BITS_STAT_H\n\n// Linux x86_64 kernel / glibc / musl ABI layout: sizeof(struct stat) == 144, align == 8.\nstruct stat {\n  dev_t st_dev;\n  i"
     "no_t st_ino;\n  nlink_t st_nlink;\n  mode_t st_mode;\n  uid_t st_uid;\n  gid_t st_gid;\n  int __pad0;\n  dev_t st_rdev;\n  off_t st_size;\n  blksize_t st_blksize;\n  blkcnt_t st_blocks;\n  struct timespec st_at"
     "im;\n  struct timespec st_mtim;\n  struct timespec st_ctim;\n  long __unused[3];\n};\n\n#endif\n";
 
 // own/sys/linux/alloca.h
-static const char libc_files_text_398[] = "#ifndef _WCC_LINUX_ALLOCA_H\n#define _WCC_LINUX_ALLOCA_H\n\n#include <stddef.h>\n#define alloca(size) __builtin_alloca(size)\n\n#endif\n";
+static const char libc_files_text_438[] = "#ifndef _WCC_LINUX_ALLOCA_H\n#define _WCC_LINUX_ALLOCA_H\n\n#include <stddef.h>\n#define alloca(size) __builtin_alloca(size)\n\n#endif\n";
 
 // own/sys/linux/assert.h
-static const char libc_files_text_399[] = "#undef assert\n\n#ifdef NDEBUG\n#define assert(expr) ((void)0)\n#else\nextern void __assert_fail(const char *assertion, const char *file,\n                          unsigned int line, const char *function);"
+static const char libc_files_text_439[] = "#undef assert\n\n#ifdef NDEBUG\n#define assert(expr) ((void)0)\n#else\nextern void __assert_fail(const char *assertion, const char *file,\n                          unsigned int line, const char *function);"
     "\n#define assert(expr)   ((expr) ? (void)0 : __assert_fail(#expr, __FILE__, __LINE__, __func__))\n#endif\n\n#ifndef static_assert\n#define static_assert _Static_assert\n#endif\n";
 
 // own/sys/linux/ctype.h
-static const char libc_files_text_400[] = "#ifndef _WCC_LINUX_CTYPE_H\n#define _WCC_LINUX_CTYPE_H\n\nint isalnum(int c);\nint isalpha(int c);\nint isblank(int c);\nint iscntrl(int c);\nint isdigit(int c);\nint isgraph(int c);\nint islower(int c);\nint i"
+static const char libc_files_text_440[] = "#ifndef _WCC_LINUX_CTYPE_H\n#define _WCC_LINUX_CTYPE_H\n\nint isalnum(int c);\nint isalpha(int c);\nint isblank(int c);\nint iscntrl(int c);\nint isdigit(int c);\nint isgraph(int c);\nint islower(int c);\nint i"
     "sprint(int c);\nint ispunct(int c);\nint isspace(int c);\nint isupper(int c);\nint isxdigit(int c);\nint tolower(int c);\nint toupper(int c);\nint isascii(int c);\nint toascii(int c);\n\n#endif\n";
 
 // own/sys/linux/dirent.h
-static const char libc_files_text_401[] = "#ifndef _WCC_LINUX_DIRENT_H\n#define _WCC_LINUX_DIRENT_H\n\n#include <sys/types.h>\n\ntypedef struct __dirstream DIR;\n\n// Linux glibc/musl struct dirent layout: 280 bytes on LP64.\nstruct dirent {\n  ino_t d"
+static const char libc_files_text_441[] = "#ifndef _WCC_LINUX_DIRENT_H\n#define _WCC_LINUX_DIRENT_H\n\n#include <sys/types.h>\n\ntypedef struct __dirstream DIR;\n\n// Linux glibc/musl struct dirent layout: 280 bytes on LP64.\nstruct dirent {\n  ino_t d"
     "_ino;\n  off_t d_off;\n  unsigned short d_reclen;\n  unsigned char d_type;\n  char d_name[256];\n};\n\n#define DT_UNKNOWN 0\n#define DT_FIFO    1\n#define DT_CHR     2\n#define DT_DIR     4\n#define DT_BLK     6"
     "\n#define DT_REG     8\n#define DT_LNK     10\n#define DT_SOCK    12\n\nDIR *opendir(const char *name);\nDIR *fdopendir(int fd);\nstruct dirent *readdir(DIR *dirp);\nint closedir(DIR *dirp);\nvoid rewinddir(DI"
     "R *dirp);\nint dirfd(DIR *dirp);\nint alphasort(const struct dirent **a, const struct dirent **b);\nint scandir(const char *dirp, struct dirent ***namelist,\n            int (*filter)(const struct dirent "
     "*),\n            int (*compar)(const struct dirent **, const struct dirent **));\n\n#endif\n";
 
 // own/sys/linux/dlfcn.h
-static const char libc_files_text_402[] = "#ifndef _WCC_LINUX_DLFCN_H\n#define _WCC_LINUX_DLFCN_H\n\n#define RTLD_LAZY   0x00001\n#define RTLD_NOW    0x00002\n#define RTLD_LOCAL  0x00000\n#define RTLD_GLOBAL 0x00100\n\n#define RTLD_DEFAULT ((void *)0)"
+static const char libc_files_text_442[] = "#ifndef _WCC_LINUX_DLFCN_H\n#define _WCC_LINUX_DLFCN_H\n\n#define RTLD_LAZY   0x00001\n#define RTLD_NOW    0x00002\n#define RTLD_LOCAL  0x00000\n#define RTLD_GLOBAL 0x00100\n\n#define RTLD_DEFAULT ((void *)0)"
     "\n#define RTLD_NEXT    ((void *)-1)\n\nvoid *dlopen(const char *filename, int flags);\nvoid *dlsym(void *restrict handle, const char *restrict symbol);\nint dlclose(void *handle);\nchar *dlerror(void);\n\n#en"
     "dif\n";
 
 // own/sys/linux/endian.h
-static const char libc_files_text_403[] = "#ifndef _WCC_LINUX_ENDIAN_H\n#define _WCC_LINUX_ENDIAN_H\n\n#define __LITTLE_ENDIAN 1234\n#define __BIG_ENDIAN    4321\n#define __PDP_ENDIAN    3412\n#define __BYTE_ORDER    __LITTLE_ENDIAN\n\n#define LITTLE_"
+static const char libc_files_text_443[] = "#ifndef _WCC_LINUX_ENDIAN_H\n#define _WCC_LINUX_ENDIAN_H\n\n#define __LITTLE_ENDIAN 1234\n#define __BIG_ENDIAN    4321\n#define __PDP_ENDIAN    3412\n#define __BYTE_ORDER    __LITTLE_ENDIAN\n\n#define LITTLE_"
     "ENDIAN __LITTLE_ENDIAN\n#define BIG_ENDIAN    __BIG_ENDIAN\n#define PDP_ENDIAN    __PDP_ENDIAN\n#define BYTE_ORDER    __BYTE_ORDER\n\n#endif\n";
 
 // own/sys/linux/errno.h
-static const char libc_files_text_404[] = "#ifndef _WCC_LINUX_ERRNO_H\n#define _WCC_LINUX_ERRNO_H\n\n// Linux glibc / musl ABI: errno is a thread-local int returned by __errno_location().\nextern int *__errno_location(void);\n#define errno (*__errn"
+static const char libc_files_text_444[] = "#ifndef _WCC_LINUX_ERRNO_H\n#define _WCC_LINUX_ERRNO_H\n\n// Linux glibc / musl ABI: errno is a thread-local int returned by __errno_location().\nextern int *__errno_location(void);\n#define errno (*__errn"
     "o_location())\n\n#define EPERM           1\n#define ENOENT          2\n#define ESRCH           3\n#define EINTR           4\n#define EIO             5\n#define ENXIO           6\n#define E2BIG           7\n#de"
     "fine ENOEXEC         8\n#define EBADF           9\n#define ECHILD          10\n#define EAGAIN          11\n#define ENOMEM          12\n#define EACCES          13\n#define EFAULT          14\n#define ENOTBLK "
     "        15\n#define EBUSY           16\n#define EEXIST          17\n#define EXDEV           18\n#define ENODEV          19\n#define ENOTDIR         20\n#define EISDIR          21\n#define EINVAL          22\n"
@@ -6091,7 +6499,7 @@ static const char libc_files_text_404[] = "#ifndef _WCC_LINUX_ERRNO_H\n#define _
     "NOTRECOVERABLE 131\n#define ERFKILL         132\n#define EHWPOISON       133\n\n#endif\n";
 
 // own/sys/linux/fcntl.h
-static const char libc_files_text_405[] = "#ifndef _WCC_LINUX_FCNTL_H\n#define _WCC_LINUX_FCNTL_H\n\n#include <sys/types.h>\n#include <bits/fcntl.h>\n\n#define O_RDONLY   00000000\n#define O_WRONLY   00000001\n#define O_RDWR     00000002\n#define O_ACC"
+static const char libc_files_text_445[] = "#ifndef _WCC_LINUX_FCNTL_H\n#define _WCC_LINUX_FCNTL_H\n\n#include <sys/types.h>\n#include <bits/fcntl.h>\n\n#define O_RDONLY   00000000\n#define O_WRONLY   00000001\n#define O_RDWR     00000002\n#define O_ACC"
     "MODE  00000003\n\n#define O_CREAT    00000100\n#define O_EXCL     00000200\n#define O_NOCTTY   00000400\n#define O_TRUNC    00001000\n#define O_APPEND   00002000\n#define O_NONBLOCK 00004000\n#define O_NDELAY"
     "   O_NONBLOCK\n#define O_DSYNC    00010000\n#define O_SYNC     04010000\n#define O_CLOEXEC  02000000\n\n#define F_DUPFD         0\n#define F_GETFD         1\n#define F_SETFD         2\n#define F_GETFL        "
     " 3\n#define F_SETFL         4\n#define F_GETLK         5\n#define F_SETLK         6\n#define F_SETLKW        7\n#define F_DUPFD_CLOEXEC 1030\n\n#define FD_CLOEXEC 1\n\n#define F_RDLCK 0\n#define F_WRLCK 1\n#defi"
@@ -6100,14 +6508,14 @@ static const char libc_files_text_405[] = "#ifndef _WCC_LINUX_FCNTL_H\n#define _
     "mode);\nint fcntl(int fd, int cmd, ...);\n\n#endif\n";
 
 // own/sys/linux/fenv.h
-static const char libc_files_text_406[] = "#ifndef _WCC_LINUX_FENV_H\n#define _WCC_LINUX_FENV_H\n\ntypedef unsigned int fexcept_t;\ntypedef struct {\n  unsigned int __opaque[8];\n} fenv_t;\n\n#define FE_INVALID    0x01\n#define FE_DIVBYZERO  0x04\n#defi"
+static const char libc_files_text_446[] = "#ifndef _WCC_LINUX_FENV_H\n#define _WCC_LINUX_FENV_H\n\ntypedef unsigned int fexcept_t;\ntypedef struct {\n  unsigned int __opaque[8];\n} fenv_t;\n\n#define FE_INVALID    0x01\n#define FE_DIVBYZERO  0x04\n#defi"
     "ne FE_OVERFLOW   0x08\n#define FE_UNDERFLOW  0x10\n#define FE_INEXACT    0x20\n#define FE_ALL_EXCEPT 0x3d\n\n#define FE_TONEAREST  0\n#define FE_DOWNWARD   0x400\n#define FE_UPWARD     0x800\n#define FE_TOWAR"
     "DZERO 0xc00\n\n#define FE_DFL_ENV ((const fenv_t *)-1)\n\nint feclearexcept(int excepts);\nint fegetexceptflag(fexcept_t *flagp, int excepts);\nint feraiseexcept(int excepts);\nint fesetexceptflag(const fexc"
     "ept_t *flagp, int excepts);\nint fetestexcept(int excepts);\nint fegetround(void);\nint fesetround(int round);\nint fegetenv(fenv_t *envp);\nint feholdexcept(fenv_t *envp);\nint fesetenv(const fenv_t *envp)"
     ";\nint feupdateenv(const fenv_t *envp);\n\n#endif\n";
 
 // own/sys/linux/inttypes.h
-static const char libc_files_text_407[] = "#ifndef _WCC_LINUX_INTTYPES_H\n#define _WCC_LINUX_INTTYPES_H\n\n#include <stdint.h>\n\ntypedef struct {\n  intmax_t quot;\n  intmax_t rem;\n} imaxdiv_t;\n\nintmax_t imaxabs(intmax_t j);\nimaxdiv_t imaxdiv(intmax"
+static const char libc_files_text_447[] = "#ifndef _WCC_LINUX_INTTYPES_H\n#define _WCC_LINUX_INTTYPES_H\n\n#include <stdint.h>\n\ntypedef struct {\n  intmax_t quot;\n  intmax_t rem;\n} imaxdiv_t;\n\nintmax_t imaxabs(intmax_t j);\nimaxdiv_t imaxdiv(intmax"
     "_t numer, intmax_t denom);\nintmax_t strtoimax(const char *restrict nptr, char **restrict endptr, int base);\nuintmax_t strtoumax(const char *restrict nptr, char **restrict endptr, int base);\n\n#define P"
     "RId8  \"d\"\n#define PRId16 \"d\"\n#define PRId32 \"d\"\n#define PRId64 \"ld\"\n#define PRIdLEAST8  \"d\"\n#define PRIdLEAST16 \"d\"\n#define PRIdLEAST32 \"d\"\n#define PRIdLEAST64 \"ld\"\n#define PRIdFAST8   \"d\"\n#define PRI"
     "dFAST16  \"ld\"\n#define PRIdFAST32  \"ld\"\n#define PRIdFAST64  \"ld\"\n#define PRIdMAX     \"ld\"\n#define PRIdPTR     \"ld\"\n\n#define PRIi8  \"i\"\n#define PRIi16 \"i\"\n#define PRIi32 \"i\"\n#define PRIi64 \"li\"\n#define "
@@ -6124,28 +6532,28 @@ static const char libc_files_text_407[] = "#ifndef _WCC_LINUX_INTTYPES_H\n#defin
     "\"lu\"\n#define SCNuPTR \"lu\"\n\n#define SCNx8  \"hhx\"\n#define SCNx16 \"hx\"\n#define SCNx32 \"x\"\n#define SCNx64 \"lx\"\n#define SCNxMAX \"lx\"\n#define SCNxPTR \"lx\"\n\n#endif\n";
 
 // own/sys/linux/iso646.h
-static const char libc_files_text_408[] = "#ifndef _WCC_LINUX_ISO646_H\n#define _WCC_LINUX_ISO646_H\n\n#define and    &&\n#define and_eq &=\n#define bitand &\n#define bitor  |\n#define compl  ~\n#define not    !\n#define not_eq !=\n#define or     ||\n#de"
+static const char libc_files_text_448[] = "#ifndef _WCC_LINUX_ISO646_H\n#define _WCC_LINUX_ISO646_H\n\n#define and    &&\n#define and_eq &=\n#define bitand &\n#define bitor  |\n#define compl  ~\n#define not    !\n#define not_eq !=\n#define or     ||\n#de"
     "fine or_eq  |=\n#define xor    ^\n#define xor_eq ^=\n\n#endif\n";
 
 // own/sys/linux/libgen.h
-static const char libc_files_text_409[] = "#ifndef _WCC_LINUX_LIBGEN_H\n#define _WCC_LINUX_LIBGEN_H\n\nchar *dirname(char *path);\nchar *basename(char *path);\n\n#endif\n";
+static const char libc_files_text_449[] = "#ifndef _WCC_LINUX_LIBGEN_H\n#define _WCC_LINUX_LIBGEN_H\n\nchar *dirname(char *path);\nchar *basename(char *path);\n\n#endif\n";
 
 // own/sys/linux/limits.h
-static const char libc_files_text_410[] = "#ifndef _WCC_LINUX_LIMITS_H\n#define _WCC_LINUX_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   SC"
-    "HAR_MAX\n\n#define MB_LEN_MAX 16\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#define UINT_MAX   429"
-    "4967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854775807LL - 1LL)\n#define L"
-    "LONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define PATH_MAX   4096\n#define NAME_MAX   255\n#define PIPE_BUF   4096\n#define LINE_MAX   2048\n"
-    "#define IOV_MAX    1024\n\n#endif\n";
+static const char libc_files_text_450[] = "#ifndef _WCC_LINUX_LIMITS_H\n#define _WCC_LINUX_LIMITS_H\n\n#define CHAR_BIT   8\n#define SCHAR_MIN  (-128)\n#define SCHAR_MAX  127\n#define UCHAR_MAX  255\n#ifdef __CHAR_UNSIGNED__\n#define CHAR_MIN   0\n#def"
+    "ine CHAR_MAX   UCHAR_MAX\n#else\n#define CHAR_MIN   SCHAR_MIN\n#define CHAR_MAX   SCHAR_MAX\n#endif\n\n#define MB_LEN_MAX 16\n\n#define SHRT_MIN   (-32768)\n#define SHRT_MAX   32767\n#define USHRT_MAX  65535\n\n#"
+    "define INT_MIN    (-2147483647 - 1)\n#define INT_MAX    2147483647\n#define UINT_MAX   4294967295U\n\n#define LONG_MIN   (-9223372036854775807L - 1L)\n#define LONG_MAX   9223372036854775807L\n#define ULONG_"
+    "MAX  18446744073709551615UL\n\n#define LLONG_MIN  (-9223372036854775807LL - 1LL)\n#define LLONG_MAX  9223372036854775807LL\n#define ULLONG_MAX 18446744073709551615ULL\n\n#define SSIZE_MAX  LONG_MAX\n\n#define"
+    " PATH_MAX   4096\n#define NAME_MAX   255\n#define PIPE_BUF   4096\n#define LINE_MAX   2048\n#define IOV_MAX    1024\n\n#endif\n";
 
 // own/sys/linux/locale.h
-static const char libc_files_text_411[] = "#ifndef _WCC_LINUX_LOCALE_H\n#define _WCC_LINUX_LOCALE_H\n\n#include <stddef.h>\n\n#define LC_CTYPE    0\n#define LC_NUMERIC  1\n#define LC_TIME     2\n#define LC_COLLATE  3\n#define LC_MONETARY 4\n#define LC_M"
+static const char libc_files_text_451[] = "#ifndef _WCC_LINUX_LOCALE_H\n#define _WCC_LINUX_LOCALE_H\n\n#include <stddef.h>\n\n#define LC_CTYPE    0\n#define LC_NUMERIC  1\n#define LC_TIME     2\n#define LC_COLLATE  3\n#define LC_MONETARY 4\n#define LC_M"
     "ESSAGES 5\n#define LC_ALL      6\n\nstruct lconv {\n  char *decimal_point;\n  char *thousands_sep;\n  char *grouping;\n  char *int_curr_symbol;\n  char *currency_symbol;\n  char *mon_decimal_point;\n  char *mon"
     "_thousands_sep;\n  char *mon_grouping;\n  char *positive_sign;\n  char *negative_sign;\n  char int_frac_digits;\n  char frac_digits;\n  char p_cs_precedes;\n  char p_sep_by_space;\n  char n_cs_precedes;\n  cha"
     "r n_sep_by_space;\n  char p_sign_posn;\n  char n_sign_posn;\n  char int_p_cs_precedes;\n  char int_p_sep_by_space;\n  char int_n_cs_precedes;\n  char int_n_sep_by_space;\n  char int_p_sign_posn;\n  char int_n"
     "_sign_posn;\n};\n\nchar *setlocale(int category, const char *locale);\nstruct lconv *localeconv(void);\n\n#endif\n";
 
 // own/sys/linux/math.h
-static const char libc_files_text_412[] = "#ifndef _WCC_LINUX_MATH_H\n#define _WCC_LINUX_MATH_H\n\ntypedef float float_t;\ntypedef double double_t;\n\n#define HUGE_VAL  (1.0 / 0.0)\n#define HUGE_VALF (1.0f / 0.0f)\n#define HUGE_VALL (1.0L / 0.0L)\n#def"
+static const char libc_files_text_452[] = "#ifndef _WCC_LINUX_MATH_H\n#define _WCC_LINUX_MATH_H\n\ntypedef float float_t;\ntypedef double double_t;\n\n#define HUGE_VAL  (1.0 / 0.0)\n#define HUGE_VALF (1.0f / 0.0f)\n#define HUGE_VALL (1.0L / 0.0L)\n#def"
     "ine INFINITY  (1.0f / 0.0f)\n#define NAN       __builtin_nanf(\"\")\n\n#define FP_NAN       0\n#define FP_INFINITE  1\n#define FP_ZERO      2\n#define FP_SUBNORMAL 3\n#define FP_NORMAL    4\n\n#define M_E       "
     " 2.7182818284590452354\n#define M_LOG2E    1.4426950408889634074\n#define M_LOG10E   0.43429448190325182765\n#define M_LN2      0.69314718055994530942\n#define M_LN10     2.30258509299404568402\n#define M_"
     "PI       3.14159265358979323846\n#define M_PI_2     1.57079632679489661923\n#define M_PI_4     0.78539816339744830962\n#define M_1_PI     0.31830988618379067154\n#define M_2_PI     0.63661977236758134308\n"
@@ -6174,14 +6582,14 @@ static const char libc_files_text_412[] = "#ifndef _WCC_LINUX_MATH_H\n#define _W
     "uble tanl(long double x);\nlong double atan2l(long double y, long double x);\n\n#endif\n";
 
 // own/sys/linux/memory.h
-static const char libc_files_text_413[] = "#ifndef _WCC_LINUX_MEMORY_H\n#define _WCC_LINUX_MEMORY_H\n#include <string.h>\n#endif\n";
+static const char libc_files_text_453[] = "#ifndef _WCC_LINUX_MEMORY_H\n#define _WCC_LINUX_MEMORY_H\n#include <string.h>\n#endif\n";
 
 // own/sys/linux/poll.h
-static const char libc_files_text_414[] = "#ifndef _WCC_LINUX_POLL_H\n#define _WCC_LINUX_POLL_H\n\ntypedef unsigned long nfds_t;\n\nstruct pollfd {\n  int fd;\n  short events;\n  short revents;\n};\n\n#define POLLIN   0x001\n#define POLLPRI  0x002\n#define"
+static const char libc_files_text_454[] = "#ifndef _WCC_LINUX_POLL_H\n#define _WCC_LINUX_POLL_H\n\ntypedef unsigned long nfds_t;\n\nstruct pollfd {\n  int fd;\n  short events;\n  short revents;\n};\n\n#define POLLIN   0x001\n#define POLLPRI  0x002\n#define"
     " POLLOUT  0x004\n#define POLLERR  0x008\n#define POLLHUP  0x010\n#define POLLNVAL 0x020\n\nint poll(struct pollfd *fds, nfds_t nfds, int timeout);\n\n#endif\n";
 
 // own/sys/linux/pthread.h
-static const char libc_files_text_415[] = "#ifndef _WCC_LINUX_PTHREAD_H\n#define _WCC_LINUX_PTHREAD_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <bits/pthread.h>\n\ntypedef unsigned long pthread_t;\ntypedef unsigned int pthread_key_t;\ntype"
+static const char libc_files_text_455[] = "#ifndef _WCC_LINUX_PTHREAD_H\n#define _WCC_LINUX_PTHREAD_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <bits/pthread.h>\n\ntypedef unsigned long pthread_t;\ntypedef unsigned int pthread_key_t;\ntype"
     "def int pthread_once_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_ATTR_T];\n  long __align;\n} pthread_attr_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_MUTEX_T];\n  long __align;\n} p"
     "thread_mutex_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_MUTEXATTR_T];\n  int __align;\n} pthread_mutexattr_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_COND_T];\n  long long __align"
     ";\n} pthread_cond_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_CONDATTR_T];\n  int __align;\n} pthread_condattr_t;\n\ntypedef union {\n  char __size[__WCC_SIZEOF_PTHREAD_RWLOCK_T];\n  long __align;"
@@ -6196,15 +6604,15 @@ static const char libc_files_text_415[] = "#ifndef _WCC_LINUX_PTHREAD_H\n#define
     "_key_delete(pthread_key_t key);\nvoid *pthread_getspecific(pthread_key_t key);\nint pthread_setspecific(pthread_key_t key, const void *value);\n\n#endif\n";
 
 // own/sys/linux/sched.h
-static const char libc_files_text_416[] = "#ifndef _WCC_LINUX_SCHED_H\n#define _WCC_LINUX_SCHED_H\n\nint sched_yield(void);\n\n#endif\n";
+static const char libc_files_text_456[] = "#ifndef _WCC_LINUX_SCHED_H\n#define _WCC_LINUX_SCHED_H\n\nint sched_yield(void);\n\n#endif\n";
 
 // own/sys/linux/setjmp.h
-static const char libc_files_text_417[] = "#ifndef _WCC_LINUX_SETJMP_H\n#define _WCC_LINUX_SETJMP_H\n\n#include <bits/setjmp.h>\n\ntypedef __jmp_buf_storage jmp_buf;\ntypedef __jmp_buf_storage sigjmp_buf;\n\nint setjmp(jmp_buf env);\n_Noreturn void lon"
+static const char libc_files_text_457[] = "#ifndef _WCC_LINUX_SETJMP_H\n#define _WCC_LINUX_SETJMP_H\n\n#include <bits/setjmp.h>\n\ntypedef __jmp_buf_storage jmp_buf;\ntypedef __jmp_buf_storage sigjmp_buf;\n\nint setjmp(jmp_buf env);\n_Noreturn void lon"
     "gjmp(jmp_buf env, int val);\nint _setjmp(jmp_buf env);\n_Noreturn void _longjmp(jmp_buf env, int val);\nint sigsetjmp(sigjmp_buf env, int savemask);\n_Noreturn void siglongjmp(sigjmp_buf env, int val);\n\n#"
     "endif\n";
 
 // own/sys/linux/signal.h
-static const char libc_files_text_418[] = "#ifndef _WCC_LINUX_SIGNAL_H\n#define _WCC_LINUX_SIGNAL_H\n\n#include <sys/types.h>\n\ntypedef int sig_atomic_t;\ntypedef void (*sighandler_t)(int);\ntypedef void (*__sighandler_t)(int);\n\n// Linux glibc/musl "
+static const char libc_files_text_458[] = "#ifndef _WCC_LINUX_SIGNAL_H\n#define _WCC_LINUX_SIGNAL_H\n\n#include <sys/types.h>\n\ntypedef int sig_atomic_t;\ntypedef void (*sighandler_t)(int);\ntypedef void (*__sighandler_t)(int);\n\n// Linux glibc/musl "
     "sigset_t is 128 bytes (1024 bits).\ntypedef struct {\n  unsigned long __val[16];\n} sigset_t;\n\n#define SIGHUP    1\n#define SIGINT    2\n#define SIGQUIT   3\n#define SIGILL    4\n#define SIGTRAP   5\n#define "
     "SIGABRT   6\n#define SIGIOT    SIGABRT\n#define SIGBUS    7\n#define SIGFPE    8\n#define SIGKILL   9\n#define SIGUSR1   10\n#define SIGSEGV   11\n#define SIGUSR2   12\n#define SIGPIPE   13\n#define SIGALRM   "
     "14\n#define SIGTERM   15\n#define SIGSTKFLT 16\n#define SIGCHLD   17\n#define SIGCLD    SIGCHLD\n#define SIGCONT   18\n#define SIGSTOP   19\n#define SIGTSTP   20\n#define SIGTTIN   21\n#define SIGTTOU   22\n#de"
@@ -6217,7 +6625,7 @@ static const char libc_files_text_418[] = "#ifndef _WCC_LINUX_SIGNAL_H\n#define 
     "dif\n";
 
 // own/sys/linux/stdint.h
-static const char libc_files_text_419[] = "#ifndef _WCC_LINUX_STDINT_H\n#define _WCC_LINUX_STDINT_H\n\ntypedef signed char int8_t;\ntypedef short int16_t;\ntypedef int int32_t;\ntypedef long int64_t;\n\ntypedef unsigned char uint8_t;\ntypedef unsigned "
+static const char libc_files_text_459[] = "#ifndef _WCC_LINUX_STDINT_H\n#define _WCC_LINUX_STDINT_H\n\ntypedef signed char int8_t;\ntypedef short int16_t;\ntypedef int int32_t;\ntypedef long int64_t;\n\ntypedef unsigned char uint8_t;\ntypedef unsigned "
     "short uint16_t;\ntypedef unsigned int uint32_t;\ntypedef unsigned long uint64_t;\n\ntypedef int8_t int_least8_t;\ntypedef int16_t int_least16_t;\ntypedef int32_t int_least32_t;\ntypedef int64_t int_least64_t"
     ";\n\ntypedef uint8_t uint_least8_t;\ntypedef uint16_t uint_least16_t;\ntypedef uint32_t uint_least32_t;\ntypedef uint64_t uint_least64_t;\n\ntypedef int8_t int_fast8_t;\ntypedef long int_fast16_t;\ntypedef lon"
     "g int_fast32_t;\ntypedef long int_fast64_t;\n\ntypedef uint8_t uint_fast8_t;\ntypedef unsigned long uint_fast16_t;\ntypedef unsigned long uint_fast32_t;\ntypedef unsigned long uint_fast64_t;\n\ntypedef long i"
@@ -6233,7 +6641,7 @@ static const char libc_files_text_419[] = "#ifndef _WCC_LINUX_STDINT_H\n#define 
     ")  c\n#define INT64_C(c)  c ## L\n\n#define UINT8_C(c)  c\n#define UINT16_C(c) c\n#define UINT32_C(c) c ## U\n#define UINT64_C(c) c ## UL\n\n#define INTMAX_C(c)  c ## L\n#define UINTMAX_C(c) c ## UL\n\n#endif\n";
 
 // own/sys/linux/stdio.h
-static const char libc_files_text_420[] = "#ifndef _WCC_LINUX_STDIO_H\n#define _WCC_LINUX_STDIO_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\n#ifndef _WCC_OFF_T_DEFINED\n#define _WCC_OFF_T_DEFINED\ntypedef long off_t;\n#endif\n\n#ifndef _WCC_SSIZE_T_D"
+static const char libc_files_text_460[] = "#ifndef _WCC_LINUX_STDIO_H\n#define _WCC_LINUX_STDIO_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\n#ifndef _WCC_OFF_T_DEFINED\n#define _WCC_OFF_T_DEFINED\ntypedef long off_t;\n#endif\n\n#ifndef _WCC_SSIZE_T_D"
     "EFINED\n#define _WCC_SSIZE_T_DEFINED\ntypedef long ssize_t;\n#endif\n\n// Opaque FILE handle; host glibc/musl allocates and manages FILE objects.\ntypedef struct _IO_FILE FILE;\n\n// glibc fpos_t is 16 bytes "
     "(off_t + mbstate_t); musl fpos_t is 16 bytes.\ntypedef struct {\n  long __pos;\n  long __state;\n} fpos_t;\n\n#define EOF          (-1)\n#define BUFSIZ       8192\n#define FILENAME_MAX 4096\n#define FOPEN_MAX "
     "   16\n#define TMP_MAX      238328\n#define L_tmpnam     20\n\n#define _IOFBF 0\n#define _IOLBF 1\n#define _IONBF 2\n\n#define SEEK_SET 0\n#define SEEK_CUR 1\n#define SEEK_END 2\n\n// Linux glibc/musl ABI: standa"
@@ -6255,7 +6663,7 @@ static const char libc_files_text_420[] = "#ifndef _WCC_LINUX_STDIO_H\n#define _
     "r **restrict lineptr, size_t *restrict n, FILE *restrict stream);\nssize_t getdelim(char **restrict lineptr, size_t *restrict n, int delim, FILE *restrict stream);\n\n#endif\n";
 
 // own/sys/linux/stdlib.h
-static const char libc_files_text_421[] = "#ifndef _WCC_LINUX_STDLIB_H\n#define _WCC_LINUX_STDLIB_H\n\n#include <stddef.h>\n\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n#define RAND_MAX     2147483647\n\nextern size_t __ctype_get_mb_cur_max(void);"
+static const char libc_files_text_461[] = "#ifndef _WCC_LINUX_STDLIB_H\n#define _WCC_LINUX_STDLIB_H\n\n#include <stddef.h>\n\n#define EXIT_SUCCESS 0\n#define EXIT_FAILURE 1\n#define RAND_MAX     2147483647\n\nextern size_t __ctype_get_mb_cur_max(void);"
     "\n#define MB_CUR_MAX (__ctype_get_mb_cur_max())\n\ntypedef struct { int quot; int rem; } div_t;\ntypedef struct { long quot; long rem; } ldiv_t;\ntypedef struct { long long quot; long long rem; } lldiv_t;\n"
     "\ndouble atof(const char *nptr);\nint atoi(const char *nptr);\nlong atol(const char *nptr);\nlong long atoll(const char *nptr);\ndouble strtod(const char *restrict nptr, char **restrict endptr);\nfloat strt"
     "of(const char *restrict nptr, char **restrict endptr);\nlong double strtold(const char *restrict nptr, char **restrict endptr);\nlong strtol(const char *restrict nptr, char **restrict endptr, int base);"
@@ -6271,7 +6679,7 @@ static const char libc_files_text_421[] = "#ifndef _WCC_LINUX_STDLIB_H\n#define 
     "r *template);\nchar *mkdtemp(char *template);\n\n#endif\n";
 
 // own/sys/linux/string.h
-static const char libc_files_text_422[] = "#ifndef _WCC_LINUX_STRING_H\n#define _WCC_LINUX_STRING_H\n\n#include <stddef.h>\n\nvoid *memcpy(void *restrict dest, const void *restrict src, size_t n);\nvoid *memmove(void *dest, const void *src, size_t n"
+static const char libc_files_text_462[] = "#ifndef _WCC_LINUX_STRING_H\n#define _WCC_LINUX_STRING_H\n\n#include <stddef.h>\n\nvoid *memcpy(void *restrict dest, const void *restrict src, size_t n);\nvoid *memmove(void *dest, const void *src, size_t n"
     ");\nvoid *memset(void *s, int c, size_t n);\nint memcmp(const void *s1, const void *s2, size_t n);\nvoid *memchr(const void *s, int c, size_t n);\nvoid *memrchr(const void *s, int c, size_t n);\nvoid *memc"
     "cpy(void *restrict dest, const void *restrict src, int c, size_t n);\nvoid *memmem(const void *haystack, size_t haystacklen,\n             const void *needle, size_t needlelen);\n\nchar *strcpy(char *rest"
     "rict dest, const char *restrict src);\nchar *strncpy(char *restrict dest, const char *restrict src, size_t n);\nchar *stpcpy(char *restrict dest, const char *restrict src);\nchar *stpncpy(char *restrict "
@@ -6284,32 +6692,32 @@ static const char libc_files_text_422[] = "#ifndef _WCC_LINUX_STRING_H\n#define 
     "dup(const char *s, size_t n);\nsize_t strlcpy(char *restrict dst, const char *restrict src, size_t size);\nsize_t strlcat(char *restrict dst, const char *restrict src, size_t size);\n\n#endif\n";
 
 // own/sys/linux/strings.h
-static const char libc_files_text_423[] = "#ifndef _WCC_LINUX_STRINGS_H\n#define _WCC_LINUX_STRINGS_H\n\n#include <stddef.h>\n\nint strcasecmp(const char *s1, const char *s2);\nint strncasecmp(const char *s1, const char *s2, size_t n);\nint ffs(int i"
+static const char libc_files_text_463[] = "#ifndef _WCC_LINUX_STRINGS_H\n#define _WCC_LINUX_STRINGS_H\n\n#include <stddef.h>\n\nint strcasecmp(const char *s1, const char *s2);\nint strncasecmp(const char *s1, const char *s2, size_t n);\nint ffs(int i"
     ");\nvoid bzero(void *s, size_t n);\nvoid bcopy(const void *src, void *dest, size_t n);\nint bcmp(const void *s1, const void *s2, size_t n);\nchar *index(const char *s, int c);\nchar *rindex(const char *s, "
     "int c);\n\n#endif\n";
 
 // own/sys/linux/sys/errno.h
-static const char libc_files_text_424[] = "#include <errno.h>\n";
+static const char libc_files_text_464[] = "#include <errno.h>\n";
 
 // own/sys/linux/sys/fcntl.h
-static const char libc_files_text_425[] = "#include <fcntl.h>\n";
+static const char libc_files_text_465[] = "#include <fcntl.h>\n";
 
 // own/sys/linux/sys/ioctl.h
-static const char libc_files_text_426[] = "#ifndef _WCC_LINUX_SYS_IOCTL_H\n#define _WCC_LINUX_SYS_IOCTL_H\n\nint ioctl(int fd, unsigned long request, ...);\n\n#endif\n";
+static const char libc_files_text_466[] = "#ifndef _WCC_LINUX_SYS_IOCTL_H\n#define _WCC_LINUX_SYS_IOCTL_H\n\nint ioctl(int fd, unsigned long request, ...);\n\n#endif\n";
 
 // own/sys/linux/sys/mman.h
-static const char libc_files_text_427[] = "#ifndef _WCC_LINUX_SYS_MMAN_H\n#define _WCC_LINUX_SYS_MMAN_H\n\n#include <sys/types.h>\n\n#define PROT_NONE  0x0\n#define PROT_READ  0x1\n#define PROT_WRITE 0x2\n#define PROT_EXEC  0x4\n\n#define MAP_SHARED    "
+static const char libc_files_text_467[] = "#ifndef _WCC_LINUX_SYS_MMAN_H\n#define _WCC_LINUX_SYS_MMAN_H\n\n#include <sys/types.h>\n\n#define PROT_NONE  0x0\n#define PROT_READ  0x1\n#define PROT_WRITE 0x2\n#define PROT_EXEC  0x4\n\n#define MAP_SHARED    "
     "0x01\n#define MAP_PRIVATE   0x02\n#define MAP_FIXED     0x10\n#define MAP_ANONYMOUS 0x20\n#define MAP_ANON      MAP_ANONYMOUS\n#define MAP_FAILED    ((void *)-1)\n\n#define MS_ASYNC      1\n#define MS_INVALID"
     "ATE 2\n#define MS_SYNC       4\n\n#define MADV_NORMAL     0\n#define MADV_RANDOM     1\n#define MADV_SEQUENTIAL 2\n#define MADV_WILLNEED   3\n#define MADV_DONTNEED   4\n\nvoid *mmap(void *addr, size_t length, "
     "int prot, int flags, int fd, off_t offset);\nint munmap(void *addr, size_t length);\nint mprotect(void *addr, size_t len, int prot);\nint msync(void *addr, size_t length, int flags);\nint madvise(void *ad"
     "dr, size_t length, int advice);\n\n#endif\n";
 
 // own/sys/linux/sys/param.h
-static const char libc_files_text_428[] = "#ifndef _WCC_LINUX_SYS_PARAM_H\n#define _WCC_LINUX_SYS_PARAM_H\n\n#include <limits.h>\n\n#ifndef MIN\n#define MIN(a, b) ((a) < (b) ? (a) : (b))\n#endif\n#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#"
+static const char libc_files_text_468[] = "#ifndef _WCC_LINUX_SYS_PARAM_H\n#define _WCC_LINUX_SYS_PARAM_H\n\n#include <limits.h>\n\n#ifndef MIN\n#define MIN(a, b) ((a) < (b) ? (a) : (b))\n#endif\n#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#"
     "endif\n\n#endif\n";
 
 // own/sys/linux/sys/resource.h
-static const char libc_files_text_429[] = "#ifndef _WCC_LINUX_SYS_RESOURCE_H\n#define _WCC_LINUX_SYS_RESOURCE_H\n\n#include <sys/types.h>\n#include <sys/time.h>\n\ntypedef unsigned long rlim_t;\n\n#define RLIM_INFINITY (~0UL)\n\nstruct rlimit {\n  rlim_t"
+static const char libc_files_text_469[] = "#ifndef _WCC_LINUX_SYS_RESOURCE_H\n#define _WCC_LINUX_SYS_RESOURCE_H\n\n#include <sys/types.h>\n#include <sys/time.h>\n\ntypedef unsigned long rlim_t;\n\n#define RLIM_INFINITY (~0UL)\n\nstruct rlimit {\n  rlim_t"
     " rlim_cur;\n  rlim_t rlim_max;\n};\n\nstruct rusage {\n  struct timeval ru_utime;\n  struct timeval ru_stime;\n  long ru_maxrss;\n  long ru_ixrss;\n  long ru_idrss;\n  long ru_isrss;\n  long ru_minflt;\n  long ru"
     "_majflt;\n  long ru_nswap;\n  long ru_inblock;\n  long ru_oublock;\n  long ru_msgsnd;\n  long ru_msgrcv;\n  long ru_nsignals;\n  long ru_nvcsw;\n  long ru_nivcsw;\n};\n\n#define RUSAGE_SELF     0\n#define RUSAGE_"
     "CHILDREN (-1)\n\n#define RLIMIT_CPU     0\n#define RLIMIT_FSIZE   1\n#define RLIMIT_DATA    2\n#define RLIMIT_STACK   3\n#define RLIMIT_CORE    4\n#define RLIMIT_RSS     5\n#define RLIMIT_NPROC   6\n#define RL"
@@ -6317,17 +6725,17 @@ static const char libc_files_text_429[] = "#ifndef _WCC_LINUX_SYS_RESOURCE_H\n#d
     "t rusage *usage);\n\n#endif\n";
 
 // own/sys/linux/sys/select.h
-static const char libc_files_text_430[] = "#ifndef _WCC_LINUX_SYS_SELECT_H\n#define _WCC_LINUX_SYS_SELECT_H\n\n#include <sys/types.h>\n#include <sys/time.h>\n\n#define FD_SETSIZE 1024\n\ntypedef struct {\n  unsigned long fds_bits[FD_SETSIZE / (8 * size"
+static const char libc_files_text_470[] = "#ifndef _WCC_LINUX_SYS_SELECT_H\n#define _WCC_LINUX_SYS_SELECT_H\n\n#include <sys/types.h>\n#include <sys/time.h>\n\n#define FD_SETSIZE 1024\n\ntypedef struct {\n  unsigned long fds_bits[FD_SETSIZE / (8 * size"
     "of(unsigned long))];\n} fd_set;\n\n#define FD_ZERO(set) do {   unsigned long *__p = (set)->fds_bits;   for (size_t __i = 0; __i < sizeof((set)->fds_bits) / sizeof(unsigned long); __i++) __p[__i] = 0; } w"
     "hile (0)\n#define FD_SET(d, set)   ((set)->fds_bits[(d) / (8 * sizeof(unsigned long))] |= (1UL << ((d) % (8 * sizeof(unsigned long)))))\n#define FD_CLR(d, set)   ((set)->fds_bits[(d) / (8 * sizeof(unsig"
     "ned long))] &= ~(1UL << ((d) % (8 * sizeof(unsigned long)))))\n#define FD_ISSET(d, set) (((set)->fds_bits[(d) / (8 * sizeof(unsigned long))] & (1UL << ((d) % (8 * sizeof(unsigned long))))) != 0)\n\nint s"
     "elect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds,\n           fd_set *restrict exceptfds, struct timeval *restrict timeout);\n\n#endif\n";
 
 // own/sys/linux/sys/signal.h
-static const char libc_files_text_431[] = "#include <signal.h>\n";
+static const char libc_files_text_471[] = "#include <signal.h>\n";
 
 // own/sys/linux/sys/stat.h
-static const char libc_files_text_432[] = "#ifndef _WCC_LINUX_SYS_STAT_H\n#define _WCC_LINUX_SYS_STAT_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <bits/stat.h>\n\n#define st_atime st_atim.tv_sec\n#define st_mtime st_mtim.tv_sec\n#define st"
+static const char libc_files_text_472[] = "#ifndef _WCC_LINUX_SYS_STAT_H\n#define _WCC_LINUX_SYS_STAT_H\n\n#include <sys/types.h>\n#include <time.h>\n#include <bits/stat.h>\n\n#define st_atime st_atim.tv_sec\n#define st_mtime st_mtim.tv_sec\n#define st"
     "_ctime st_ctim.tv_sec\n\n#define S_IFMT   0170000\n#define S_IFIFO  0010000\n#define S_IFCHR  0020000\n#define S_IFDIR  0040000\n#define S_IFBLK  0060000\n#define S_IFREG  0100000\n#define S_IFLNK  0120000\n#d"
     "efine S_IFSOCK 0140000\n\n#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)\n#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)\n#define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)\n#define S_ISBLK(m)  (((m) & S_IF"
     "MT) == S_IFBLK)\n#define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)\n#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)\n#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)\n\n#define S_ISUID 04000\n#define S_ISGID "
@@ -6339,12 +6747,12 @@ static const char libc_files_text_432[] = "#ifndef _WCC_LINUX_SYS_STAT_H\n#defin
     "s(int fd, const struct timespec times[2]);\n\n#endif\n";
 
 // own/sys/linux/sys/time.h
-static const char libc_files_text_433[] = "#ifndef _WCC_LINUX_SYS_TIME_H\n#define _WCC_LINUX_SYS_TIME_H\n\n#include <sys/types.h>\n#include <time.h>\n\n#ifndef _WCC_STRUCT_TIMEVAL_DEFINED\n#define _WCC_STRUCT_TIMEVAL_DEFINED\nstruct timeval {\n  time_t"
+static const char libc_files_text_473[] = "#ifndef _WCC_LINUX_SYS_TIME_H\n#define _WCC_LINUX_SYS_TIME_H\n\n#include <sys/types.h>\n#include <time.h>\n\n#ifndef _WCC_STRUCT_TIMEVAL_DEFINED\n#define _WCC_STRUCT_TIMEVAL_DEFINED\nstruct timeval {\n  time_t"
     " tv_sec;\n  suseconds_t tv_usec;\n};\n#endif\n\nstruct timezone {\n  int tz_minuteswest;\n  int tz_dsttime;\n};\n\nint gettimeofday(struct timeval *restrict tv, void *restrict tz);\nint utimes(const char *filena"
     "me, const struct timeval times[2]);\n\n#endif\n";
 
 // own/sys/linux/sys/types.h
-static const char libc_files_text_434[] = "#ifndef _WCC_LINUX_SYS_TYPES_H\n#define _WCC_LINUX_SYS_TYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <bits/arch.h>\n\n#ifndef _WCC_SSIZE_T_DEFINED\n#define _WCC_SSIZE_T_DEFINED\ntypedef long ss"
+static const char libc_files_text_474[] = "#ifndef _WCC_LINUX_SYS_TYPES_H\n#define _WCC_LINUX_SYS_TYPES_H\n\n#include <stddef.h>\n#include <stdint.h>\n#include <bits/arch.h>\n\n#ifndef _WCC_SSIZE_T_DEFINED\n#define _WCC_SSIZE_T_DEFINED\ntypedef long ss"
     "ize_t;\n#endif\n\n#ifndef _WCC_OFF_T_DEFINED\n#define _WCC_OFF_T_DEFINED\ntypedef long off_t;\n#endif\n\n#ifndef _WCC_TIME_T_DEFINED\n#define _WCC_TIME_T_DEFINED\ntypedef long time_t;\n#endif\n\n#ifndef _WCC_CLOCK"
     "_T_DEFINED\n#define _WCC_CLOCK_T_DEFINED\ntypedef long clock_t;\n#endif\n\n#ifndef _WCC_CLOCKID_T_DEFINED\n#define _WCC_CLOCKID_T_DEFINED\ntypedef int clockid_t;\n#endif\n\ntypedef int pid_t;\ntypedef unsigned i"
     "nt uid_t;\ntypedef unsigned int gid_t;\ntypedef unsigned int id_t;\ntypedef unsigned int mode_t;\ntypedef unsigned long dev_t;\ntypedef unsigned long ino_t;\ntypedef __wcc_nlink_t nlink_t;\ntypedef __wcc_blk"
@@ -6352,16 +6760,16 @@ static const char libc_files_text_434[] = "#ifndef _WCC_LINUX_SYS_TYPES_H\n#defi
     "nsigned long u_long;\n\n#endif\n";
 
 // own/sys/linux/sys/uio.h
-static const char libc_files_text_435[] = "#ifndef _WCC_LINUX_SYS_UIO_H\n#define _WCC_LINUX_SYS_UIO_H\n\n#include <sys/types.h>\n\nstruct iovec {\n  void *iov_base;\n  size_t iov_len;\n};\n\nssize_t readv(int fd, const struct iovec *iov, int iovcnt);\nss"
+static const char libc_files_text_475[] = "#ifndef _WCC_LINUX_SYS_UIO_H\n#define _WCC_LINUX_SYS_UIO_H\n\n#include <sys/types.h>\n\nstruct iovec {\n  void *iov_base;\n  size_t iov_len;\n};\n\nssize_t readv(int fd, const struct iovec *iov, int iovcnt);\nss"
     "ize_t writev(int fd, const struct iovec *iov, int iovcnt);\n\n#endif\n";
 
 // own/sys/linux/sys/wait.h
-static const char libc_files_text_436[] = "#ifndef _WCC_LINUX_SYS_WAIT_H\n#define _WCC_LINUX_SYS_WAIT_H\n\n#include <sys/types.h>\n\n#define WNOHANG    1\n#define WUNTRACED  2\n#define WCONTINUED 8\n\n#define WEXITSTATUS(s) (((s) & 0xff00) >> 8)\n#defin"
+static const char libc_files_text_476[] = "#ifndef _WCC_LINUX_SYS_WAIT_H\n#define _WCC_LINUX_SYS_WAIT_H\n\n#include <sys/types.h>\n\n#define WNOHANG    1\n#define WUNTRACED  2\n#define WCONTINUED 8\n\n#define WEXITSTATUS(s) (((s) & 0xff00) >> 8)\n#defin"
     "e WTERMSIG(s)    ((s) & 0x7f)\n#define WSTOPSIG(s)    WEXITSTATUS(s)\n#define WIFEXITED(s)   (WTERMSIG(s) == 0)\n#define WIFSTOPPED(s)  (((s) & 0xff) == 0x7f)\n#define WIFSIGNALED(s) (WTERMSIG(s) != 0 && "
     "!WIFSTOPPED(s))\n\npid_t wait(int *wstatus);\npid_t waitpid(pid_t pid, int *wstatus, int options);\n\n#endif\n";
 
 // own/sys/linux/time.h
-static const char libc_files_text_437[] = "#ifndef _WCC_LINUX_TIME_H\n#define _WCC_LINUX_TIME_H\n\n#include <stddef.h>\n\n#ifndef _WCC_TIME_T_DEFINED\n#define _WCC_TIME_T_DEFINED\ntypedef long time_t;\n#endif\n\n#ifndef _WCC_CLOCK_T_DEFINED\n#define _WCC"
+static const char libc_files_text_477[] = "#ifndef _WCC_LINUX_TIME_H\n#define _WCC_LINUX_TIME_H\n\n#include <stddef.h>\n\n#ifndef _WCC_TIME_T_DEFINED\n#define _WCC_TIME_T_DEFINED\ntypedef long time_t;\n#endif\n\n#ifndef _WCC_CLOCK_T_DEFINED\n#define _WCC"
     "_CLOCK_T_DEFINED\ntypedef long clock_t;\n#endif\n\n#ifndef _WCC_CLOCKID_T_DEFINED\n#define _WCC_CLOCKID_T_DEFINED\ntypedef int clockid_t;\n#endif\n\n#ifndef _WCC_STRUCT_TIMESPEC_DEFINED\n#define _WCC_STRUCT_TIM"
     "ESPEC_DEFINED\nstruct timespec {\n  time_t tv_sec;\n  long tv_nsec;\n};\n#endif\n\n// Linux glibc/musl struct tm layout: 56 bytes on LP64.\nstruct tm {\n  int tm_sec;\n  int tm_min;\n  int tm_hour;\n  int tm_mday"
     ";\n  int tm_mon;\n  int tm_year;\n  int tm_wday;\n  int tm_yday;\n  int tm_isdst;\n  long tm_gmtoff;\n  const char *tm_zone;\n};\n\n#define CLOCKS_PER_SEC           1000000L\n#define CLOCK_REALTIME           0\n#"
@@ -6374,7 +6782,7 @@ static const char libc_files_text_437[] = "#ifndef _WCC_LINUX_TIME_H\n#define _W
     "ruct timespec *tp);\nint nanosleep(const struct timespec *req, struct timespec *rem);\nvoid tzset(void);\n\n#endif\n";
 
 // own/sys/linux/unistd.h
-static const char libc_files_text_438[] = "#ifndef _WCC_LINUX_UNISTD_H\n#define _WCC_LINUX_UNISTD_H\n\n#include <sys/types.h>\n\n#define STDIN_FILENO  0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n\n#define F_OK 0\n#define X_OK 1\n#define W_OK 2\n#"
+static const char libc_files_text_478[] = "#ifndef _WCC_LINUX_UNISTD_H\n#define _WCC_LINUX_UNISTD_H\n\n#include <sys/types.h>\n\n#define STDIN_FILENO  0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n\n#define F_OK 0\n#define X_OK 1\n#define W_OK 2\n#"
     "define R_OK 4\n\n#ifndef SEEK_SET\n#define SEEK_SET 0\n#define SEEK_CUR 1\n#define SEEK_END 2\n#endif\n\n#define _SC_ARG_MAX          0\n#define _SC_CHILD_MAX        1\n#define _SC_CLK_TCK          2\n#define _S"
     "C_OPEN_MAX         4\n#define _SC_PAGESIZE         30\n#define _SC_PAGE_SIZE        _SC_PAGESIZE\n#define _SC_NPROCESSORS_CONF 83\n#define _SC_NPROCESSORS_ONLN 84\n\nextern char **environ;\nextern char *opta"
     "rg;\nextern int optind, opterr, optopt;\n\nssize_t read(int fd, void *buf, size_t count);\nssize_t write(int fd, const void *buf, size_t count);\nssize_t pread(int fd, void *buf, size_t count, off_t offset"
@@ -6389,7 +6797,7 @@ static const char libc_files_text_438[] = "#ifndef _WCC_LINUX_UNISTD_H\n#define 
     "(int argc, char *const argv[], const char *optstring);\n\n#endif\n";
 
 // own/sys/linux/wchar.h
-static const char libc_files_text_439[] = "#ifndef _WCC_LINUX_WCHAR_H\n#define _WCC_LINUX_WCHAR_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\n#ifndef _WCC_WINT_T_DEFINED\n#define _WCC_WINT_T_DEFINED\ntypedef unsigned int wint_t;\n#endif\n\n// glibc mb"
+static const char libc_files_text_479[] = "#ifndef _WCC_LINUX_WCHAR_H\n#define _WCC_LINUX_WCHAR_H\n\n#include <stddef.h>\n#include <stdarg.h>\n\n#ifndef _WCC_WINT_T_DEFINED\n#define _WCC_WINT_T_DEFINED\ntypedef unsigned int wint_t;\n#endif\n\n// glibc mb"
     "state_t is 8 bytes; musl mbstate_t is 8 bytes.\ntypedef struct {\n  int __count;\n  unsigned int __value;\n} mbstate_t;\n\n#define WEOF ((wint_t)0xffffffffU)\n\nsize_t wcslen(const wchar_t *s);\nsize_t wcsnlen"
     "(const wchar_t *s, size_t maxlen);\nwchar_t *wcscpy(wchar_t *restrict dest, const wchar_t *restrict src);\nwchar_t *wcsncpy(wchar_t *restrict dest, const wchar_t *restrict src, size_t n);\nwchar_t *wcsca"
     "t(wchar_t *restrict dest, const wchar_t *restrict src);\nwchar_t *wcsncat(wchar_t *restrict dest, const wchar_t *restrict src, size_t n);\nint wcscmp(const wchar_t *s1, const wchar_t *s2);\nint wcsncmp(c"
@@ -6401,17 +6809,17 @@ static const char libc_files_text_439[] = "#ifndef _WCC_LINUX_WCHAR_H\n#define _
     " **restrict src, size_t len, mbstate_t *restrict ps);\nint wcwidth(wchar_t c);\n\n#endif\n";
 
 // own/sys/linux/wctype.h
-static const char libc_files_text_440[] = "#ifndef _WCC_LINUX_WCTYPE_H\n#define _WCC_LINUX_WCTYPE_H\n\n#include <wchar.h>\n\ntypedef unsigned long wctype_t;\ntypedef const int *wctrans_t;\n\nint iswalnum(wint_t wc);\nint iswalpha(wint_t wc);\nint iswbla"
+static const char libc_files_text_480[] = "#ifndef _WCC_LINUX_WCTYPE_H\n#define _WCC_LINUX_WCTYPE_H\n\n#include <wchar.h>\n\ntypedef unsigned long wctype_t;\ntypedef const int *wctrans_t;\n\nint iswalnum(wint_t wc);\nint iswalpha(wint_t wc);\nint iswbla"
     "nk(wint_t wc);\nint iswcntrl(wint_t wc);\nint iswdigit(wint_t wc);\nint iswgraph(wint_t wc);\nint iswlower(wint_t wc);\nint iswprint(wint_t wc);\nint iswpunct(wint_t wc);\nint iswspace(wint_t wc);\nint iswupp"
     "er(wint_t wc);\nint iswxdigit(wint_t wc);\nwint_t towlower(wint_t wc);\nwint_t towupper(wint_t wc);\nwctype_t wctype(const char *name);\nint iswctype(wint_t wc, wctype_t desc);\nwctrans_t wctrans(const char"
     " *name);\nwint_t towctrans(wint_t wc, wctrans_t desc);\n\n#endif\n";
 
 // own/wcc_simd.h
-static const char libc_files_text_441[] = "#ifndef WCC_SIMD_H\n#define WCC_SIMD_H\n// --target=native: four packed 32-bit sums modulo 2^32. Pointers need not\n// be 16-byte aligned. Both input vectors are read before the output is stored.\nvoid __"
+static const char libc_files_text_481[] = "#ifndef WCC_SIMD_H\n#define WCC_SIMD_H\n// --target=native: four packed 32-bit sums modulo 2^32. Pointers need not\n// be 16-byte aligned. Both input vectors are read before the output is stored.\nvoid __"
     "wcc_add_i32x4(int *dst, const int *lhs, const int *rhs);\n#endif\n";
 
 // src/__strerror.h
-static const char libc_files_text_442[] = "/* The first entry is a catch-all for codes not enumerated here.\n * This file is included multiple times to declare and define a structure\n * with these messages, and then to define a lookup table tra"
+static const char libc_files_text_482[] = "/* The first entry is a catch-all for codes not enumerated here.\n * This file is included multiple times to declare and define a structure\n * with these messages, and then to define a lookup table tra"
     "nslating\n * error codes to offsets of corresponding fields in the structure. */\n\n#ifdef __wasilibc_unmodified_upstream // Print \"Success\" for ESUCCESS.\nE(0,            \"No error information\")\n#else\nE("
     "0,            \"Success\")\n#endif\n\nE(EILSEQ,       \"Illegal byte sequence\")\nE(EDOM,         \"Domain error\")\nE(ERANGE,       \"Result not representable\")\n\nE(ENOTTY,       \"Not a tty\")\nE(EACCES,       \"Per"
     "mission denied\")\nE(EPERM,        \"Operation not permitted\")\nE(ENOENT,       \"No such file or directory\")\nE(ESRCH,        \"No such process\")\nE(EEXIST,       \"File exists\")\n\nE(EOVERFLOW,    \"Value too l"
@@ -6439,7 +6847,7 @@ static const char libc_files_text_442[] = "/* The first entry is a catch-all for
     "de.\nE(ENOTCAPABLE,  \"Capabilities insufficient\")\n#endif\n";
 
 // src/alpha.h
-static const char libc_files_text_443[] = "18,17,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,17,34,35,36,17,37,38,39,40,\n41,42,43,44,17,45,46,47,16,16,48,16,16,16,16,16,16,16,49,50,51,16,52,53,16,16,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,"
+static const char libc_files_text_483[] = "18,17,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,17,34,35,36,17,37,38,39,40,\n41,42,43,44,17,45,46,47,16,16,48,16,16,16,16,16,16,16,49,50,51,16,52,53,16,16,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,"
     "17,17,17,17,17,17,17,17,17,17,17,54,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17"
     ",17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17,17,55,17,17,17,17,56,17,57,58,59,60,61,62,17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17"
     ",17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,63,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,64,65,17,66,67,\n68,69,70,71,72,73,74,17,7"
@@ -6505,7 +6913,7 @@ static const char libc_files_text_443[] = "18,17,19,20,21,22,23,24,25,26,27,28,2
     "5,255,150,254,247,10,132,234,150,170,150,247,247,94,255,251,255,\n15,238,251,255,15,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,3,255,255,255,3,255,\n255,255,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,\n";
 
 // src/casemap.h
-static const char libc_files_text_444[] = "static const unsigned char tab[] = {\n\t7, 8, 9, 10, 11, 12, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t13, 6, 6, 14, 6, 6, 6, 6, 6, 6, 6, 6, 15, 16, 17, 18,\n\t6, 19, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 20, 21, 6, 6,\n\t6, "
+static const char libc_files_text_484[] = "static const unsigned char tab[] = {\n\t7, 8, 9, 10, 11, 12, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t13, 6, 6, 14, 6, 6, 6, 6, 6, 6, 6, 6, 15, 16, 17, 18,\n\t6, 19, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 20, 21, 6, 6,\n\t6, "
     "6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6"
     ", 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 22, 23, 6, 6, 6, 24, 6, 6, 6, 6,\n\t6, 6, 6,"
     " 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,\n\t6, 6, 6, 6, "
@@ -6588,7 +6996,7 @@ static const char libc_files_text_444[] = "static const unsigned char tab[] = {\
     "3 }, { 177, 214 },\n\t{ 178, 215 }, { 196, 216 }, { 197, 217 }, { 198, 218 },\n};\n";
 
 // src/dirent_impl.h
-static const char libc_files_text_445[] = "// Copyright (c) 2015-2016 Nuxi, https://nuxi.nl/\n//\n// SPDX-License-Identifier: BSD-2-Clause\n\n#ifndef DIRENT_DIRENT_IMPL_H\n#define DIRENT_DIRENT_IMPL_H\n\n#include <__typedef_DIR.h>\n#include <stddef.h>"
+static const char libc_files_text_485[] = "// Copyright (c) 2015-2016 Nuxi, https://nuxi.nl/\n//\n// SPDX-License-Identifier: BSD-2-Clause\n\n#ifndef DIRENT_DIRENT_IMPL_H\n#define DIRENT_DIRENT_IMPL_H\n\n#include <__typedef_DIR.h>\n#include <stddef.h>"
     "\n#include <wasi/api.h>\n\nstruct dirent;\n\n#define DIRENT_DEFAULT_BUFFER_SIZE 4096\n\nstruct _DIR {\n  // Directory file descriptor and cookie.\n  int fd;\n#if defined(__wasip1__)\n  __wasi_dircookie_t cookie;"
     "\n\n  // Read buffer.\n  char *buffer;\n  size_t buffer_processed;\n  size_t buffer_size;\n  size_t buffer_used;\n#elif defined(__wasip2__)\n  filesystem_own_directory_entry_stream_t stream;\n  size_t skip;\n  "
     "size_t offset;\n#elif defined(__wasip3__)\n  filesystem_tuple2_stream_directory_entry_future_result_void_error_code_t stream;\n  bool stream_done;\n  size_t skip;\n  size_t offset;\n#elif defined(__webp2__)"
@@ -6599,13 +7007,13 @@ static const char libc_files_text_445[] = "// Copyright (c) 2015-2016 Nuxi, http
     " error \"Unknown WASI version\"\n#endif\n}\n\n#endif\n";
 
 // src/internal.h
-static const char libc_files_text_446[] = "#define bittab __fsmu8\n\n#include <stdint.h>\n#include <features.h>\n\nextern hidden const uint32_t bittab[];\n\n/* Upper 6 state bits are a negative integer offset to bound-check next byte */\n/*    equival"
+static const char libc_files_text_486[] = "#define bittab __fsmu8\n\n#include <stdint.h>\n#include <features.h>\n\nextern hidden const uint32_t bittab[];\n\n/* Upper 6 state bits are a negative integer offset to bound-check next byte */\n/*    equival"
     "ent to: ( (b-0x80) | (b+offset) ) & ~0x3f      */\n#define OOB(c,b) (((((b)>>3)-0x10)|(((b)>>3)+((int32_t)(c)>>26))) & ~7)\n\n/* Interval [a,b). Either a must be 80 or b must be c0, lower 3 bits clear. *"
     "/\n#define R(a,b) ((uint32_t)((a==0x80 ? 0x40u-b : 0u-a) << 23))\n#define FAILSTATE R(0x80,0x80)\n\n#define SA 0xc2u\n#define SB 0xf4u\n\n/* Arbitrary encoding for representing code units instead of characte"
     "rs. */\n#define CODEUNIT(c) (0xdfff & (signed char)(c))\n#define IS_CODEUNIT(c) ((unsigned)(c)-0xdf80 < 0x80)\n\n/* Get inline definition of MB_CUR_MAX. */\n#include \"locale_impl.h\"\n";
 
 // src/malloc.c
-static const char libc_files_text_447[] = "/*\n  This is a version (aka dlmalloc) of malloc/free/realloc written by\n  Doug Lea and released to the public domain, as explained at\n  http://creativecommons.org/publicdomain/zero/1.0/ Send questions"
+static const char libc_files_text_487[] = "/*\n  This is a version (aka dlmalloc) of malloc/free/realloc written by\n  Doug Lea and released to the public domain, as explained at\n  http://creativecommons.org/publicdomain/zero/1.0/ Send questions"
     ",\n  comments, complaints, performance data, etc to dl@cs.oswego.edu\n\n* Version 2.8.6 Wed Aug 29 06:57:58 2012  Doug Lea\n   Note: There may be an updated version of this malloc obtainable at\n          "
     " ftp://gee.cs.oswego.edu/pub/misc/malloc.c\n         Check before installing!\n\n* Quickstart\n\n  This library is all in one file to simplify the most common usage:\n  ftp it, compile it (-O3), and link it"
     " into another program. All of\n  the compile-time options default to reasonable values for use on\n  most platforms.  You might later want to step through various\n  compile-time and dynamic tuning optio"
@@ -7729,7 +8137,7 @@ static const char libc_files_text_447[] = "/*\n  This is a version (aka dlmalloc
     "details differ.)\n\n*/\n";
 
 // src/nonspacing.h
-static const char libc_files_text_448[] = "16,16,16,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,16,33,16,16,16,34,35,36,\n37,38,39,40,16,16,41,16,16,16,16,16,16,16,16,16,16,16,42,43,16,16,44,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,"
+static const char libc_files_text_488[] = "16,16,16,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,16,33,16,16,16,34,35,36,\n37,38,39,40,16,16,41,16,16,16,16,16,16,16,16,16,16,16,42,43,16,16,44,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,"
     "16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16"
     ",16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,45,16,46,47,48,49,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16"
     ",16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,50,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,51,16,16,52,\n53,16,54,55,56,16,16,16,1"
@@ -7766,7 +8174,7 @@ static const char libc_files_text_448[] = "16,16,16,18,19,20,21,22,23,24,25,26,2
     "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,\n";
 
 // src/punct.h
-static const char libc_files_text_449[] = "18,16,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,16,16,34,35,16,36,37,38,39,\n40,41,42,43,16,44,45,46,17,17,47,17,17,17,17,17,17,48,49,50,51,52,53,54,55,17,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,"
+static const char libc_files_text_489[] = "18,16,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,16,16,34,35,16,36,37,38,39,\n40,41,42,43,16,44,45,46,17,17,47,17,17,17,17,17,17,48,49,50,51,52,53,54,55,17,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,"
     "16,16,16,16,16,16,16,16,16,16,16,56,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16"
     ",16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,57,16,58,59,60,61,62,63,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16"
     ",16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,64,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,65,16,16,66,16,67,68,\n69,16,70,71,72,16,73,16,1"
@@ -7821,13 +8229,13 @@ static const char libc_files_text_449[] = "18,16,19,20,21,22,23,24,25,26,27,28,2
     "15,7,7,0,63,0,\n0,0,0,0,0,0,0,0,0,0,0,0,\n";
 
 // src/putc.h
-static const char libc_files_text_450[] = "#include \"stdio_impl.h\"\n#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)\n#include \"pthread_impl.h\"\n\n#ifdef __GNUC__\n__attribute__((__noinline__))\n#endif\nstatic int locking_putc(int c"
+static const char libc_files_text_490[] = "#include \"stdio_impl.h\"\n#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)\n#include \"pthread_impl.h\"\n\n#ifdef __GNUC__\n__attribute__((__noinline__))\n#endif\nstatic int locking_putc(int c"
     ", FILE *f)\n{\n\tif (a_cas(&f->lock, 0, MAYBE_WAITERS-1)) __lockfile(f);\n\tc = putc_unlocked(c, f);\n\tif (a_swap(&f->lock, 0) & MAYBE_WAITERS)\n\t\t__wake(&f->lock, 1, 1);\n\treturn c;\n}\n#endif\n\nstatic inline i"
     "nt do_putc(int c, FILE *f)\n{\n#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)\n\tint l = f->lock;\n\tif (l < 0 || l && (l & ~MAYBE_WAITERS) == __pthread_self()->tid)\n\t\treturn putc_unlock"
     "ed(c, f);\n\treturn locking_putc(c, f);\n#else\n\t// With no threads, locking is unnecessary.\n\treturn putc_unlocked(c, f);\n#endif\n}\n";
 
 // src/stat_impl.h
-static const char libc_files_text_451[] = "// Copyright (c) 2015-2017 Nuxi, https://nuxi.nl/\n//\n// SPDX-License-Identifier: BSD-2-Clause\n\n#ifndef SYS_STAT_STAT_IMPL_H\n#define SYS_STAT_STAT_IMPL_H\n\n#include <common/time.h>\n#include <sys/stat.h>"
+static const char libc_files_text_491[] = "// Copyright (c) 2015-2017 Nuxi, https://nuxi.nl/\n//\n// SPDX-License-Identifier: BSD-2-Clause\n\n#ifndef SYS_STAT_STAT_IMPL_H\n#define SYS_STAT_STAT_IMPL_H\n\n#include <common/time.h>\n#include <sys/stat.h>"
     "\n#include <assert.h>\n#include <wasi/api.h>\n#include <stdbool.h>\n\nstatic_assert(S_ISBLK(S_IFBLK), \"Value mismatch\");\nstatic_assert(S_ISCHR(S_IFCHR), \"Value mismatch\");\nstatic_assert(S_ISDIR(S_IFDIR), \""
     "Value mismatch\");\nstatic_assert(S_ISFIFO(S_IFIFO), \"Value mismatch\");\nstatic_assert(S_ISLNK(S_IFLNK), \"Value mismatch\");\nstatic_assert(S_ISREG(S_IFREG), \"Value mismatch\");\nstatic_assert(S_ISSOCK(S_IFS"
     "OCK), \"Value mismatch\");\n\n#if defined(__wasip1__)\nstatic inline void to_public_stat(const __wasi_filestat_t *in,\n                                  struct stat *out) {\n  // Ensure that we don't truncat"
@@ -7865,13 +8273,13 @@ static const char libc_files_text_451[] = "// Copyright (c) 2015-2017 Nuxi, http
     "estamp(&times[1], st_mtim))\n      return false;\n  }\n  return true;\n}\n#elif defined(__webp2__)\n#else\n# error \"Unsupported WASI version\"\n#endif\n\n#endif\n";
 
 // src/time_impl.h
-static const char libc_files_text_452[] = "#include <time.h>\n\nhidden int __days_in_month(int, int);\nhidden int __month_to_secs(int, int);\nhidden long long __year_to_secs(long long, int *);\nhidden long long __tm_to_secs(const struct tm *);\nhidd"
+static const char libc_files_text_492[] = "#include <time.h>\n\nhidden int __days_in_month(int, int);\nhidden int __month_to_secs(int, int);\nhidden long long __year_to_secs(long long, int *);\nhidden long long __tm_to_secs(const struct tm *);\nhidd"
     "en const char *__tm_to_tzname(const struct tm *);\nhidden int __tzname_to_isdst(const char *restrict *);\nhidden int __secs_to_tm(long long, struct tm *);\n#ifdef __wasilibc_unmodified_upstream // type o"
     "f __tm_gmtoff\nhidden void __secs_to_zone(long long, int, int *, long *, long *, const char **);\n#else\nhidden void __secs_to_zone(long long, int, int *, int *, long *, const char **);\n#endif\nhidden con"
     "st char *__strftime_fmt_1(char (*)[100], size_t *, int, const struct tm *, locale_t, int);\nextern hidden const char __utc[];\n";
 
 // src/wasip3_symbol_references.h
-static const char libc_files_text_453[] = "// A header that's intended to only be `#include`'d in `crt-*.o` objects. This\n// injects references to symbols for WASIp3 that are necessary to get linking\n// to work.\n\n#ifdef __wasm_libcall_thread_c"
+static const char libc_files_text_493[] = "// A header that's intended to only be `#include`'d in `crt-*.o` objects. This\n// injects references to symbols for WASIp3 that are necessary to get linking\n// to work.\n\n#ifdef __wasm_libcall_thread_c"
     "ontext__\n\n#include <wasi/version.h>\n#include <wasi/wasip3_tls.h>\n\n// Force some symbols to be linked in for wasip3\nextern void __wasm_task_hook(uint32_t);\nextern void cabi_realloc(void);\n__attribute__"
     "((used)) static void *__wasm_task_hook_ref = __wasm_task_hook;\n__attribute__((used)) static void *cabi_realloc_ref = cabi_realloc;\n\n// Export a symbol from this object which describes the TLS informat"
     "ion\n// required for this object. This encapsulates the size/align information as\n// well as an initialization function.\n//\n// Note that being part of `crt1-*.o` this is exported from all libraries,\n//"
@@ -7887,7 +8295,7 @@ static const char libc_files_text_453[] = "// A header that's intended to only b
     "ls_base (i32) -> ()\\n\"\n\".import_module __wasm_set_tls_base, \\\"env\\\"\\n\"\n\".import_name __wasm_set_tls_base, \\\"__wasm_set_tls_base\\\"\\n\"\n\n);\n\n#endif\n";
 
 // src/wide.h
-static const char libc_files_text_454[] = "16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,18,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,19,16,20,21,22,16,16,16,23,16,16,24,25,26,27,28,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,"
+static const char libc_files_text_494[] = "16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,18,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,19,16,20,21,22,16,16,16,23,16,16,24,25,26,27,28,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,"
     "17,17,17,17,17,17,17,17,17,17,17,29,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17"
     ",17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,17,30,16,16,16,16,31,16,16,17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17"
     ",17,17,17,17,17,17,17,17,17,17,\n17,17,17,17,17,17,17,32,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,\n16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,17,16,16,16,33,\n34,16,16,16,16,16,16,16,1"
@@ -8257,118 +8665,158 @@ const EmbedFile libc_files[] = {
     {"own/stddef.h", libc_files_text_340},
     {"own/stdnoreturn.h", libc_files_text_341},
     {"own/sys/darwin-arm64/alloca.h", libc_files_text_342},
-    {"own/sys/darwin-arm64/assert.h", libc_files_text_343},
-    {"own/sys/darwin-arm64/bits/timespec.h", libc_files_text_344},
-    {"own/sys/darwin-arm64/bits/timeval.h", libc_files_text_345},
-    {"own/sys/darwin-arm64/ctype.h", libc_files_text_346},
-    {"own/sys/darwin-arm64/dirent.h", libc_files_text_347},
-    {"own/sys/darwin-arm64/dlfcn.h", libc_files_text_348},
-    {"own/sys/darwin-arm64/errno.h", libc_files_text_349},
-    {"own/sys/darwin-arm64/fcntl.h", libc_files_text_350},
-    {"own/sys/darwin-arm64/fenv.h", libc_files_text_351},
-    {"own/sys/darwin-arm64/inttypes.h", libc_files_text_352},
-    {"own/sys/darwin-arm64/iso646.h", libc_files_text_353},
-    {"own/sys/darwin-arm64/libgen.h", libc_files_text_354},
-    {"own/sys/darwin-arm64/limits.h", libc_files_text_355},
-    {"own/sys/darwin-arm64/locale.h", libc_files_text_356},
-    {"own/sys/darwin-arm64/machine/endian.h", libc_files_text_357},
-    {"own/sys/darwin-arm64/math.h", libc_files_text_358},
-    {"own/sys/darwin-arm64/memory.h", libc_files_text_359},
-    {"own/sys/darwin-arm64/poll.h", libc_files_text_360},
-    {"own/sys/darwin-arm64/pthread.h", libc_files_text_361},
-    {"own/sys/darwin-arm64/sched.h", libc_files_text_362},
-    {"own/sys/darwin-arm64/setjmp.h", libc_files_text_363},
-    {"own/sys/darwin-arm64/signal.h", libc_files_text_364},
-    {"own/sys/darwin-arm64/stdint.h", libc_files_text_365},
-    {"own/sys/darwin-arm64/stdio.h", libc_files_text_366},
-    {"own/sys/darwin-arm64/stdlib.h", libc_files_text_367},
-    {"own/sys/darwin-arm64/string.h", libc_files_text_368},
-    {"own/sys/darwin-arm64/strings.h", libc_files_text_369},
-    {"own/sys/darwin-arm64/sys/errno.h", libc_files_text_370},
-    {"own/sys/darwin-arm64/sys/fcntl.h", libc_files_text_371},
-    {"own/sys/darwin-arm64/sys/ioctl.h", libc_files_text_372},
-    {"own/sys/darwin-arm64/sys/mman.h", libc_files_text_373},
-    {"own/sys/darwin-arm64/sys/param.h", libc_files_text_374},
-    {"own/sys/darwin-arm64/sys/poll.h", libc_files_text_375},
-    {"own/sys/darwin-arm64/sys/resource.h", libc_files_text_376},
-    {"own/sys/darwin-arm64/sys/select.h", libc_files_text_377},
-    {"own/sys/darwin-arm64/sys/signal.h", libc_files_text_378},
-    {"own/sys/darwin-arm64/sys/stat.h", libc_files_text_379},
-    {"own/sys/darwin-arm64/sys/time.h", libc_files_text_380},
-    {"own/sys/darwin-arm64/sys/types.h", libc_files_text_381},
-    {"own/sys/darwin-arm64/sys/uio.h", libc_files_text_382},
-    {"own/sys/darwin-arm64/sys/wait.h", libc_files_text_383},
-    {"own/sys/darwin-arm64/time.h", libc_files_text_384},
-    {"own/sys/darwin-arm64/unistd.h", libc_files_text_385},
-    {"own/sys/darwin-arm64/wchar.h", libc_files_text_386},
-    {"own/sys/darwin-arm64/wctype.h", libc_files_text_387},
-    {"own/sys/linux-arm64/bits/arch.h", libc_files_text_388},
-    {"own/sys/linux-arm64/bits/fcntl.h", libc_files_text_389},
-    {"own/sys/linux-arm64/bits/pthread.h", libc_files_text_390},
-    {"own/sys/linux-arm64/bits/setjmp.h", libc_files_text_391},
-    {"own/sys/linux-arm64/bits/stat.h", libc_files_text_392},
-    {"own/sys/linux-x86_64/bits/arch.h", libc_files_text_393},
-    {"own/sys/linux-x86_64/bits/fcntl.h", libc_files_text_394},
-    {"own/sys/linux-x86_64/bits/pthread.h", libc_files_text_395},
-    {"own/sys/linux-x86_64/bits/setjmp.h", libc_files_text_396},
-    {"own/sys/linux-x86_64/bits/stat.h", libc_files_text_397},
-    {"own/sys/linux/alloca.h", libc_files_text_398},
-    {"own/sys/linux/assert.h", libc_files_text_399},
-    {"own/sys/linux/ctype.h", libc_files_text_400},
-    {"own/sys/linux/dirent.h", libc_files_text_401},
-    {"own/sys/linux/dlfcn.h", libc_files_text_402},
-    {"own/sys/linux/endian.h", libc_files_text_403},
-    {"own/sys/linux/errno.h", libc_files_text_404},
-    {"own/sys/linux/fcntl.h", libc_files_text_405},
-    {"own/sys/linux/fenv.h", libc_files_text_406},
-    {"own/sys/linux/inttypes.h", libc_files_text_407},
-    {"own/sys/linux/iso646.h", libc_files_text_408},
-    {"own/sys/linux/libgen.h", libc_files_text_409},
-    {"own/sys/linux/limits.h", libc_files_text_410},
-    {"own/sys/linux/locale.h", libc_files_text_411},
-    {"own/sys/linux/math.h", libc_files_text_412},
-    {"own/sys/linux/memory.h", libc_files_text_413},
-    {"own/sys/linux/poll.h", libc_files_text_414},
-    {"own/sys/linux/pthread.h", libc_files_text_415},
-    {"own/sys/linux/sched.h", libc_files_text_416},
-    {"own/sys/linux/setjmp.h", libc_files_text_417},
-    {"own/sys/linux/signal.h", libc_files_text_418},
-    {"own/sys/linux/stdint.h", libc_files_text_419},
-    {"own/sys/linux/stdio.h", libc_files_text_420},
-    {"own/sys/linux/stdlib.h", libc_files_text_421},
-    {"own/sys/linux/string.h", libc_files_text_422},
-    {"own/sys/linux/strings.h", libc_files_text_423},
-    {"own/sys/linux/sys/errno.h", libc_files_text_424},
-    {"own/sys/linux/sys/fcntl.h", libc_files_text_425},
-    {"own/sys/linux/sys/ioctl.h", libc_files_text_426},
-    {"own/sys/linux/sys/mman.h", libc_files_text_427},
-    {"own/sys/linux/sys/param.h", libc_files_text_428},
-    {"own/sys/linux/sys/resource.h", libc_files_text_429},
-    {"own/sys/linux/sys/select.h", libc_files_text_430},
-    {"own/sys/linux/sys/signal.h", libc_files_text_431},
-    {"own/sys/linux/sys/stat.h", libc_files_text_432},
-    {"own/sys/linux/sys/time.h", libc_files_text_433},
-    {"own/sys/linux/sys/types.h", libc_files_text_434},
-    {"own/sys/linux/sys/uio.h", libc_files_text_435},
-    {"own/sys/linux/sys/wait.h", libc_files_text_436},
-    {"own/sys/linux/time.h", libc_files_text_437},
-    {"own/sys/linux/unistd.h", libc_files_text_438},
-    {"own/sys/linux/wchar.h", libc_files_text_439},
-    {"own/sys/linux/wctype.h", libc_files_text_440},
-    {"own/wcc_simd.h", libc_files_text_441},
-    {"src/__strerror.h", libc_files_text_442},
-    {"src/alpha.h", libc_files_text_443},
-    {"src/casemap.h", libc_files_text_444},
-    {"src/dirent_impl.h", libc_files_text_445},
-    {"src/internal.h", libc_files_text_446},
-    {"src/malloc.c", libc_files_text_447},
-    {"src/nonspacing.h", libc_files_text_448},
-    {"src/punct.h", libc_files_text_449},
-    {"src/putc.h", libc_files_text_450},
-    {"src/stat_impl.h", libc_files_text_451},
-    {"src/time_impl.h", libc_files_text_452},
-    {"src/wasip3_symbol_references.h", libc_files_text_453},
-    {"src/wide.h", libc_files_text_454},
+    {"own/sys/darwin-arm64/arpa/inet.h", libc_files_text_343},
+    {"own/sys/darwin-arm64/assert.h", libc_files_text_344},
+    {"own/sys/darwin-arm64/bits/timespec.h", libc_files_text_345},
+    {"own/sys/darwin-arm64/bits/timeval.h", libc_files_text_346},
+    {"own/sys/darwin-arm64/ctype.h", libc_files_text_347},
+    {"own/sys/darwin-arm64/dirent.h", libc_files_text_348},
+    {"own/sys/darwin-arm64/dlfcn.h", libc_files_text_349},
+    {"own/sys/darwin-arm64/errno.h", libc_files_text_350},
+    {"own/sys/darwin-arm64/fcntl.h", libc_files_text_351},
+    {"own/sys/darwin-arm64/fenv.h", libc_files_text_352},
+    {"own/sys/darwin-arm64/fnmatch.h", libc_files_text_353},
+    {"own/sys/darwin-arm64/ftw.h", libc_files_text_354},
+    {"own/sys/darwin-arm64/getopt.h", libc_files_text_355},
+    {"own/sys/darwin-arm64/glob.h", libc_files_text_356},
+    {"own/sys/darwin-arm64/grp.h", libc_files_text_357},
+    {"own/sys/darwin-arm64/iconv.h", libc_files_text_358},
+    {"own/sys/darwin-arm64/inttypes.h", libc_files_text_359},
+    {"own/sys/darwin-arm64/iso646.h", libc_files_text_360},
+    {"own/sys/darwin-arm64/langinfo.h", libc_files_text_361},
+    {"own/sys/darwin-arm64/libgen.h", libc_files_text_362},
+    {"own/sys/darwin-arm64/libproc.h", libc_files_text_363},
+    {"own/sys/darwin-arm64/limits.h", libc_files_text_364},
+    {"own/sys/darwin-arm64/locale.h", libc_files_text_365},
+    {"own/sys/darwin-arm64/mach-o/dyld.h", libc_files_text_366},
+    {"own/sys/darwin-arm64/mach-o/getsect.h", libc_files_text_367},
+    {"own/sys/darwin-arm64/mach-o/ldsyms.h", libc_files_text_368},
+    {"own/sys/darwin-arm64/mach-o/loader.h", libc_files_text_369},
+    {"own/sys/darwin-arm64/machine/endian.h", libc_files_text_370},
+    {"own/sys/darwin-arm64/math.h", libc_files_text_371},
+    {"own/sys/darwin-arm64/memory.h", libc_files_text_372},
+    {"own/sys/darwin-arm64/net/if.h", libc_files_text_373},
+    {"own/sys/darwin-arm64/netdb.h", libc_files_text_374},
+    {"own/sys/darwin-arm64/netinet/in.h", libc_files_text_375},
+    {"own/sys/darwin-arm64/netinet/tcp.h", libc_files_text_376},
+    {"own/sys/darwin-arm64/poll.h", libc_files_text_377},
+    {"own/sys/darwin-arm64/pthread.h", libc_files_text_378},
+    {"own/sys/darwin-arm64/pwd.h", libc_files_text_379},
+    {"own/sys/darwin-arm64/regex.h", libc_files_text_380},
+    {"own/sys/darwin-arm64/sched.h", libc_files_text_381},
+    {"own/sys/darwin-arm64/search.h", libc_files_text_382},
+    {"own/sys/darwin-arm64/semaphore.h", libc_files_text_383},
+    {"own/sys/darwin-arm64/setjmp.h", libc_files_text_384},
+    {"own/sys/darwin-arm64/signal.h", libc_files_text_385},
+    {"own/sys/darwin-arm64/spawn.h", libc_files_text_386},
+    {"own/sys/darwin-arm64/stdint.h", libc_files_text_387},
+    {"own/sys/darwin-arm64/stdio.h", libc_files_text_388},
+    {"own/sys/darwin-arm64/stdlib.h", libc_files_text_389},
+    {"own/sys/darwin-arm64/string.h", libc_files_text_390},
+    {"own/sys/darwin-arm64/strings.h", libc_files_text_391},
+    {"own/sys/darwin-arm64/sys/errno.h", libc_files_text_392},
+    {"own/sys/darwin-arm64/sys/event.h", libc_files_text_393},
+    {"own/sys/darwin-arm64/sys/fcntl.h", libc_files_text_394},
+    {"own/sys/darwin-arm64/sys/ioctl.h", libc_files_text_395},
+    {"own/sys/darwin-arm64/sys/ipc.h", libc_files_text_396},
+    {"own/sys/darwin-arm64/sys/mman.h", libc_files_text_397},
+    {"own/sys/darwin-arm64/sys/param.h", libc_files_text_398},
+    {"own/sys/darwin-arm64/sys/poll.h", libc_files_text_399},
+    {"own/sys/darwin-arm64/sys/random.h", libc_files_text_400},
+    {"own/sys/darwin-arm64/sys/resource.h", libc_files_text_401},
+    {"own/sys/darwin-arm64/sys/select.h", libc_files_text_402},
+    {"own/sys/darwin-arm64/sys/sem.h", libc_files_text_403},
+    {"own/sys/darwin-arm64/sys/shm.h", libc_files_text_404},
+    {"own/sys/darwin-arm64/sys/signal.h", libc_files_text_405},
+    {"own/sys/darwin-arm64/sys/socket.h", libc_files_text_406},
+    {"own/sys/darwin-arm64/sys/stat.h", libc_files_text_407},
+    {"own/sys/darwin-arm64/sys/statvfs.h", libc_files_text_408},
+    {"own/sys/darwin-arm64/sys/syslog.h", libc_files_text_409},
+    {"own/sys/darwin-arm64/sys/termios.h", libc_files_text_410},
+    {"own/sys/darwin-arm64/sys/time.h", libc_files_text_411},
+    {"own/sys/darwin-arm64/sys/times.h", libc_files_text_412},
+    {"own/sys/darwin-arm64/sys/ttycom.h", libc_files_text_413},
+    {"own/sys/darwin-arm64/sys/types.h", libc_files_text_414},
+    {"own/sys/darwin-arm64/sys/ucontext.h", libc_files_text_415},
+    {"own/sys/darwin-arm64/sys/uio.h", libc_files_text_416},
+    {"own/sys/darwin-arm64/sys/un.h", libc_files_text_417},
+    {"own/sys/darwin-arm64/sys/utsname.h", libc_files_text_418},
+    {"own/sys/darwin-arm64/sys/wait.h", libc_files_text_419},
+    {"own/sys/darwin-arm64/syslog.h", libc_files_text_420},
+    {"own/sys/darwin-arm64/termios.h", libc_files_text_421},
+    {"own/sys/darwin-arm64/time.h", libc_files_text_422},
+    {"own/sys/darwin-arm64/unistd.h", libc_files_text_423},
+    {"own/sys/darwin-arm64/utime.h", libc_files_text_424},
+    {"own/sys/darwin-arm64/wchar.h", libc_files_text_425},
+    {"own/sys/darwin-arm64/wctype.h", libc_files_text_426},
+    {"own/sys/darwin-arm64/wordexp.h", libc_files_text_427},
+    {"own/sys/linux-arm64/bits/arch.h", libc_files_text_428},
+    {"own/sys/linux-arm64/bits/fcntl.h", libc_files_text_429},
+    {"own/sys/linux-arm64/bits/pthread.h", libc_files_text_430},
+    {"own/sys/linux-arm64/bits/setjmp.h", libc_files_text_431},
+    {"own/sys/linux-arm64/bits/stat.h", libc_files_text_432},
+    {"own/sys/linux-x86_64/bits/arch.h", libc_files_text_433},
+    {"own/sys/linux-x86_64/bits/fcntl.h", libc_files_text_434},
+    {"own/sys/linux-x86_64/bits/pthread.h", libc_files_text_435},
+    {"own/sys/linux-x86_64/bits/setjmp.h", libc_files_text_436},
+    {"own/sys/linux-x86_64/bits/stat.h", libc_files_text_437},
+    {"own/sys/linux/alloca.h", libc_files_text_438},
+    {"own/sys/linux/assert.h", libc_files_text_439},
+    {"own/sys/linux/ctype.h", libc_files_text_440},
+    {"own/sys/linux/dirent.h", libc_files_text_441},
+    {"own/sys/linux/dlfcn.h", libc_files_text_442},
+    {"own/sys/linux/endian.h", libc_files_text_443},
+    {"own/sys/linux/errno.h", libc_files_text_444},
+    {"own/sys/linux/fcntl.h", libc_files_text_445},
+    {"own/sys/linux/fenv.h", libc_files_text_446},
+    {"own/sys/linux/inttypes.h", libc_files_text_447},
+    {"own/sys/linux/iso646.h", libc_files_text_448},
+    {"own/sys/linux/libgen.h", libc_files_text_449},
+    {"own/sys/linux/limits.h", libc_files_text_450},
+    {"own/sys/linux/locale.h", libc_files_text_451},
+    {"own/sys/linux/math.h", libc_files_text_452},
+    {"own/sys/linux/memory.h", libc_files_text_453},
+    {"own/sys/linux/poll.h", libc_files_text_454},
+    {"own/sys/linux/pthread.h", libc_files_text_455},
+    {"own/sys/linux/sched.h", libc_files_text_456},
+    {"own/sys/linux/setjmp.h", libc_files_text_457},
+    {"own/sys/linux/signal.h", libc_files_text_458},
+    {"own/sys/linux/stdint.h", libc_files_text_459},
+    {"own/sys/linux/stdio.h", libc_files_text_460},
+    {"own/sys/linux/stdlib.h", libc_files_text_461},
+    {"own/sys/linux/string.h", libc_files_text_462},
+    {"own/sys/linux/strings.h", libc_files_text_463},
+    {"own/sys/linux/sys/errno.h", libc_files_text_464},
+    {"own/sys/linux/sys/fcntl.h", libc_files_text_465},
+    {"own/sys/linux/sys/ioctl.h", libc_files_text_466},
+    {"own/sys/linux/sys/mman.h", libc_files_text_467},
+    {"own/sys/linux/sys/param.h", libc_files_text_468},
+    {"own/sys/linux/sys/resource.h", libc_files_text_469},
+    {"own/sys/linux/sys/select.h", libc_files_text_470},
+    {"own/sys/linux/sys/signal.h", libc_files_text_471},
+    {"own/sys/linux/sys/stat.h", libc_files_text_472},
+    {"own/sys/linux/sys/time.h", libc_files_text_473},
+    {"own/sys/linux/sys/types.h", libc_files_text_474},
+    {"own/sys/linux/sys/uio.h", libc_files_text_475},
+    {"own/sys/linux/sys/wait.h", libc_files_text_476},
+    {"own/sys/linux/time.h", libc_files_text_477},
+    {"own/sys/linux/unistd.h", libc_files_text_478},
+    {"own/sys/linux/wchar.h", libc_files_text_479},
+    {"own/sys/linux/wctype.h", libc_files_text_480},
+    {"own/wcc_simd.h", libc_files_text_481},
+    {"src/__strerror.h", libc_files_text_482},
+    {"src/alpha.h", libc_files_text_483},
+    {"src/casemap.h", libc_files_text_484},
+    {"src/dirent_impl.h", libc_files_text_485},
+    {"src/internal.h", libc_files_text_486},
+    {"src/malloc.c", libc_files_text_487},
+    {"src/nonspacing.h", libc_files_text_488},
+    {"src/punct.h", libc_files_text_489},
+    {"src/putc.h", libc_files_text_490},
+    {"src/stat_impl.h", libc_files_text_491},
+    {"src/time_impl.h", libc_files_text_492},
+    {"src/wasip3_symbol_references.h", libc_files_text_493},
+    {"src/wide.h", libc_files_text_494},
 };
 
 const int libc_files_len = sizeof(libc_files) / sizeof(*libc_files);

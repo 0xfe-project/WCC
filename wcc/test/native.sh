@@ -80,3 +80,9 @@ grep -q " T ${symbol_prefix}live_helper_fn$" "$work/gc_nm"
 if grep -q 'dead_helper_fn' "$work/gc_nm"; then echo "gc_sections: dead_helper_fn was NOT stripped"; exit 1; fi
 if grep -q 'dead_data' "$work/gc_nm"; then echo "gc_sections: dead_data was NOT stripped"; exit 1; fi
 echo "gc_sections (-ffunction-sections -fdata-sections + $strip_dead): passed"
+NJVM_OPT_LEVEL=2 ./wcc -c test/native/cold.c -o "$work/cold.o"
+disassemble "$work/cold.o" >"$work/cold.s"
+awk '/[[:space:]]retq?([[:space:]]|$)/ && !call { returned = 1 }
+     /[[:space:]](bl|callq?)[[:space:]]/ { call = 1 }
+     END { exit !(returned && call) }' "$work/cold.s"
+echo "cold (calls of a cold function come after the path that returns): passed"

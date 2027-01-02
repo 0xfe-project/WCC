@@ -1522,6 +1522,7 @@ void init_macros(void) {
     define_macro("__ELF__", "1");
     break;
   case TGT_LINUX_ARM64:
+    define_macro("__CHAR_UNSIGNED__", "1");
     define_macro("__aarch64__", "1");
     define_macro("__linux__", "1");
     define_macro("__linux", "1");

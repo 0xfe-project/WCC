@@ -14,10 +14,11 @@ flags=(-w -g0 -I test/objects/include -DSCALE=3)
 
 compile() {
   local compiler=$1 level=$2 unit=$3
+  shift 3
   if [ "$compiler" = wcc ]; then
-    "$wcc" --target=native -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+    "$wcc" --target=native -c "-O$level" "${flags[@]}" "$@" "test/objects/$unit.c" -o "$work/$unit.o"
   else
-    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "test/objects/$unit.c" -o "$work/$unit.o"
+    "$host_cc" -std=gnu11 -c "-O$level" "${flags[@]}" "$@" "test/objects/$unit.c" -o "$work/$unit.o"
   fi
 }
 
@@ -34,6 +35,21 @@ for level in 0 1 2; do
       fail=1
     fi
   done
+done
+
+list_program() {
+  compile "$1" 1 foreign_lists -DCALLER && mv "$work/foreign_lists.o" "$work/caller.o" &&
+    compile "$2" 1 foreign_lists && "$host_cc" "$work/caller.o" "$work/foreign_lists.o" -o "$work/lists" &&
+    "$work/lists"
+}
+list_program host host >"$work/expected_lists" || exit 2
+for pairing in "wcc wcc" "wcc host" "host wcc"; do
+  if list_program $pairing >"$work/out" && diff "$work/expected_lists" "$work/out"; then
+    echo "[PASS] a va_list made and read by $pairing"
+  else
+    echo "[FAIL] a va_list made and read by $pairing"
+    fail=1
+  fi
 done
 
 "$wcc" --target=native -c test/objects/unused.c -o "$work/unused.o"
@@ -55,6 +71,42 @@ else
   echo "[FAIL] a linker that drops dead symbols keeps the data in use"
   fail=1
 fi
+
+libraries=(-pthread)
+shapes=()
+if [ "$(uname)" = Linux ]; then
+  libraries+=(-latomic)
+  "$host_cc" -dM -E -x c /dev/null | grep -q __clang__ && shapes=(-DHOST_LAYS_OUT_ODD_SIZES_ITS_OWN_WAY)
+fi
+for shared in "wide_atomics" "aligned_structs -DDEFINES_VARIADIC"; do
+  read -r unit host_only <<<"$shared"
+  source=test/objects/$unit.c
+  ours=(-w ${shapes[@]+"${shapes[@]}"} -DSIDE=ours -DOTHER=theirs -DCHECKS_ALIGNMENT)
+  "$host_cc" -w -O1 ${shapes[@]+"${shapes[@]}"} -DSIDE=theirs -DOTHER=ours $host_only -c "$source" -o "$work/theirs.o"
+  "$host_cc" -w -O1 ${shapes[@]+"${shapes[@]}"} -c "$source" -o "$work/host_main.o"
+  for level in 0 1 2; do
+    if "$wcc" --target=native "-O$level" "${ours[@]}" -c "$source" -o "$work/ours.o" &&
+       "$wcc" --target=native "-O$level" -w ${shapes[@]+"${shapes[@]}"} -c "$source" -o "$work/wcc_main.o" &&
+       "$host_cc" "$work/host_main.o" "$work/ours.o" "$work/theirs.o" "${libraries[@]}" -o "$work/shared" &&
+       "$work/shared" &&
+       "$wcc" --target=native "-O$level" "${ours[@]}" "$source" "$work/wcc_main.o" "$work/theirs.o" -o "$work/shared" &&
+       "$work/shared"; then
+      echo "[PASS] $unit shared with the host compiler, -O$level"
+    else
+      echo "[FAIL] $unit shared with the host compiler, -O$level"
+      fail=1
+    fi
+  done
+done
+
+for level in 0 1 2; do
+  if "$wcc" --target=native "-O$level" test/objects/merged_frames.c -o "$work/merged_frames" && "$work/merged_frames"; then
+    echo "[PASS] an inlined function's frame inside an over-aligned one, -O$level"
+  else
+    echo "[FAIL] an inlined function's frame inside an over-aligned one, -O$level"
+    fail=1
+  fi
+done
 
 if "$wcc" --target=native test/objects/overaligned_variadic.c -o "$work/overaligned" && "$work/overaligned"; then
   echo "[PASS] a variadic argument aligned to 32 bytes"
