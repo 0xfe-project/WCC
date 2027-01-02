@@ -4341,7 +4341,7 @@ static Obj *add_provided_symbols(Obj *prog) {
 static void collect_data_segments(Obj *prog) {
   ndata_segs = 0;
   for (Obj *var = prog; var; var = var->next) {
-    if (var->is_function || !var->is_definition || !var->init_data)
+    if (var->is_function || !var->is_definition || !var->init_data || var->is_gpu_shared)
       continue;
     ndata_segs++;
   }
@@ -4350,7 +4350,7 @@ static void collect_data_segments(Obj *prog) {
   data_segs = calloc((size_t)ndata_segs, sizeof(*data_segs));
   int i = 0;
   for (Obj *var = prog; var; var = var->next) {
-    if (var->is_function || !var->is_definition || !var->init_data)
+    if (var->is_function || !var->is_definition || !var->init_data || var->is_gpu_shared)
       continue;
     data_segs[i].offset = var->offset;
     data_segs[i].size   = var->ty->size;
@@ -4364,7 +4364,7 @@ static int zero_data_align(Obj *prog) {
   int align = 16;
   for (Obj *var = prog; var; var = var->next)
     if (!var->is_function && var->is_definition && !var->is_tls && !var->init_data &&
-        var->align > align)
+        !var->is_gpu_shared && var->align > align)
       align = var->align;
   return align;
 }
@@ -4444,7 +4444,8 @@ static void assign_global_offsets(Obj *prog) {
   if (native_link && opt_data_sections) {
     int bind_seq = 0;
     for (Obj *var = prog; var; var = var->next) {
-      if (var->is_function || !var->is_definition || var->is_tls || var->is_provided)
+      if (var->is_function || !var->is_definition || var->is_tls || var->is_provided ||
+          var->is_gpu_shared)
         continue;
       var->data_bind_name = format("__wcc_d_%d", bind_seq++);
     }
@@ -4467,7 +4468,7 @@ static void assign_global_offsets(Obj *prog) {
 static void resolve_relocations(Obj *prog) {
   ndata_relocs = 0;
   for (Obj *var = prog; var; var = var->next) {
-    if (var->is_function || !var->is_definition)
+    if (var->is_function || !var->is_definition || var->is_gpu_shared)
       continue;
     for (Relocation *rel = var->rel; rel; rel = rel->next) {
       // A computed-goto label is not an object: what the word holds is the
@@ -5269,7 +5270,7 @@ void njvm_emit_module(Obj *prog, NirMod *m) {
     nir_push(&sec_data_meta, 0);
     uint32_t ndsyms = 0;
     for (Obj *var = prog; var; var = var->next) {
-      if (var->is_function || !var->is_definition || var->is_provided)
+      if (var->is_function || !var->is_definition || var->is_provided || var->is_gpu_shared)
         continue;
       bool in_bss = var->is_tls
                         ? !var->init_data

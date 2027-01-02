@@ -27,5 +27,7 @@ wcc/bench/.site/
 
 /wcc/wcc-aot
 /wcc/libaot_rt.a
+/wcc/libnjvm_gpu_rt.a
+/wcc/njvm_gpu_rt.lib
 wcc/wcc.exe
 wcc/wcc-aot.exe

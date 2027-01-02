@@ -6,11 +6,12 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [dependencies]
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "improve/heff-speed" }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "improve/heff-speed" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "improve/heff-speed" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "improve/heff-speed" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "improve/heff-speed" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", branch = "master" }
+
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

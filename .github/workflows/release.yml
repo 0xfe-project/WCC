@@ -115,7 +115,7 @@ jobs:
             make -C wcc wcc
             make -C aot_rt all
           fi
-          cargo build --release --target "${{ matrix.rust_target }}" -p wcc-aot
+          cargo build --release --target "${{ matrix.rust_target }}" -p wcc-aot -p wcc-gpu-rt
       - name: Package and smoke test in isolated directory
         env:
           EXE: ${{ matrix.exe }}
@@ -133,6 +133,11 @@ jobs:
           cp "wcc/wcc$EXE" "$stage/"
           cp "target/$RUST_TARGET/release/wcc-aot$EXE" "$stage/"
           cp "aot_rt/target/libaot_rt.a" "$stage/"
+          if [[ -f "target/$RUST_TARGET/release/njvm_gpu_rt.lib" ]]; then
+            cp "target/$RUST_TARGET/release/njvm_gpu_rt.lib" "$stage/"
+          elif [[ -f "target/$RUST_TARGET/release/libnjvm_gpu_rt.a" ]]; then
+            cp "target/$RUST_TARGET/release/libnjvm_gpu_rt.a" "$stage/"
+          fi
           cp LICENSE README.md "$stage/"
 
           if [[ "$ARCHIVE" == "tar.gz" ]]; then

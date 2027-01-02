@@ -345,7 +345,7 @@ typedef enum {
   ND_FLOAT_CMP,       // __builtin_isunordered, islessgreater
   ND_OVERFLOW,        // __builtin_add_overflow, sub_overflow, mul_overflow
   ND_TLS,             // __builtin_wasm_tls_base, _size, _align
-  ND_GPU_BUILTIN,     // __builtin_njvm_{global,local,group,num_groups,subgroup}_*
+  ND_GPU_BUILTIN,     // __builtin_njvm_{global,local,workgroup,num_workgroups,subgroup}_*
   ND_GPU_BARRIER,     // __builtin_njvm_{workgroup,subgroup,memory}_barrier
   ND_ATOMIC_LOAD,     // __atomic_load_n
   ND_ATOMIC_STORE,    // __atomic_store_n

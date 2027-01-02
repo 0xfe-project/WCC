@@ -138,11 +138,6 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: 0xfe-project/NJVM
-          ref: master
-          path: _njvm
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -153,20 +148,21 @@ jobs:
           path: vendor/chibicc
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build njvm-dump for IR verification
-        run: cargo build --manifest-path _njvm/Cargo.toml -p njvm-io --bin njvm-dump
-      - name: Build wcc, wcc-aot, and aot_rt
+      - name: Install Mesa Vulkan (lavapipe) on Linux
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Build njvm and njvm-dump from Cargo.lock
+        run: cargo build --locked -p njvm --bin njvm -p njvm-io --bin njvm-dump
+      - name: Build wcc, wcc-aot, aot_rt, and libnjvm_gpu_rt.a
         run: make -C wcc native
       - name: Run frontend and NJVM v2 codegen tests
         run: |
           set -euo pipefail
-          export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump"
+          export NJVM_DUMP="$GITHUB_WORKSPACE/target/debug/njvm-dump"
           bash wcc/test/target-layout.sh
           bash wcc/test/njvm-v2-codegen.sh
       - name: Run wasm lowering tests
         run: |
           set -euo pipefail
-          cargo build --locked -p njvm-io --bin njvm
           export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
           bash wcc/test/target-layout.sh
           bash wcc/test/e2e.sh
@@ -176,7 +172,9 @@ jobs:
       - name: Run native programs against the host compiler
         run: |
           set -euo pipefail
+          export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
           bash wcc/test/gpu-builtins.sh
+          NJVM_REQUIRE_GPU_RT=1 bash wcc/test/gpu-e2e.sh
           bash wcc/test/objects.sh
           bash wcc/test/fuzz.sh 1 50
           bash wcc/test/c11.sh
@@ -202,11 +200,6 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: 0xfe-project/NJVM
-          ref: master
-          path: _njvm
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -217,20 +210,19 @@ jobs:
           path: vendor/chibicc
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build njvm-dump for IR verification
-        run: cargo build --manifest-path _njvm/Cargo.toml -p njvm-io --bin njvm-dump
-      - name: Build wcc, wcc-aot, and aot_rt
+      - name: Build njvm and njvm-dump from Cargo.lock
+        run: cargo build --locked -p njvm --bin njvm -p njvm-io --bin njvm-dump
+      - name: Build wcc, wcc-aot, aot_rt, and libnjvm_gpu_rt.a
         run: make -C wcc native
       - name: Run frontend and NJVM v2 codegen tests
         run: |
           set -euo pipefail
-          export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump"
+          export NJVM_DUMP="$GITHUB_WORKSPACE/target/debug/njvm-dump"
           bash wcc/test/target-layout.sh
           bash wcc/test/njvm-v2-codegen.sh
       - name: Run wasm lowering tests
         run: |
           set -euo pipefail
-          cargo build --locked -p njvm-io --bin njvm
           export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
           bash wcc/test/target-layout.sh
           bash wcc/test/e2e.sh
@@ -240,7 +232,9 @@ jobs:
       - name: Run native programs against the host compiler
         run: |
           set -euo pipefail
+          export NJVM="$GITHUB_WORKSPACE/target/debug/njvm"
           bash wcc/test/gpu-builtins.sh
+          bash wcc/test/gpu-e2e.sh
           bash wcc/test/objects.sh
           bash wcc/test/fuzz.sh 1 50
           bash wcc/test/c11.sh
@@ -271,11 +265,6 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: 0xfe-project/NJVM
-          ref: master
-          path: _njvm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Setup MSYS2 MinGW-w64 (Windows)
@@ -285,22 +274,27 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc make
           path-type: inherit
-      - name: Build njvm-dump for IR verification
-        run: cargo build --manifest-path _njvm/Cargo.toml -p njvm-io --bin njvm-dump
-      - name: Build wcc, wcc-aot, and aot_rt
+      - name: Build njvm-dump from Cargo.lock
+        run: cargo build --locked -p njvm-io --bin njvm-dump
+      - name: Build wcc, wcc-aot, aot_rt, and njvm-gpu-rt
         run: |
           set -euo pipefail
           export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
           make -C wcc CC=gcc wcc
           make -C aot_rt CC=gcc AR=ar all
-          cargo build --release -p wcc-aot
+          cargo build --release -p wcc-aot -p wcc-gpu-rt
           cp target/release/wcc-aot.exe wcc/wcc-aot.exe
           cp aot_rt/target/libaot_rt.a wcc/libaot_rt.a
+          if [ -f target/release/njvm_gpu_rt.lib ]; then
+            cp target/release/njvm_gpu_rt.lib wcc/njvm_gpu_rt.lib
+          elif [ -f target/release/libnjvm_gpu_rt.a ]; then
+            cp target/release/libnjvm_gpu_rt.a wcc/libnjvm_gpu_rt.a
+          fi
       - name: Run frontend and NJVM v2 codegen tests
         run: |
           set -euo pipefail
           export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
-          export NJVM_DUMP="$GITHUB_WORKSPACE/_njvm/target/debug/njvm-dump.exe"
+          export NJVM_DUMP="$GITHUB_WORKSPACE/target/debug/njvm-dump.exe"
           bash wcc/test/target-layout.sh
           bash wcc/test/njvm-v2-codegen.sh
       - name: Run Windows wcc-aot object emission E2E smoke
@@ -314,4 +308,19 @@ jobs:
           ./wcc/wcc.exe --target=windows-x86_64 --emit-njvm "$work/hi.c" -o "$work/hi.nir"
           ./wcc/wcc-aot.exe -c "$work/hi.obj" < "$work/hi.nir"
           test -s "$work/hi.obj"
+          cat > "$work/gpu.c" <<'EOF'
+          #include <njvm_gpu.h>
+          NJVM_KERNEL(64, 1, 1)
+          void scale(float a, float *x, unsigned int n) {
+            unsigned int gid = __builtin_njvm_global_id_x();
+            if (gid < n) x[gid] = a * x[gid];
+          }
+          int main(void) {
+            float v[64];
+            return njvm_gpu_dispatch(scale, 1u, 1u, 1u, NJVM_GPU_VAL(2.0f), NJVM_GPU_INOUT(v), NJVM_GPU_VAL(64u));
+          }
+          EOF
+          ./wcc/wcc.exe --target=windows-x86_64 --emit-njvm "$work/gpu.c" -o "$work/gpu.nir"
+          ./wcc/wcc-aot.exe -c "$work/gpu.obj" < "$work/gpu.nir"
+          test -s "$work/gpu.obj"
           rm -rf "$work"

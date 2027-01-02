@@ -23,7 +23,7 @@
   </p>
 </div>
 
-> **WCC** compiles C to **NJVM Binary IR** (`.nir`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm-link`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
+> **WCC** compiles C to **NJVM Binary IR** (`.nir`) and pairs with [NJVM](https://github.com/0xfe-project/NJVM) (`codegen-core`, `aot-core`, `jit-core`, `njvm`) and [WNJR](https://github.com/0xfe-project/WNJR) to produce native executables or WebAssembly modules.
 
 ## Overview
 
@@ -95,45 +95,56 @@ njvm-jit prog.nir -O2
 
 ## WebAssembly target
 
-For `wasm32-wasip1`, `wcc` emits NJVM Binary IR (`.nir`) which NJVM's `njvm-io` / `njvm-link` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
+For `wasm32-wasip1`, `wcc` emits NJVM Binary IR (`.nir`) which NJVM's `njvm --target wasm` lowers to `.wasm` for [WNJR](https://github.com/0xfe-project/WNJR) or any WASI runtime:
 
 ```bash
 wcc/wcc prog.c                                     # produces prog.nir
-njvm prog.nir prog.wasm                            # lower & encode via NJVM
+njvm --target wasm prog.nir prog.wasm              # lower & encode via NJVM
 wnjr-cli prog.wasm                                 # run on WNJR
 ```
 
 ## GPU Compute target
 
-WCC supports compiling standard C11 directly to **GPU Compute Shaders** via `--target=gpu64`, emitting architecture-independent `.nir` that [NJVM](https://github.com/0xfe-project/NJVM)'s Shady-style Restructurizer (`njvm-gpu-lower`) lowers to both **Vulkan 1.2+ SPIR-V 1.5** (`PhysicalStorageBuffer64`, Windows/Linux) and **native Apple Metal MSL 3.x** (macOS Apple Silicon, zero MoltenVK).
+WCC supports **single-file CPU+GPU AOT** compilation with `--target=native` (as well as standalone shader emission via `--target=gpu64`). Include `<njvm_gpu.h>`, mix `__attribute__((njvm_kernel(x, y, z)))` / `__attribute__((njvm_shared))` with host `main()`, and compile directly to a native executable. `wcc-aot` reuses [NJVM](https://github.com/0xfe-project/NJVM)'s single-platform Fat Object embedding (Linux/Windows: SPIR-V 1.5 only; macOS: MSL 3.x only; `.nir` remains 100% cross-platform) and default-links `libnjvm_gpu_rt.a` with linker GC so pure CPU binaries carry zero GPU symbols and zero size overhead.
 
-### C11 GPU Syntax & Intrinsics
+### C11 GPU Syntax & `<njvm_gpu.h>`
 
-Mark compute entry points with `__attribute__((njvm_kernel(x, y, z)))`, workgroup-shared memory with `__attribute__((njvm_shared))`, and query thread/group coordinates or barriers via `__builtin_njvm_*` — while keeping ordinary C **64-bit pointers, `goto` / irreducible loops, recursion, and function pointers**:
+Mark compute entry points with `NJVM_KERNEL(x, y, z)` (`__attribute__((njvm_kernel(x, y, z)))`), workgroup-shared memory with `NJVM_SHARED` (`__attribute__((njvm_shared))`), and query coordinates/barriers with `__builtin_njvm_{global_id,local_id,workgroup_id,workgroup_size,num_workgroups}_{x,y,z}()` and `__builtin_njvm_workgroup_barrier()` — while keeping ordinary C **64-bit pointers, `goto` / irreducible loops, recursion, and function pointers**:
 
 ```c
-__attribute__((njvm_shared))
-int sdata[64];
+#include <njvm_gpu.h>
+#include <stdint.h>
 
-int helper_add(int x) { return x + 7; }
+NJVM_SHARED
+float tile[64];
 
-__attribute__((njvm_kernel(64, 1, 1)))
-void test_kernel(float a, float *x, float *y, int *out, unsigned int n) {
-  unsigned int gid = __builtin_njvm_global_id_x();
-  unsigned int lid = __builtin_njvm_local_id_x();
+NJVM_KERNEL(64, 1, 1)
+void saxpy(float a, const float *x, float *y, uint32_t n) {
+  uint32_t gid = __builtin_njvm_global_id_x();
+  uint32_t lid = __builtin_njvm_local_id_x();
   if (gid >= n) return;
-  int (*fn)(int) = helper_add;
-  sdata[lid] = fn((int)gid);
+  tile[lid] = x[gid];
   __builtin_njvm_workgroup_barrier();
-  y[gid] = a * x[gid];
-  out[gid] = sdata[lid];
+  y[gid] = a * tile[lid] + y[gid];
+}
+
+int main(void) {
+  float x[256], y[256];
+  /* Auto H2D/D2H for host arrays/pointers, or explicit njvm_gpu_buf_t via NJVM_GPU_BUF() */
+  return njvm_gpu_dispatch(
+      saxpy, 4, 1, 1,
+      NJVM_GPU_VAL(2.5f), NJVM_GPU_IN(x), NJVM_GPU_INOUT(y), NJVM_GPU_VAL(256u));
 }
 ```
 
 ```bash
-# Compile C11 -> .nir -> Vulkan SPIR-V / native Metal MSL
+# Single-file CPU+GPU native AOT executable (default-links libnjvm_gpu_rt.a)
+wcc/wcc --target=native -O2 saxpy.c -o saxpy
+./saxpy
+
+# Standalone shader IR -> Vulkan SPIR-V / native Metal MSL
 wcc/wcc --target=gpu64 kernel.c -o kernel.nir
-njvm-spirv kernel.nir kernel.spv        # Vulkan 1.2+ SPIR-V 1.5
+njvm --target spirv kernel.nir kernel.spv    # Vulkan 1.2+ SPIR-V 1.5
 njvm --target metal kernel.nir kernel.metal  # Native macOS Metal MSL 3.x
 ```
 
