@@ -1,0 +1,135 @@
+name: heff speed
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+  pull_request:
+    paths:
+      - 'wcc/*.c'
+      - 'wcc/*.h'
+      - 'wcc/include/**'
+      - 'wcc/bench/heff.mjs'
+      - 'wcc-aot/**'
+      - 'aot_rt/**'
+      - 'Cargo.lock'
+      - '.github/workflows/heff-speed.yml'
+
+concurrency:
+  group: heff-speed-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  HEFF_COMMIT: c268eec9097f94a2dcc001abd607d3c76985c03c
+  REFERENCE_COMMIT: 2866e35f7ea496daff4c53943e5eb28dd7197c12
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  measure:
+    name: heff built by WCC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: 0xfe-project/heff
+          ref: ${{ env.HEFF_COMMIT }}
+          path: heff
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Restore heff built by zig
+        id: heff
+        uses: actions/cache@v4
+        with:
+          path: heff/.heff/out
+          key: heff-${{ runner.os }}-${{ env.HEFF_COMMIT }}-zig-${{ env.ZIG_VERSION }}
+      - name: Build heff with zig
+        if: steps.heff.outputs.cache-hit != 'true'
+        run: make -C heff build
+      - name: Restore the reference WCC
+        id: reference
+        uses: actions/cache@v4
+        with:
+          path: reference
+          key: wcc-${{ runner.os }}-${{ env.REFERENCE_COMMIT }}
+      - name: Check out the reference WCC
+        if: steps.reference.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REFERENCE_COMMIT }}
+          path: reference-source
+      - name: Build the reference WCC
+        if: steps.reference.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          make -C reference-source/wcc native
+          mkdir -p reference
+          cp reference-source/wcc/{wcc,wcc-aot,libaot_rt.a,libnjvm_gpu_rt.a} reference/
+      - name: Build this WCC
+        run: make -C wcc native
+      - name: Measure
+        run: |
+          node wcc/bench/heff.mjs --heff heff --reference reference --current wcc \
+            --reference-commit "$REFERENCE_COMMIT" --current-commit "$GITHUB_SHA" \
+            --work "$RUNNER_TEMP/heff-speed" --out heff-speed-results
+      - name: Upload the measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: heff-speed
+          path: heff-speed-results/
+          retention-days: 90
+
+  record:
+    name: Add to the history
+    needs: measure
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: heff-speed-history
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: heff-speed
+          path: measured
+      - name: Append one line to the heff-speed-history branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config --global credential.helper '!gh auth git-credential'
+          git init -q history
+          cd history
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code origin refs/heads/heff-speed-history >/dev/null; then
+            git fetch -q --depth 1 origin heff-speed-history
+            git checkout -q -b heff-speed-history FETCH_HEAD
+          else
+            git checkout -q --orphan heff-speed-history
+          fi
+          cat ../measured/record.json >> history.jsonl
+          git add history.jsonl
+          git commit -q -m "heff speed at ${GITHUB_SHA::8}"
+          git push -q origin heff-speed-history
